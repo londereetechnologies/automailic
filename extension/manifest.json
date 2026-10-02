@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "Automailic Gmail Panel",
+  "version": "0.1.0",
+  "description": "Automailic agentic email assistant side panel for Gmail.",
+
+  "permissions": [
+    "activeTab",
+    "identity",
+    "storage",
+    "sidePanel"
+  ],
+  "host_permissions": [
+    "https://mail.google.com/*"
+  ],
+
+  "oauth2": {
+    "client_id": "REPLACE_WITH_GOOGLE_OAUTH_CLIENT_ID.apps.googleusercontent.com",
+    "scopes": [
+      "https://www.googleapis.com/auth/gmail.readonly",
+      "openid",
+      "email",
+      "profile"
+    ]
+  },
+
+  "background": {
+    "service_worker": "dist/service-worker.js",
+    "type": "module"
+  },
+
+  "content_scripts": [
+    {
+      "matches": ["https://mail.google.com/*"],
+      "js": ["dist/content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+
+  "action": {
+    "default_title": "Automailic",
+    "default_badge": ""
+  },
+
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

@@ -1,0 +1,84 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "automailic"
+version = "0.1.0"
+description = "Self-hosted AI agent for email and chat that asks before it acts: approval-gated replies, automation programs and an operator UI."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
+keywords = ["email", "ai-agent", "automation", "human-in-the-loop", "imap", "microsoft-graph", "gmail", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: Email",
+]
+dependencies = [
+    "beautifulsoup4>=4.12,<5",
+    "cryptography>=43,<46",
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "jinja2>=3.1,<4",
+    "lxml>=5.2,<6",
+    "markdown>=3.6,<4",
+    "markdownify>=0.13,<1",
+    "openpyxl>=3.1,<4",
+    "pillow>=10.3,<12",
+    "pypdf>=4.2,<6",
+    "python-docx>=1.1,<2",
+    "pydantic>=2.11,<3",
+    "pydantic-ai>=1.104.0,<2",
+    "psycopg[binary]>=3.2,<4",
+    "rich>=13,<15",
+    "typer>=0.16,<1",
+    "uvicorn>=0.34,<1",
+]
+
+[project.urls]
+Homepage = "https://github.com/londereetechnologies/automailic"
+Issues = "https://github.com/londereetechnologies/automailic/issues"
+Changelog = "https://github.com/londereetechnologies/automailic/blob/main/CHANGELOG.md"
+
+[project.scripts]
+automailic = "automailic.cli:main"
+# Deprecated alias from before the rename; remove in 0.2.
+autocomms = "automailic.cli:main"
+
+[project.optional-dependencies]
+dev = [
+    "httpx>=0.28,<1",
+    "pytest>=8.3,<9",
+]
+# OCR for image / scanned-PDF text (T06.4). Requires the Tesseract binary on the
+# host in addition to this wheel; OCR degrades to a clean "disabled" message when
+# either is missing.
+ocr = [
+    "pytesseract>=0.3,<1",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+automailic = [
+    "web/templates/layouts/*.html",
+    "web/templates/pages/*.html",
+    "web/templates/partials/*.html",
+    "web/static/ui/manifest.json",
+    "web/static/ui/assets/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

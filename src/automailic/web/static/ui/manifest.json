@@ -1,0 +1,55 @@
+{
+  "_buildTimeline-BEhWBdFU.js": {
+    "file": "assets/buildTimeline-BEhWBdFU.js",
+    "name": "buildTimeline",
+    "imports": [
+      "_index-CjGsy4ag.js"
+    ]
+  },
+  "_index-CjGsy4ag.js": {
+    "file": "assets/index-CjGsy4ag.js",
+    "name": "index",
+    "css": [
+      "assets/index-D30DWYht.css"
+    ]
+  },
+  "_index-D30DWYht.css": {
+    "file": "assets/index-D30DWYht.css",
+    "src": "_index-D30DWYht.css"
+  },
+  "_modulepreload-polyfill-B5Qt9EMX.js": {
+    "file": "assets/modulepreload-polyfill-B5Qt9EMX.js",
+    "name": "modulepreload-polyfill"
+  },
+  "plugin-dev.html": {
+    "file": "assets/plugin-dev-SRLya-tl.js",
+    "name": "plugin-dev",
+    "src": "plugin-dev.html",
+    "isEntry": true,
+    "imports": [
+      "_modulepreload-polyfill-B5Qt9EMX.js",
+      "_index-CjGsy4ag.js",
+      "_buildTimeline-BEhWBdFU.js"
+    ]
+  },
+  "src/main.tsx": {
+    "file": "assets/main-CjcEUoZz.js",
+    "name": "main",
+    "src": "src/main.tsx",
+    "isEntry": true,
+    "imports": [
+      "_index-CjGsy4ag.js",
+      "_buildTimeline-BEhWBdFU.js"
+    ]
+  },
+  "widget-dev.html": {
+    "file": "assets/widget-dev-CDchwU4K.js",
+    "name": "widget-dev",
+    "src": "widget-dev.html",
+    "isEntry": true,
+    "imports": [
+      "_modulepreload-polyfill-B5Qt9EMX.js",
+      "_index-CjGsy4ag.js"
+    ]
+  }
+}

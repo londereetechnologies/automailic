@@ -1,0 +1,481 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+
+    /* ---- Signal: the default visual language ------------------------------------------
+       Graphite workstation. Cyan is the user's colour (their actions, their words), amber is
+       the agent's (its work, its questions). Structure is carried by hairlines, not shadows.
+       Everything below is a token; components never name a raw colour. Tenant branding
+       (config.set_branding) overrides the --ac-accent / --ac-user-bubble group only. */
+    --ac-canvas: #14171c;
+    --ac-surface: #1c2026;
+    --ac-surface-rgb: 28 32 38;
+    --ac-ink: #e8ebef;
+    --ac-muted: #a3aab4;
+    --ac-line: #2c323b;
+
+    /* Neutral scale (RGB channels): 50 = raised surface … 900 = primary ink. */
+    --ac-n-50: 28 32 38;
+    --ac-n-100: 35 40 48;
+    --ac-n-200: 44 50 59;
+    --ac-n-300: 57 64 73;
+    --ac-n-400: 108 116 128;
+    --ac-n-500: 138 145 153;
+    --ac-n-600: 163 170 180;
+    --ac-n-700: 196 202 210;
+    --ac-n-800: 221 225 230;
+    --ac-n-900: 232 235 239;
+
+    /* Semantic hues (RGB channels). 50–300 are tints for fills/borders on the dark canvas,
+       400–900 are legible foregrounds. */
+    --ac-red-50: 255 107 107;   --ac-red-100: 255 107 107;  --ac-red-200: 255 107 107;  --ac-red-300: 255 107 107;
+    --ac-red-400: 255 107 107;  --ac-red-500: 255 107 107;  --ac-red-600: 255 138 138;  --ac-red-700: 255 160 160;
+    --ac-red-800: 255 178 178;  --ac-red-900: 255 196 196;
+    --ac-amber-50: 255 180 84;  --ac-amber-100: 255 180 84; --ac-amber-200: 255 180 84; --ac-amber-300: 255 180 84;
+    --ac-amber-400: 255 180 84; --ac-amber-500: 255 180 84; --ac-amber-600: 255 196 122; --ac-amber-700: 255 208 150;
+    --ac-amber-800: 255 219 176; --ac-amber-900: 255 229 198;
+    --ac-emerald-50: 95 211 155; --ac-emerald-100: 95 211 155; --ac-emerald-200: 95 211 155; --ac-emerald-300: 95 211 155;
+    --ac-emerald-400: 95 211 155; --ac-emerald-500: 95 211 155; --ac-emerald-600: 128 221 176; --ac-emerald-700: 158 229 194;
+    --ac-emerald-800: 184 236 210; --ac-emerald-900: 206 242 224;
+    --ac-sky-50: 122 162 255;   --ac-sky-100: 122 162 255;  --ac-sky-200: 122 162 255;  --ac-sky-300: 122 162 255;
+    --ac-sky-400: 122 162 255;  --ac-sky-500: 122 162 255;  --ac-sky-600: 150 183 255;  --ac-sky-700: 176 201 255;
+    --ac-sky-800: 200 217 255;  --ac-sky-900: 220 231 255;
+
+    /* Branding group — overridden per tenant by config.set_branding. */
+    --ac-accent: #5ad1ff;
+    --ac-accent-contrast: #0d1218;
+    --ac-accent-strong: #5ad1ff;
+    --ac-accent-soft: rgba(90, 209, 255, 0.12);
+    --ac-user-bubble: rgba(90, 209, 255, 0.14);
+    --ac-user-bubble-text: #e8ebef;
+    --ac-warning-soft: rgba(255, 180, 84, 0.14);
+
+    /* Vitals — semantic state layer (see Vitals design language). Motion is a vital
+       sign: `active` breathes, `stalled` cools, `failed`/`offline` go static.
+       The agent breathes amber; API/data work breathes the user's cyan. */
+    --ac-state-active: #ffb454; /* amber — agent working */
+    --ac-state-active-api: #5ad1ff; /* cyan — data loading */
+    --ac-state-stalled: #e0a04a; /* dimmed amber — "is this ok?" */
+    --ac-state-stuck: #ff9f2e; /* hot amber — "this needs you" */
+    --ac-state-failed: #ff6b6b; /* red */
+    --ac-state-offline: #6c7480; /* neutral */
+    --ac-state-done: #5fd39b; /* green */
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    @apply min-h-screen text-ink antialiased;
+    font-family: theme("fontFamily.ui");
+    background: var(--ac-canvas);
+    font-size: 14px;
+  }
+
+  a {
+    @apply text-inherit no-underline;
+  }
+
+}
+
+@layer components {
+  .ac-shell {
+    @apply mx-auto grid gap-4 px-3 py-3 md:px-0;
+    width: min(1180px, calc(100vw - 28px));
+  }
+
+  .ac-shell-wide {
+    width: min(1440px, calc(100vw - 24px));
+  }
+
+  .ac-hero {
+    @apply flex flex-col gap-4 rounded-lg border border-stone-200 bg-stone-50 px-5 py-5 text-ink lg:flex-row lg:items-end lg:justify-between;
+  }
+
+  .ac-eyebrow {
+    @apply mb-1 text-[0.72rem] uppercase tracking-[0.1em] text-muted;
+  }
+
+  .ac-hero-title {
+    @apply mb-2 text-2xl font-semibold leading-tight;
+  }
+
+  .ac-hero-copy {
+    @apply max-w-4xl text-muted;
+  }
+
+  .ac-card {
+    @apply overflow-hidden rounded-lg border border-stone-200 bg-stone-50;
+  }
+
+  .ac-pane-head {
+    @apply flex items-start justify-between gap-3 border-b border-slate-800/10 px-4 py-4;
+  }
+
+  .ac-pane-body {
+    @apply grid gap-3 px-4 py-4;
+  }
+
+  .ac-section-title {
+    @apply text-[0.76rem] uppercase tracking-[0.12em] text-muted;
+  }
+
+  .ac-heading {
+    @apply mt-1 text-xl font-semibold leading-tight text-ink;
+  }
+
+  .ac-button {
+    @apply inline-flex items-center justify-center gap-2 rounded-md bg-accent px-3 py-2 text-sm font-semibold text-on-accent transition hover:brightness-110;
+  }
+
+  .ac-button-secondary {
+    @apply text-accent;
+    background-color: var(--ac-accent-soft);
+  }
+
+  .ac-button-secondary:hover {
+    filter: brightness(1.15);
+  }
+
+  .ac-input,
+  .ac-textarea,
+  .ac-select {
+    @apply w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2 text-sm text-ink outline-none transition;
+  }
+
+  .ac-input:focus,
+  .ac-textarea:focus,
+  .ac-select:focus {
+    border-color: var(--ac-accent);
+    box-shadow: 0 0 0 2px var(--ac-accent-soft);
+  }
+
+  .ac-textarea {
+    @apply min-h-24 resize-y;
+  }
+
+  .ac-badge {
+    @apply inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium text-accent;
+    background-color: var(--ac-accent-soft);
+  }
+
+  .ac-item {
+    @apply grid gap-2 rounded-lg border border-slate-800/10 bg-white/95 px-4 py-3;
+  }
+
+  .ac-item-warning {
+    background: linear-gradient(180deg, var(--ac-warning-soft), rgba(255, 255, 255, 0.96));
+  }
+
+  .ac-item-head {
+    @apply flex items-baseline justify-between gap-3;
+  }
+
+  .ac-item-title {
+    @apply font-semibold text-ink;
+  }
+
+  .ac-meta {
+    @apply text-sm text-muted;
+  }
+
+  .ac-empty {
+    @apply rounded-lg border border-dashed border-slate-800/15 px-4 py-4 text-sm text-muted;
+  }
+
+  .ac-log {
+    @apply min-h-24 whitespace-pre-wrap rounded-lg border border-stone-200 bg-stone-100 px-4 py-4 text-sm text-ink;
+  }
+
+  .ac-grid-two {
+    @apply grid gap-4 lg:grid-cols-[minmax(300px,360px)_minmax(0,1fr)];
+  }
+
+  .ac-grid-mail {
+    @apply grid gap-4 xl:grid-cols-[260px_340px_minmax(0,1fr)];
+  }
+
+  .ac-grid-thread {
+    @apply grid gap-4 lg:grid-cols-[minmax(300px,340px)_minmax(0,1fr)];
+  }
+
+  .ac-grid-inventory {
+    @apply grid gap-4 xl:grid-cols-2;
+  }
+
+  /* Markdown rendering for agent messages (react-markdown output). */
+  .ac-markdown {
+    @apply text-sm leading-relaxed text-stone-800;
+  }
+  .ac-markdown > :first-child {
+    @apply mt-0;
+  }
+  .ac-markdown > :last-child {
+    @apply mb-0;
+  }
+  .ac-markdown p {
+    @apply my-2 whitespace-pre-wrap;
+  }
+  .ac-markdown h1 {
+    @apply mb-2 mt-4 text-lg font-semibold;
+  }
+  .ac-markdown h2 {
+    @apply mb-2 mt-4 text-base font-semibold;
+  }
+  .ac-markdown h3 {
+    @apply mb-1 mt-3 text-sm font-semibold;
+  }
+  .ac-markdown ul {
+    @apply my-2 list-disc pl-5;
+  }
+  .ac-markdown ol {
+    @apply my-2 list-decimal pl-5;
+  }
+  .ac-markdown li {
+    @apply my-0.5;
+  }
+  .ac-markdown a {
+    @apply underline;
+    color: var(--ac-accent);
+  }
+  .ac-markdown code {
+    @apply rounded bg-stone-100 px-1 py-0.5 font-mono text-[0.85em] text-stone-700;
+  }
+  .ac-markdown pre {
+    @apply my-2 overflow-x-auto rounded-lg bg-stone-900 p-3;
+  }
+  .ac-markdown pre code {
+    @apply bg-transparent p-0 text-stone-100;
+  }
+  .ac-markdown blockquote {
+    @apply my-2 border-l-2 border-stone-300 pl-3 text-stone-500;
+  }
+  .ac-markdown strong {
+    @apply font-semibold;
+  }
+  .ac-markdown table {
+    @apply my-2 w-full border-collapse text-xs;
+  }
+  .ac-markdown th,
+  .ac-markdown td {
+    @apply border border-stone-200 px-2 py-1 text-left;
+  }
+
+  /* Status dot "working" pulse — a gentle grow/shrink, independent of React
+     re-renders. Respects reduced-motion. */
+  .ac-dot-pulse {
+    animation: ac-dot-pulse 1.15s ease-in-out infinite;
+    transform-origin: center;
+  }
+  @keyframes ac-dot-pulse {
+    0%,
+    100% {
+      transform: scale(0.62);
+      opacity: 0.65;
+    }
+    50% {
+      transform: scale(1);
+      opacity: 1;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ac-dot-pulse {
+      animation: none;
+    }
+  }
+
+  /* Vitals motion vocabulary ───────────────────────────────────────────────
+     ac-shimmer    — skeleton sweep (data loading)
+     ac-fade-pulse — slow breath for offline/reconnecting (a faint heartbeat)
+     Degrade rule  — when a `breathe`/`bounce` element gains .ac-stalled the loop
+                     slows (1.15s → 2.6s) and tweens its color to amber; .ac-stuck
+                     freezes it. This is the tactile "heartbeat fading" cue. */
+  .ac-skeleton {
+    background-image: linear-gradient(
+      100deg,
+      rgba(120, 113, 108, 0.1) 30%,
+      rgba(120, 113, 108, 0.22) 50%,
+      rgba(120, 113, 108, 0.1) 70%
+    );
+    background-size: 200% 100%;
+    animation: ac-shimmer 1.4s ease-in-out infinite;
+    border-radius: 6px;
+  }
+  @keyframes ac-shimmer {
+    0% {
+      background-position: 180% 0;
+    }
+    100% {
+      background-position: -20% 0;
+    }
+  }
+
+  .ac-fade-pulse {
+    animation: ac-fade-pulse 1.8s ease-in-out infinite;
+  }
+  @keyframes ac-fade-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.4;
+    }
+  }
+
+  /* Stall degrade: slow the underlying breathe/bounce and cool it toward amber. The
+     `transition` makes the color shift over 600ms when .ac-stalled is added. */
+  .ac-dot-pulse.ac-stalled {
+    animation-duration: 2.6s;
+    transition: background-color 0.6s ease;
+  }
+  .ac-stuck {
+    animation-play-state: paused !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ac-skeleton,
+    .ac-fade-pulse {
+      animation: none;
+    }
+  }
+
+  /* Draft editor body — restore the list markers Tailwind's reset removes, style links,
+     and render the AI "fake selection" highlight. */
+  .draft-body ul {
+    @apply my-2 list-disc pl-6;
+  }
+  .draft-body ol {
+    @apply my-2 list-decimal pl-6;
+  }
+  .draft-body li {
+    @apply my-0.5;
+  }
+  .draft-body a {
+    @apply underline;
+    color: var(--ac-accent);
+  }
+  .draft-body [data-ai-mark="true"] {
+    background-color: rgba(251, 191, 36, 0.4);
+    border-radius: 2px;
+  }
+}
+
+/* Thread-takeover enter (T07.F1): the open thread + its peeks settle into the pane.
+   Suppressed under prefers-reduced-motion (the convergence simply snaps). */
+@media (prefers-reduced-motion: no-preference) {
+  .ac-thread-enter {
+    animation: ac-thread-enter 0.26s ease;
+  }
+  @keyframes ac-thread-enter {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  /* Thread close (T07.G1): the pane sinks/fades back toward the list — the inverse of the
+     enter. Driven by a brief `closing` latch in WorkspacePage that keeps the pane mounted. */
+  .ac-thread-exit {
+    animation: ac-thread-exit 0.2s ease forwards;
+  }
+  @keyframes ac-thread-exit {
+    from {
+      opacity: 1;
+      transform: none;
+    }
+    to {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+
+  /* Overlay enter (T07.G1): drawer / search / message modal / draft surface rise + fade in. */
+  .ac-overlay-enter {
+    animation: ac-overlay-enter 0.18s ease;
+  }
+  @keyframes ac-overlay-enter {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+}
+
+/* ── View Transitions (T07.G2) ──────────────────────────────────────────────
+   The content pane is captured as its own snapshot group so the persistent
+   sidebar/toolbar don't move. `useViewTransition` only fires on Chromium and when
+   motion is allowed; everywhere else the state change is instant. Direction
+   (`data-nav` on <html>) is set for hierarchical navigation (thread open=forward,
+   close=back) so Back mirrors Forward; tab switches omit it → default crossfade. */
+.ac-vt-pane {
+  view-transition-name: ac-pane;
+}
+
+/* T07.G4 — shared-element morph: the tapped thread row (set imperatively on click) and
+   the open thread's header share this name, so on open the row's box visibly morphs into
+   the header while the pane crossfades. The browser interpolates position/size for matched
+   names automatically — no keyframes needed. Chromium-only; inert elsewhere. */
+.ac-thread-card {
+  view-transition-name: ac-thread-card;
+}
+
+/* T07.G4 — the draft chip (tagged imperatively on tap) and the full-screen DraftSurface
+   share this name, so the chip morphs into the surface on open (mobile). */
+.ac-draft-card {
+  view-transition-name: ac-draft-card;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  ::view-transition-group(ac-pane) {
+    animation-duration: 0.22s;
+  }
+  html[data-nav="forward"]::view-transition-old(ac-pane) {
+    animation: ac-vt-out-left 0.22s ease both;
+  }
+  html[data-nav="forward"]::view-transition-new(ac-pane) {
+    animation: ac-vt-in-right 0.22s ease both;
+  }
+  html[data-nav="back"]::view-transition-old(ac-pane) {
+    animation: ac-vt-out-right 0.22s ease both;
+  }
+  html[data-nav="back"]::view-transition-new(ac-pane) {
+    animation: ac-vt-in-left 0.22s ease both;
+  }
+  @keyframes ac-vt-in-right {
+    from { opacity: 0; transform: translateX(16px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes ac-vt-out-left {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translateX(-16px); }
+  }
+  @keyframes ac-vt-in-left {
+    from { opacity: 0; transform: translateX(-16px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes ac-vt-out-right {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translateX(16px); }
+  }
+}
+
+/* Defense-in-depth: never animate view transitions under reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*) {
+    animation: none !important;
+  }
+}

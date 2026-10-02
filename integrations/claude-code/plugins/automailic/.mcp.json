@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "automailic": {
+      "type": "stdio",
+      "command": "${user_config.automailic_command}",
+      "args": ["mcp-serve"],
+      "env": {
+        "AUTOMAILIC_URL": "${user_config.automailic_url}",
+        "AUTOMAILIC_TOKEN": "${user_config.automailic_token}"
+      }
+    }
+  }
+}

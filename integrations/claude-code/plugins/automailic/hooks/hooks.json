@@ -1,0 +1,18 @@
+{
+  "description": "At session start, tell Claude how many automailic tasks are waiting (silent when there are none or automailic isn't running).",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/session-start.sh",
+            "args": ["${user_config.automailic_command}"],
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,84 @@
+{
+  "mcpServers": {
+    "resorts": {
+      "type": "stdio",
+      "command": "${CLAUDE_PROJECT_DIR}/../../.venv/bin/python",
+      "args": [
+        "${CLAUDE_PROJECT_DIR}/servers/resorts.py"
+      ],
+      "env": {
+        "AGENCY_STATE_DIR": "${AGENCY_STATE_DIR:-${CLAUDE_PROJECT_DIR}/.state}"
+      }
+    },
+    "tickets": {
+      "type": "stdio",
+      "command": "${CLAUDE_PROJECT_DIR}/../../.venv/bin/python",
+      "args": [
+        "${CLAUDE_PROJECT_DIR}/servers/tickets.py"
+      ],
+      "env": {
+        "AGENCY_STATE_DIR": "${AGENCY_STATE_DIR:-${CLAUDE_PROJECT_DIR}/.state}"
+      }
+    },
+    "dining": {
+      "type": "stdio",
+      "command": "${CLAUDE_PROJECT_DIR}/../../.venv/bin/python",
+      "args": [
+        "${CLAUDE_PROJECT_DIR}/servers/dining.py"
+      ],
+      "env": {
+        "AGENCY_STATE_DIR": "${AGENCY_STATE_DIR:-${CLAUDE_PROJECT_DIR}/.state}"
+      }
+    },
+    "flights": {
+      "type": "stdio",
+      "command": "${CLAUDE_PROJECT_DIR}/../../.venv/bin/python",
+      "args": [
+        "${CLAUDE_PROJECT_DIR}/servers/flights.py"
+      ],
+      "env": {
+        "AGENCY_STATE_DIR": "${AGENCY_STATE_DIR:-${CLAUDE_PROJECT_DIR}/.state}"
+      }
+    },
+    "design": {
+      "type": "stdio",
+      "command": "${CLAUDE_PROJECT_DIR}/../../.venv/bin/python",
+      "args": [
+        "${CLAUDE_PROJECT_DIR}/servers/design.py"
+      ],
+      "env": {
+        "AGENCY_STATE_DIR": "${AGENCY_STATE_DIR:-${CLAUDE_PROJECT_DIR}/.state}"
+      }
+    },
+    "drive": {
+      "type": "stdio",
+      "command": "${CLAUDE_PROJECT_DIR}/../../.venv/bin/python",
+      "args": [
+        "${CLAUDE_PROJECT_DIR}/servers/drive.py"
+      ],
+      "env": {
+        "AGENCY_STATE_DIR": "${AGENCY_STATE_DIR:-${CLAUDE_PROJECT_DIR}/.state}"
+      }
+    },
+    "crm": {
+      "type": "stdio",
+      "command": "${CLAUDE_PROJECT_DIR}/../../.venv/bin/python",
+      "args": [
+        "${CLAUDE_PROJECT_DIR}/servers/crm.py"
+      ],
+      "env": {
+        "AGENCY_STATE_DIR": "${AGENCY_STATE_DIR:-${CLAUDE_PROJECT_DIR}/.state}"
+      }
+    },
+    "memory": {
+      "type": "stdio",
+      "command": "${CLAUDE_PROJECT_DIR}/../../.venv/bin/python",
+      "args": [
+        "${CLAUDE_PROJECT_DIR}/servers/memory.py"
+      ],
+      "env": {
+        "AGENCY_STATE_DIR": "${AGENCY_STATE_DIR:-${CLAUDE_PROJECT_DIR}/.state}"
+      }
+    }
+  }
+}

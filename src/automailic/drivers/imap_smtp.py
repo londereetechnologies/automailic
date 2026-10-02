@@ -1,0 +1,894 @@
+"""Concrete email driver for IMAP retrieval and SMTP sending."""
+
+from __future__ import annotations
+
+import base64
+import imaplib
+import re
+import smtplib
+import threading
+import time
+from datetime import datetime
+from email.parser import BytesParser
+from email.utils import make_msgid
+from typing import Any, Callable
+
+from pydantic import Field
+
+from automailic.drivers.common import (
+    build_message_list_item,
+    build_mime_message,
+    collect_recipient_addresses,
+    get_attachment_bytes,
+    parse_rfc822_message,
+    serialize_message,
+)
+from automailic.email import (
+    AuthenticationError,
+    CredentialBundle,
+    DriverCapabilities,
+    EmailConnectionError,
+    EmailDriver,
+    EmailDriverError,
+    EmailNotFoundError,
+    EmailWatchEvent,
+    MailboxDescriptor,
+    MailPollResult,
+    OutboundMessage,
+    ProviderError,
+    QuotaExceededError,
+    RateLimitError,
+    utc_now,
+)
+from automailic.email import EmailModel
+
+FETCH_FLAGS_RE = re.compile(r"FLAGS\s+\((?P<flags>[^)]*)\)")
+APPEND_UID_RE = re.compile(r"APPENDUID\s+\d+\s+(?P<uid>\d+)")
+
+# Poll interval for IDLE check loop (seconds).  A short interval keeps
+# idle_wait responsive while still yielding the GIL often enough for tests.
+_IDLE_POLL_INTERVAL = 0.05
+
+
+class IdleNotSupportedError(EmailDriverError):
+    """Raised when the server does not advertise the IDLE capability."""
+
+
+class ImapEndpoint(EmailModel):
+    host: str
+    port: int
+    use_tls: bool = True
+    starttls: bool = False
+    timeout_seconds: float = 30.0
+
+
+class SmtpEndpoint(EmailModel):
+    host: str
+    port: int
+    use_tls: bool = True
+    starttls: bool = False
+    timeout_seconds: float = 30.0
+
+
+class ImapSmtpDriverConfig(EmailModel):
+    mailbox_id: str
+    email_address: str
+    display_name: str | None = None
+    imap: ImapEndpoint
+    smtp: SmtpEndpoint
+    inbox_folder: str = "INBOX"
+    drafts_folder: str = "Drafts"
+    sent_folder: str = "Sent"
+    archive_folder: str = "Archive"
+    trash_folder: str = "Trash"
+    poll_interval_seconds: float = 30.0
+    provider_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ImapSmtpDriver(EmailDriver):
+    def __init__(
+        self,
+        config: ImapSmtpDriverConfig,
+        *,
+        imap_factory: Callable[[ImapEndpoint], Any] | None = None,
+        smtp_factory: Callable[[SmtpEndpoint], Any] | None = None,
+    ) -> None:
+        self._config = config
+        self._imap_factory = imap_factory or _default_imap_factory
+        self._smtp_factory = smtp_factory or _default_smtp_factory
+        self._imap_client: Any | None = None
+        self._smtp_client: Any | None = None
+        self._connected = False
+        self._credentials: CredentialBundle | None = None
+        self._watch_threads: dict[str, threading.Thread] = {}
+        self._watch_stop_events: dict[str, threading.Event] = {}
+        self._poll_state: dict[str, str] = {}
+
+    def connect(self, credentials: CredentialBundle) -> None:
+        self._credentials = credentials
+        try:
+            self._imap_client = self._imap_factory(self._config.imap)
+            self._smtp_client = self._smtp_factory(self._config.smtp)
+            self._authenticate_imap(credentials)
+            self._authenticate_smtp(credentials)
+            self._connected = True
+        except EmailDriverError:
+            self._connected = False
+            raise
+        except Exception as exc:
+            self._connected = False
+            raise self._map_exception(exc) from exc
+
+    def disconnect(self) -> None:
+        self.stop_watch(self._config.mailbox_id)
+        if self._imap_client is not None:
+            try:
+                self._imap_client.logout()
+            except Exception:
+                pass
+        if self._smtp_client is not None:
+            try:
+                quit_method = getattr(self._smtp_client, "quit", None)
+                if callable(quit_method):
+                    quit_method()
+            except Exception:
+                pass
+        self._imap_client = None
+        self._smtp_client = None
+        self._connected = False
+
+    def is_connected(self) -> bool:
+        return self._connected and self._imap_client is not None and self._smtp_client is not None
+
+    def reconnect(self) -> None:
+        if self._credentials is None:
+            raise EmailConnectionError("cannot reconnect before connect")
+        self.disconnect()
+        self.connect(self._credentials)
+
+    def list_mailboxes(self) -> list[MailboxDescriptor]:
+        self._ensure_connected()
+        return [self._build_mailbox_descriptor()]
+
+    def get_mailbox(self, mailbox_id: str) -> MailboxDescriptor:
+        self._ensure_mailbox(mailbox_id)
+        return self._build_mailbox_descriptor()
+
+    def list_messages(
+        self,
+        mailbox_id: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 50,
+        sort: str = "date_desc",
+    ) -> list[Any]:
+        self._ensure_mailbox(mailbox_id)
+        folder_name = folder or self._config.inbox_folder
+        self._select_folder(folder_name)
+        uids = self._search_uids(self._imap_search_for_query(None))
+        filtered = [uid for uid in uids if page_cursor is None or int(uid) < int(page_cursor)]
+        ordered = sorted(filtered, key=int, reverse=sort == "date_desc")
+        items = []
+        for uid in ordered[:page_size]:
+            raw_bytes, flags = self._fetch_message(folder_name, uid)
+            items.append(
+                build_message_list_item(
+                    self._provider_message_id(folder_name, uid),
+                    raw_bytes,
+                    flags=self._normalize_flags(flags),
+                )
+            )
+        return items
+
+    def get_message(self, mailbox_id: str, provider_message_id: str):
+        self._ensure_mailbox(mailbox_id)
+        folder_name, uid = self._parse_provider_message_id(provider_message_id)
+        raw_bytes, flags = self._fetch_message(folder_name, uid)
+        return parse_rfc822_message(
+            provider_message_id,
+            raw_bytes,
+            flags=self._normalize_flags(flags),
+            folders=[folder_name],
+            provider_metadata={
+                **self._config.provider_metadata,
+                "uid": uid,
+                "folder": folder_name,
+            },
+        )
+
+    def get_message_body(
+        self, mailbox_id: str, provider_message_id: str, format: str = "html"
+    ) -> str | None:
+        message = self.get_message(mailbox_id, provider_message_id)
+        if format == "text":
+            return message.text_body
+        return message.html_body or message.text_body
+
+    def get_message_headers(
+        self, mailbox_id: str, provider_message_id: str
+    ) -> dict[str, str]:
+        return self.get_message(mailbox_id, provider_message_id).raw_headers
+
+    def search_messages(
+        self,
+        mailbox_id: str,
+        query: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+    ) -> list[Any]:
+        self._ensure_mailbox(mailbox_id)
+        folder_name = folder or self._config.inbox_folder
+        self._select_folder(folder_name)
+        uids = self._search_uids(self._imap_search_for_query(query))
+        filtered = [uid for uid in uids if page_cursor is None or int(uid) < int(page_cursor)]
+        return [
+            build_message_list_item(
+                self._provider_message_id(folder_name, uid),
+                self._fetch_message(folder_name, uid)[0],
+                flags=self._normalize_flags(self._fetch_message(folder_name, uid)[1]),
+            )
+            for uid in sorted(filtered, key=int, reverse=True)
+        ]
+
+    def list_attachments(
+        self, mailbox_id: str, provider_message_id: str
+    ) -> list[Any]:
+        return self.get_message(mailbox_id, provider_message_id).attachments
+
+    def get_attachment(
+        self, mailbox_id: str, provider_message_id: str, attachment_id: str
+    ) -> bytes:
+        self._ensure_mailbox(mailbox_id)
+        folder_name, uid = self._parse_provider_message_id(provider_message_id)
+        raw_bytes, _ = self._fetch_message(folder_name, uid)
+        try:
+            return get_attachment_bytes(raw_bytes, attachment_id)
+        except KeyError as exc:
+            raise EmailNotFoundError(f"attachment {attachment_id!r} not found") from exc
+
+    def send_message(self, mailbox_id: str, message: OutboundMessage) -> str:
+        self._ensure_mailbox(mailbox_id)
+        email_message = build_mime_message(self._config.email_address, message)
+        self._send_email_message(email_message)
+        return str(email_message["Message-ID"])
+
+    def send_reply(
+        self, mailbox_id: str, in_reply_to: str, message: OutboundMessage
+    ) -> str:
+        self._ensure_mailbox(mailbox_id)
+        parent_headers = self.get_message_headers(mailbox_id, in_reply_to)
+        parent_message_id = parent_headers.get("Message-ID")
+        references = [
+            *filter(None, parent_headers.get("References", "").split()),
+            *( [parent_message_id] if parent_message_id else []),
+        ]
+        subject = message.subject
+        if subject and not subject.lower().startswith("re:"):
+            subject = f"Re: {subject}"
+        email_message = build_mime_message(
+            self._config.email_address,
+            message.model_copy(update={"in_reply_to": parent_message_id or message.in_reply_to}),
+            subject=subject,
+            in_reply_to=parent_message_id or message.in_reply_to,
+            references=references,
+        )
+        self._send_email_message(email_message)
+        return str(email_message["Message-ID"])
+
+    def create_draft(self, mailbox_id: str, message: OutboundMessage) -> str:
+        self._ensure_mailbox(mailbox_id)
+        self._select_folder(self._config.drafts_folder)
+        email_message = build_mime_message(self._config.email_address, message)
+        raw_bytes = serialize_message(email_message)
+        typ, data = self._imap_client.append(
+            self._config.drafts_folder,
+            r"(\Draft)",
+            datetime.now(),
+            raw_bytes,
+        )
+        self._ensure_imap_ok(typ, data)
+        uid = self._extract_append_uid(data)
+        if uid is None:
+            uid = self._search_uids("ALL")[-1]
+        return self._provider_message_id(self._config.drafts_folder, uid)
+
+    def update_draft(
+        self, mailbox_id: str, draft_id: str, message: OutboundMessage
+    ) -> None:
+        self._ensure_mailbox(mailbox_id)
+        self.delete_draft(mailbox_id, draft_id)
+        self.create_draft(mailbox_id, message)
+
+    def delete_draft(self, mailbox_id: str, draft_id: str) -> None:
+        self._ensure_mailbox(mailbox_id)
+        folder_name, uid = self._parse_provider_message_id(draft_id)
+        self._select_folder(folder_name)
+        typ, data = self._imap_client.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
+        self._ensure_imap_ok(typ, data)
+        typ, data = self._imap_client.expunge()
+        self._ensure_imap_ok(typ, data)
+
+    def send_draft(self, mailbox_id: str, draft_id: str) -> str:
+        self._ensure_mailbox(mailbox_id)
+        folder_name, uid = self._parse_provider_message_id(draft_id)
+        raw_bytes, _ = self._fetch_message(folder_name, uid)
+        email_message = BytesParser().parsebytes(raw_bytes)
+        recipients = collect_recipient_addresses(email_message)
+        self._smtp_client.sendmail(self._config.email_address, recipients, raw_bytes)
+        self.delete_draft(mailbox_id, draft_id)
+        return str(email_message.get("Message-ID") or make_msgid())
+
+    def list_folders(self, mailbox_id: str) -> list[str]:
+        self._ensure_mailbox(mailbox_id)
+        typ, data = self._imap_client.list()
+        self._ensure_imap_ok(typ, data)
+        return [_parse_list_mailbox_name(item) for item in data or []]
+
+    def find_message_by_message_id(self, mailbox_id: str, message_id: str) -> str | None:
+        """Where the message with this Message-ID header is now (``folder:uid``), or None.
+
+        The fallback for a stored id that comes back not-found: a UID belongs to its folder,
+        so a moved message has to be found again by its header, which never changes.
+        """
+        self._ensure_mailbox(mailbox_id)
+        value = (message_id or "").strip().strip("<>").replace("\\", "\\\\").replace('"', '\\"')
+        if not value:
+            return None
+        inbox = self._config.inbox_folder
+        folders = [inbox, *[name for name in self.list_folders(mailbox_id) if name != inbox]]
+        for folder in folders:
+            try:
+                self._select_folder(folder)
+                uids = self._search_uids(f'HEADER Message-ID "<{value}>"')
+            except EmailDriverError:  # e.g. a \Noselect folder: skip it
+                continue
+            if uids:
+                return self._provider_message_id(folder, uids[-1])
+        return None
+
+    def list_labels(self, mailbox_id: str) -> list[str]:
+        self._ensure_mailbox(mailbox_id)
+        return []
+
+    def create_folder(self, mailbox_id: str, name: str, parent_id: str | None = None) -> str:
+        # IMAP folders are addressed by name, so the name doubles as the id. A
+        # parent_id (an existing mailbox name) nests via the hierarchy delimiter.
+        self._ensure_mailbox(mailbox_id)
+        full_name = f"{parent_id}/{name}" if parent_id else name
+        typ, data = self._imap_client.create(full_name)
+        self._ensure_imap_ok(typ, data)
+        return full_name
+
+    def delete_folder(self, mailbox_id: str, folder_id: str) -> None:
+        self._ensure_mailbox(mailbox_id)
+        typ, data = self._imap_client.delete(folder_id)
+        self._ensure_imap_ok(typ, data)
+
+    def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
+        self._ensure_mailbox(mailbox_id)
+        typ, data = self._imap_client.rename(folder_id, new_name)
+        self._ensure_imap_ok(typ, data)
+
+    def set_flags(
+        self, mailbox_id: str, provider_message_id: str, flags: dict[str, bool]
+    ) -> None:
+        self._ensure_mailbox(mailbox_id)
+        folder_name, uid = self._parse_provider_message_id(provider_message_id)
+        self._select_folder(folder_name)
+        for flag_name, enabled in flags.items():
+            server_flag = _normalize_to_server_flag(flag_name)
+            if server_flag is None:
+                continue
+            command = "+FLAGS" if enabled else "-FLAGS"
+            typ, data = self._imap_client.uid("STORE", uid, command, f"({server_flag})")
+            self._ensure_imap_ok(typ, data)
+
+    def get_flags(self, mailbox_id: str, provider_message_id: str) -> dict[str, bool]:
+        self._ensure_mailbox(mailbox_id)
+        folder_name, uid = self._parse_provider_message_id(provider_message_id)
+        self._select_folder(folder_name)
+        typ, data = self._imap_client.uid("FETCH", uid, "(FLAGS)")
+        self._ensure_imap_ok(typ, data)
+        return self._normalize_flags(self._extract_flags(data))
+
+    def move_message(
+        self, mailbox_id: str, provider_message_id: str, target_folder: str
+    ) -> None:
+        self._ensure_mailbox(mailbox_id)
+        folder_name, uid = self._parse_provider_message_id(provider_message_id)
+        self._select_folder(folder_name)
+        move_method = getattr(self._imap_client, "move", None)
+        if callable(move_method):
+            typ, data = move_method(uid, target_folder)
+            self._ensure_imap_ok(typ, data)
+            return
+        typ, data = self._imap_client.uid("COPY", uid, target_folder)
+        self._ensure_imap_ok(typ, data)
+        typ, data = self._imap_client.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
+        self._ensure_imap_ok(typ, data)
+        typ, data = self._imap_client.expunge()
+        self._ensure_imap_ok(typ, data)
+
+    def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
+        self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
+
+    def delete_message(
+        self, mailbox_id: str, provider_message_id: str, permanent: bool = False
+    ) -> None:
+        self._ensure_mailbox(mailbox_id)
+        if permanent:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            self._select_folder(folder_name)
+            typ, data = self._imap_client.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
+            self._ensure_imap_ok(typ, data)
+            typ, data = self._imap_client.expunge()
+            self._ensure_imap_ok(typ, data)
+            return
+        self.move_message(mailbox_id, provider_message_id, self._config.trash_folder)
+
+    def add_labels(
+        self, mailbox_id: str, provider_message_id: str, labels: list[str]
+    ) -> None:
+        self._ensure_mailbox(mailbox_id)
+        raise ProviderError("labels are not supported by the IMAP/SMTP driver")
+
+    def remove_labels(
+        self, mailbox_id: str, provider_message_id: str, labels: list[str]
+    ) -> None:
+        self._ensure_mailbox(mailbox_id)
+        raise ProviderError("labels are not supported by the IMAP/SMTP driver")
+
+    def watch(
+        self,
+        mailbox_id: str,
+        callback: Callable[[EmailWatchEvent], None],
+    ) -> str:
+        self._ensure_mailbox(mailbox_id)
+        self.stop_watch(mailbox_id)
+        stop_event = threading.Event()
+        watcher_id = f"watch:{mailbox_id}"
+        self._watch_stop_events[mailbox_id] = stop_event
+
+        def runner() -> None:
+            state = self._poll_state.get(mailbox_id)
+            while not stop_event.wait(self._config.poll_interval_seconds):
+                events = self.poll(mailbox_id, state)
+                if events:
+                    state = events[-1].payload.get("state")
+                    for event in events:
+                        callback(event)
+
+        thread = threading.Thread(target=runner, name=watcher_id, daemon=True)
+        self._watch_threads[mailbox_id] = thread
+        thread.start()
+        return watcher_id
+
+    def poll(self, mailbox_id: str, since_state: str | None = None) -> list[EmailWatchEvent]:
+        self._ensure_mailbox(mailbox_id)
+        folder_name = self._config.inbox_folder
+        self._select_folder(folder_name)
+        uids = sorted(self._search_uids("ALL"), key=int)
+        last_seen = int(since_state or self._poll_state.get(mailbox_id) or 0)
+        new_uids = [uid for uid in uids if int(uid) > last_seen]
+        events: list[EmailWatchEvent] = []
+        for uid in new_uids:
+            raw_bytes, _ = self._fetch_message(folder_name, uid)
+            message = parse_rfc822_message(self._provider_message_id(folder_name, uid), raw_bytes)
+            events.append(
+                EmailWatchEvent(
+                    event_type="message-received",
+                    mailbox_id=mailbox_id,
+                    provider_message_id=self._provider_message_id(folder_name, uid),
+                    message_id=message.message_id,
+                    occurred_at=utc_now(),
+                    payload={"folder": folder_name, "state": uid},
+                )
+            )
+        if new_uids:
+            self._poll_state[mailbox_id] = new_uids[-1]
+        return events
+
+    def poll_changes(
+        self, mailbox_id: str, since_state: str | None = None
+    ) -> MailPollResult:
+        """Cursor-explicit poll for the MailWatchSupervisor (WS-MW Component 1).
+
+        Resumes from ``since_state`` (the last UID high-water mark) in preference
+        to the in-memory ``_poll_state``, returns the new ``message-received``
+        events, and reports the new high-water UID as ``MailPollResult.cursor`` so
+        the supervisor owns the durable cursor. Behavior matches ``poll`` when
+        ``since_state`` is None — the first poll establishes the baseline by
+        returning whatever ``poll`` returns and advancing the cursor to the high
+        water mark.
+        """
+        # Resolve the resume point exactly as poll() does, so the returned cursor
+        # is authoritative even when no new mail arrived.
+        last_seen = int(since_state or self._poll_state.get(mailbox_id) or 0)
+        events = self.poll(mailbox_id, since_state)
+        if events:
+            # poll() advanced _poll_state to the highest new UID; surface it.
+            cursor: str | None = self._poll_state.get(mailbox_id, str(last_seen))
+        elif last_seen:
+            # No new mail: hold the cursor at the existing high-water mark so the
+            # supervisor persists a stable resume point.
+            cursor = str(last_seen)
+        else:
+            # No baseline established yet (empty mailbox, first poll): leave the
+            # cursor unchanged.
+            cursor = since_state
+        return MailPollResult(events=events, cursor=cursor)
+
+    # ------------------------------------------------------------------
+    # IDLE support (RFC 2177)
+    # ------------------------------------------------------------------
+
+    def supports_idle(self) -> bool:
+        """Return True if the connected IMAP server advertises IDLE capability.
+
+        Checks the live client for a ``capabilities`` set/frozenset attribute
+        first (common on imaplib.IMAP4 after login), then falls back to calling
+        a ``capability()`` method.  If neither is available or we are not
+        connected, returns False so callers fall back to poll mode gracefully.
+        """
+        if self._imap_client is None:
+            return False
+        # Prefer a cached capability set populated at login time.
+        caps_attr = getattr(self._imap_client, "capabilities", None)
+        if caps_attr is not None:
+            if isinstance(caps_attr, (set, frozenset)):
+                return "IDLE" in caps_attr
+            # Some fakes / libraries store it as a sequence of strings.
+            if isinstance(caps_attr, (list, tuple)):
+                return "IDLE" in caps_attr
+        # Fall back to calling a capability() method (imaplib returns
+        # ('OK', [b'CAPABILITY ... IDLE ...']) style tuples).
+        cap_method = getattr(self._imap_client, "capability", None)
+        if callable(cap_method):
+            try:
+                typ, data = cap_method()
+                if str(typ).upper() == "OK":
+                    payload = _flatten_imap_data(data)
+                    return "IDLE" in payload.upper().split()
+            except Exception:
+                pass
+        return False
+
+    def idle_wait(self, mailbox_id: str, timeout: float = 30.0) -> bool:
+        """Block until the server signals new mail via IDLE, or *timeout* elapses.
+
+        Returns True when an EXISTS or RECENT untagged response arrives (new
+        mail present), False when the timeout fires first.
+
+        The method:
+        1. Raises :class:`IdleNotSupportedError` if the server does not
+           advertise the IDLE capability — callers should treat this as a
+           signal to fall back to poll mode.
+        2. Calls ``idle()`` on the IMAP client to enter IDLE state.
+        3. Polls ``idle_check()`` in a tight loop until an EXISTS/RECENT
+           response is seen or *timeout* seconds have elapsed.
+        4. Always calls ``idle_done()`` to cleanly terminate IDLE before
+           returning, even on error.
+
+        Implementation note: this driver models IDLE through three methods on
+        the IMAP client object (``idle()``, ``idle_check()``, ``idle_done()``),
+        which is the imaplib-extension convention used by libraries such as
+        imapclient.  If the real imaplib.IMAP4 object is used (which does not
+        have these methods), ``supports_idle()`` will also return False because
+        the standard imaplib capability string won't list IDLE unless the
+        subclass adds it — so we will never reach this path with a plain
+        imaplib client.
+        """
+        if not self.supports_idle():
+            raise IdleNotSupportedError("server does not support IDLE")
+
+        idle_method = getattr(self._imap_client, "idle", None)
+        idle_check_method = getattr(self._imap_client, "idle_check", None)
+        idle_done_method = getattr(self._imap_client, "idle_done", None)
+        if not (callable(idle_method) and callable(idle_check_method) and callable(idle_done_method)):
+            raise IdleNotSupportedError(
+                "IMAP client does not expose idle()/idle_check()/idle_done() methods"
+            )
+
+        try:
+            idle_method()
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                # idle_check() returns a list of untagged server responses
+                # (or None / empty list when nothing has arrived yet).
+                responses = idle_check_method(timeout=min(_IDLE_POLL_INTERVAL, remaining))
+                if responses:
+                    for response in responses:
+                        # Each response is typically a tuple like (count, b'EXISTS')
+                        # or a bytes string.  We check for EXISTS/RECENT in the
+                        # stringified form to stay compatible with varied client APIs.
+                        resp_str = " ".join(
+                            part.decode("utf-8", errors="ignore") if isinstance(part, bytes) else str(part)
+                            for part in (response if isinstance(response, (tuple, list)) else [response])
+                        ).upper()
+                        if "EXISTS" in resp_str or "RECENT" in resp_str:
+                            return True
+        finally:
+            try:
+                idle_done_method()
+            except Exception:
+                pass
+
+    def stop_watch(self, mailbox_id: str) -> None:
+        stop_event = self._watch_stop_events.pop(mailbox_id, None)
+        if stop_event is not None:
+            stop_event.set()
+        thread = self._watch_threads.pop(mailbox_id, None)
+        if thread is not None:
+            thread.join(timeout=0.2)
+
+    def get_capabilities(self) -> DriverCapabilities:
+        # IDLE capability is per-connection: check the live client when
+        # connected, fall back to "poll" when not yet connected or when the
+        # server does not advertise IDLE.
+        watch_mode = "idle" if self.supports_idle() else "poll"
+        return DriverCapabilities(
+            push_notifications=False,
+            search="basic",
+            labels=False,
+            drafts=True,
+            batch_operations=False,
+            exclusive_content=False,
+            delta_sync=False,
+            thread_grouping=False,
+            watch_mode=watch_mode,
+        )
+
+    def health_check(self) -> bool:
+        self._ensure_connected()
+        try:
+            noop = getattr(self._imap_client, "noop", None)
+            if callable(noop):
+                typ, data = noop()
+                self._ensure_imap_ok(typ, data)
+            return True
+        except Exception as exc:
+            raise self._map_exception(exc) from exc
+
+    def _build_mailbox_descriptor(self) -> MailboxDescriptor:
+        return MailboxDescriptor(
+            id=self._config.mailbox_id,
+            address=self._config.email_address,
+            display_name=self._config.display_name,
+            capabilities=self.get_capabilities(),
+        )
+
+    def _ensure_connected(self) -> None:
+        if not self.is_connected():
+            raise EmailConnectionError("driver is not connected")
+
+    def _ensure_mailbox(self, mailbox_id: str) -> None:
+        self._ensure_connected()
+        if mailbox_id != self._config.mailbox_id:
+            raise EmailNotFoundError(f"unknown mailbox {mailbox_id!r}")
+
+    def _authenticate_imap(self, credentials: CredentialBundle) -> None:
+        username = str(credentials.values.get("username") or self._config.email_address)
+        if credentials.kind in {"oauth2", "xoauth2"}:
+            access_token = str(credentials.values.get("access_token") or "")
+            auth_value = _xoauth2_string(username, access_token)
+            self._imap_client.authenticate("XOAUTH2", lambda _: auth_value)
+            return
+        password = credentials.values.get("password")
+        if password is None:
+            raise AuthenticationError("missing password credential")
+        self._imap_client.login(username, password)
+
+    def _authenticate_smtp(self, credentials: CredentialBundle) -> None:
+        username = str(credentials.values.get("username") or self._config.email_address)
+        if credentials.kind in {"oauth2", "xoauth2"}:
+            access_token = str(credentials.values.get("access_token") or "")
+            auth_value = _xoauth2_string(username, access_token).decode("ascii")
+            smtp_auth = getattr(self._smtp_client, "auth", None)
+            if callable(smtp_auth):
+                smtp_auth("XOAUTH2", lambda _: auth_value)
+                return
+            docmd = getattr(self._smtp_client, "docmd", None)
+            if callable(docmd):
+                docmd("AUTH", "XOAUTH2 " + base64.b64encode(auth_value.encode("ascii")).decode("ascii"))
+                return
+        password = credentials.values.get("password")
+        if password is None:
+            raise AuthenticationError("missing password credential")
+        self._smtp_client.login(username, password)
+
+    def _select_folder(self, folder_name: str) -> None:
+        typ, data = self._imap_client.select(folder_name)
+        self._ensure_imap_ok(typ, data)
+
+    def _search_uids(self, criteria: str) -> list[str]:
+        typ, data = self._imap_client.uid("SEARCH", None, criteria)
+        self._ensure_imap_ok(typ, data)
+        payload = data[0] if data else b""
+        if isinstance(payload, bytes):
+            return [token.decode("ascii") for token in payload.split() if token]
+        if isinstance(payload, str):
+            return [token for token in payload.split() if token]
+        return []
+
+    def _fetch_message(self, folder_name: str, uid: str) -> tuple[bytes, list[str]]:
+        self._select_folder(folder_name)
+        typ, data = self._imap_client.uid("FETCH", uid, "(RFC822 FLAGS)")
+        self._ensure_imap_ok(typ, data)
+        raw_bytes = b""
+        for item in data or []:
+            if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
+                raw_bytes = item[1]
+                break
+        if not raw_bytes:
+            raise EmailNotFoundError(f"message {uid!r} not found")
+        return raw_bytes, self._extract_flags(data)
+
+    def _extract_flags(self, data: Any) -> list[str]:
+        for item in data or []:
+            if isinstance(item, tuple):
+                candidate = item[0]
+            else:
+                candidate = item
+            if isinstance(candidate, bytes):
+                match = FETCH_FLAGS_RE.search(candidate.decode("utf-8", errors="ignore"))
+                if match:
+                    return [flag for flag in match.group("flags").split() if flag]
+            elif isinstance(candidate, str):
+                match = FETCH_FLAGS_RE.search(candidate)
+                if match:
+                    return [flag for flag in match.group("flags").split() if flag]
+        return []
+
+    def _normalize_flags(self, flags: list[str]) -> dict[str, bool]:
+        lowered = {flag.lower() for flag in flags}
+        return {
+            "read": "\\seen" in lowered,
+            "starred": "\\flagged" in lowered,
+            "draft": "\\draft" in lowered,
+            "answered": "\\answered" in lowered,
+        }
+
+    def _provider_message_id(self, folder_name: str, uid: str) -> str:
+        return f"{folder_name}:{uid}"
+
+    def _parse_provider_message_id(self, provider_message_id: str) -> tuple[str, str]:
+        if ":" in provider_message_id:
+            folder_name, uid = provider_message_id.split(":", 1)
+            return folder_name, uid
+        return self._config.inbox_folder, provider_message_id
+
+    def _imap_search_for_query(self, query: str | None) -> str:
+        if not query:
+            return "ALL"
+        lowered = query.lower().strip()
+        if lowered == "unseen":
+            return "UNSEEN"
+        if lowered == "flagged":
+            return "FLAGGED"
+        if lowered.startswith("from:"):
+            return f'FROM "{query.split(":", 1)[1]}"'
+        if lowered.startswith("subject:"):
+            return f'SUBJECT "{query.split(":", 1)[1]}"'
+        return f'TEXT "{query}"'
+
+    def _send_email_message(self, email_message: Any) -> None:
+        recipients = collect_recipient_addresses(email_message)
+        try:
+            send_method = getattr(self._smtp_client, "send_message", None)
+            if callable(send_method):
+                send_method(email_message)
+                return
+            self._smtp_client.sendmail(
+                self._config.email_address,
+                recipients,
+                serialize_message(email_message),
+            )
+        except Exception as exc:
+            raise self._map_exception(exc) from exc
+
+    def _ensure_imap_ok(self, typ: str, data: Any) -> None:
+        if str(typ).upper() == "OK":
+            return
+        payload = _flatten_imap_data(data)
+        if "AUTHENTICATIONFAILED" in payload.upper():
+            raise AuthenticationError(payload or "authentication failed")
+        if "NONEXISTENT" in payload.upper():
+            raise EmailNotFoundError(payload or "resource not found")
+        if "THROTTLED" in payload.upper():
+            raise RateLimitError(payload or "provider throttled request")
+        raise ProviderError(payload or "imap operation failed")
+
+    def _extract_append_uid(self, data: Any) -> str | None:
+        payload = _flatten_imap_data(data)
+        match = APPEND_UID_RE.search(payload)
+        if match:
+            return match.group("uid")
+        return None
+
+    def _map_exception(self, exc: Exception) -> EmailDriverError:
+        if isinstance(exc, EmailDriverError):
+            return exc
+        if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+            return EmailConnectionError(str(exc))
+        if isinstance(exc, imaplib.IMAP4.abort):
+            return EmailConnectionError(str(exc))
+        if isinstance(exc, imaplib.IMAP4.error):
+            message = str(exc)
+            if "AUTHENTICATIONFAILED" in message.upper():
+                return AuthenticationError(message)
+            if "NONEXISTENT" in message.upper():
+                return EmailNotFoundError(message)
+            if "THROTTLED" in message.upper():
+                return RateLimitError(message)
+            return ProviderError(message)
+        if isinstance(exc, smtplib.SMTPAuthenticationError):
+            return AuthenticationError(str(exc))
+        if isinstance(exc, smtplib.SMTPResponseException):
+            if exc.smtp_code == 421:
+                return RateLimitError(str(exc))
+            if exc.smtp_code == 550:
+                return ProviderError(str(exc))
+            if exc.smtp_code == 552:
+                return QuotaExceededError(str(exc))
+            return ProviderError(str(exc))
+        return ProviderError(str(exc))
+
+
+def _default_imap_factory(endpoint: ImapEndpoint) -> Any:
+    if endpoint.use_tls:
+        return imaplib.IMAP4_SSL(endpoint.host, endpoint.port, timeout=endpoint.timeout_seconds)
+    client = imaplib.IMAP4(endpoint.host, endpoint.port, timeout=endpoint.timeout_seconds)
+    if endpoint.starttls and hasattr(client, "starttls"):
+        client.starttls()
+    return client
+
+
+def _default_smtp_factory(endpoint: SmtpEndpoint) -> Any:
+    if endpoint.use_tls:
+        client = smtplib.SMTP_SSL(endpoint.host, endpoint.port, timeout=endpoint.timeout_seconds)
+    else:
+        client = smtplib.SMTP(endpoint.host, endpoint.port, timeout=endpoint.timeout_seconds)
+        if endpoint.starttls:
+            client.starttls()
+    return client
+
+
+def _xoauth2_string(username: str, access_token: str) -> bytes:
+    return f"user={username}\x01auth=Bearer {access_token}\x01\x01".encode("ascii")
+
+
+def _flatten_imap_data(data: Any) -> str:
+    parts: list[str] = []
+    for item in data or []:
+        if isinstance(item, tuple):
+            for sub_item in item:
+                if isinstance(sub_item, bytes):
+                    parts.append(sub_item.decode("utf-8", errors="ignore"))
+                elif isinstance(sub_item, str):
+                    parts.append(sub_item)
+        elif isinstance(item, bytes):
+            parts.append(item.decode("utf-8", errors="ignore"))
+        elif isinstance(item, str):
+            parts.append(item)
+    return " ".join(parts)
+
+
+def _parse_list_mailbox_name(item: bytes | str) -> str:
+    text = item.decode("utf-8", errors="ignore") if isinstance(item, bytes) else str(item)
+    matches = re.findall(r'"([^"]+)"', text)
+    if matches:
+        return matches[-1]
+    return text.rsplit(" ", 1)[-1]
+
+
+def _normalize_to_server_flag(flag_name: str) -> str | None:
+    mapping = {
+        "read": r"\Seen",
+        "starred": r"\Flagged",
+        "draft": r"\Draft",
+        "answered": r"\Answered",
+    }
+    return mapping.get(flag_name)

@@ -1,0 +1,14 @@
+{
+  "name": "automailic-local",
+  "owner": {
+    "name": "Automailic"
+  },
+  "description": "Local marketplace for the automailic Claude Code plugin (ships in the automailic repository).",
+  "plugins": [
+    {
+      "name": "automailic",
+      "source": "./plugins/automailic",
+      "description": "Connect Claude Code to automailic: work the tasks its agent delegates, read conversations, move files and message its agent."
+    }
+  ]
+}

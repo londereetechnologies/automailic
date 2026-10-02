@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
+    <title>Automailic</title>
+    <!--
+      Office.js MUST be loaded from the Microsoft CDN — sideloading a local copy
+      is not supported. This script tag is the canonical load pattern for classic
+      Outlook add-ins (VersionOverrides V1.0/V1.1).
+    -->
+    <script
+      type="text/javascript"
+      src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"
+    ></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <!--
+      The taskpane entry bundle is injected here by Vite during build.
+      In development run `npm run dev:outlook` to watch-build the bundle.
+    -->
+    <script type="module" src="./taskpane.js"></script>
+  </body>
+</html>

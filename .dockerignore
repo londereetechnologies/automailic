@@ -1,0 +1,18 @@
+# Keep the build context small and reproducible.
+.git
+.venv
+.pytest_cache
+**/__pycache__
+**/*.pyc
+node_modules
+frontend/node_modules
+frontend/dist
+build
+tests
+tasks
+docs
+extension
+*.md
+!README.md
+.claude
+claude_code_dump.*

@@ -1,0 +1,36 @@
+{
+  "name": "automailic-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc -b --pretty false",
+    "build": "vite build",
+    "build:outlook": "vite build --config vite.outlook.config.ts",
+    "dev:outlook": "vite build --config vite.outlook.config.ts --watch",
+    "build:gmail": "vite build --config vite.gmail.config.ts",
+    "check": "npm run typecheck && npm run build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@azure/msal-browser": "^5.14.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.2.0",
+    "@types/node": "^22.10.2",
+    "@types/office-js": "^1.0.592",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.4.1",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7"
+  }
+}

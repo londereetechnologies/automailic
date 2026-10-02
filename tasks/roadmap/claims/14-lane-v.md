@@ -1,0 +1,13 @@
+# Claim — Lane V (Auth front-door verification)
+- agent:        lane-v-verification
+- branch:       domain-14-deployment (isolated worktree)
+- status:       CLAIMED
+- tasks:        T14.V1
+- claimed_at:   2026-06-26T00:00:00Z
+- updated_at:   2026-06-26T00:00:00Z
+- owned_files:  [tests/test_tenant_isolation_routes.py]
+- hot_edits:    none (this lane is read-only on production code per protocol)
+- tests_added:  (pending)
+- suite:        (pending)
+- blockers:     none
+- notes:        Proving G3 (request-layer tenant isolation) across all extracted routers

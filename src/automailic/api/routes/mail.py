@@ -1,0 +1,833 @@
+"""HTTP routes for the mail surface (split out of api/app.py)."""
+
+from __future__ import annotations
+
+import logging
+import json
+
+from automailic import net_guard
+from automailic.api._constants import SYSTEM_MAILBOX_ID
+from automailic.api._helpers import _decode_outbound_attachments, _public_origin, build_folder_tree
+from automailic.api.visibility import ConversationVisibility  # Domain 14 — mailbox read visibility
+from automailic.persistence.base import PersistenceNotFoundError  # Domain 14 — connection authority
+from automailic.api.models import ConfirmConnectionRequest, MailFlagsRequest, MailForwardRequest, MailMoveRequest, MailReplyRequest, MailSendRequest, SsoCallbackRequest
+from automailic.domain import AutomationMode, ConversationRecord, ConversationState
+from automailic.email import AuthorizationError, OutboundMessage
+from automailic.events import ConversationCreatedPayload, EmailArchivedPayload, EmailDeletedPayload, EmailFlaggedPayload, EmailForwardedPayload, EmailMovedPayload, EmailSentPayload, EventSource, EventType, create_event, generate_event_id
+from fastapi import HTTPException, Header, Query, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
+
+logger = logging.getLogger(__name__)
+
+
+async def _restart_watch_if_connected(deps, resolved_tenant: str, mailbox_id: str, result: object) -> None:
+    """After a successful (re)connection, bring the mailbox's ingest watch back to life.
+
+    A watch that died on an expired token stays dead until restart; the user's fresh
+    sign-in is exactly the moment to resume polling (and run the first-time backfill).
+    Best-effort — never fails the sign-in response.
+    """
+    supervisor = getattr(deps, "mail_watch_supervisor", None)
+    if supervisor is None or not isinstance(result, dict) or not result.get("ok"):
+        return
+    target = result.get("mailbox_id") or mailbox_id
+    if not target or target == SYSTEM_MAILBOX_ID:
+        return
+    try:
+        await supervisor.restart_mailbox(resolved_tenant, str(target))
+        # Mailbox tools were hidden while the mailbox was unusable; make them reappear now
+        # rather than after the readiness cache expires.
+        from automailic.bootstrap import invalidate_tool_readiness
+
+        invalidate_tool_readiness(resolved_tenant)
+    except Exception:  # noqa: BLE001
+        logger.exception("mail-watch: restart after sign-in failed for %s/%s", resolved_tenant, target)
+
+
+def register(app, deps):
+    # Domain 14 — a mail read needs mailbox visibility (visibility.require_mailbox_visible,
+    # checked before any driver call); conversation summaries riding on mail payloads are
+    # dropped when the caller may not see that conversation. Rule: automailic/api/visibility.py.
+    visibility = ConversationVisibility(deps)
+
+    async def _require_connection_authority(
+        request: Request, tenant: str, mailbox_id: str, conversation_id: str | None
+    ) -> None:
+        """Managing a mailbox's connection (SSO tokens, the went-live check) needs live
+        authority over the mailbox the setup service will actually touch — the system or an
+        unknown id resolves to a real one, so check that one — and the chat to wake must be
+        one the caller may act on. A no-op for the trusted host (no session)."""
+        if not visibility.has_session(request):
+            return
+        try:
+            target = await deps.runtime.setup_service._real_mailbox(
+                tenant, None if mailbox_id == SYSTEM_MAILBOX_ID else mailbox_id
+            )
+        except PersistenceNotFoundError:
+            target = None  # nothing to manage yet: the service answers "no_mailbox"
+        if target is not None:
+            await visibility.require_mailbox_authority(request, tenant, target)
+        if conversation_id:
+            await visibility.require_actionable(request, tenant, conversation_id)
+
+    @app.get("/api/mail/mailboxes")
+    async def list_mail_mailboxes(
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        mailboxes = await deps.async_persistence.list_mailboxes(resolved_tenant_id)
+        access = await visibility.access(request, resolved_tenant_id)
+        # The tenant-level system mailbox stays listed: it hosts chats, not anyone's mail.
+        mailboxes = [m for m in mailboxes if m.id == SYSTEM_MAILBOX_ID or access.can_see_mailbox(m.id)]
+        payload = {
+            "mailboxes": [
+                {
+                    "mailbox_id": mailbox.id,
+                    "provider": mailbox.provider,
+                    "address": mailbox.address,
+                    "user_id": mailbox.user_id,
+                    "configured": bool(mailbox.connection_config_ref or mailbox.settings.get("connection")),
+                }
+                for mailbox in mailboxes
+            ]
+        }
+        # "Sync now" (docs/mail-push.md): when each mailbox last synced and whether its mail
+        # watch can sync ({last_synced_at, sync_status}), from the watch state — no provider call.
+        supervisor = getattr(deps, "mail_watch_supervisor", None)
+        if supervisor is not None:
+            for row in payload["mailboxes"]:
+                if row["mailbox_id"] != SYSTEM_MAILBOX_ID:
+                    row.update(await supervisor.sync_summary(resolved_tenant_id, row["mailbox_id"]))
+        return payload
+
+    @app.post("/api/mail/{mailbox_id}/sync")
+    async def sync_mail(
+        mailbox_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """Check this mailbox for new mail now — the inbox's Sync button (docs/mail-push.md).
+
+        Pokes the mailbox's mail watch so it polls at once and waits briefly for that poll,
+        never starting a second, concurrent one: concurrent calls share it, and a sync that
+        finished a few seconds ago answers instead (the per-mailbox rate limit). New mail then
+        reaches the UI the usual way. Seeing the mailbox is enough: a sync only fetches what
+        the watch would fetch anyway. Returns ``{mailbox_id, status, new_messages, synced_at,
+        error, coalesced}``; a problem is a ``status`` (``pending``, ``needs_sign_in``,
+        ``error``, ``unsupported``), not an HTTP error.
+        """
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        mailbox = await deps.async_persistence.get_mailbox(resolved_tenant_id, mailbox_id)
+        if mailbox.id == SYSTEM_MAILBOX_ID or mailbox.provider == "system" or mailbox.settings.get("system_mailbox"):
+            raise HTTPException(status_code=404, detail="this mailbox has no mail to sync")
+        from automailic.api.routes.connections import scrub_error  # noqa: PLC0415
+
+        result = await deps.mail_watch_supervisor.sync_now(resolved_tenant_id, mailbox.id)
+        return {
+            "mailbox_id": mailbox.id,
+            "status": result.get("status"),
+            "new_messages": int(result.get("new_messages") or 0),
+            "synced_at": result.get("synced_at"),
+            "error": scrub_error(result.get("error")),
+            "coalesced": bool(result.get("coalesced")),
+        }
+
+    @app.post("/api/mail/{mailbox_id}/healthcheck")
+    async def mail_healthcheck(
+        mailbox_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        return await deps.runtime.setup_service.healthcheck_mailbox(
+            resolved_tenant_id,
+            None if mailbox_id == SYSTEM_MAILBOX_ID else mailbox_id,
+        )
+
+    @app.post("/api/mail/{mailbox_id}/confirm-connection")
+    async def mail_confirm_connection(
+        mailbox_id: str,
+        payload: ConfirmConnectionRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """Heartbeat target: run a healthcheck and, on the configured→authorized rising
+        edge, wake the agent in the given conversation to celebrate. Idempotent — the
+        celebration fires once per elevation, so the UI can poll this freely."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await _require_connection_authority(request, resolved_tenant_id, mailbox_id, payload.conversation_id)
+        result = await deps.runtime.setup_service.confirm_connection(
+            resolved_tenant_id,
+            None if mailbox_id == SYSTEM_MAILBOX_ID else mailbox_id,
+            conversation_id=payload.conversation_id,
+        )
+        await _restart_watch_if_connected(deps, resolved_tenant_id, mailbox_id, result)
+        return result
+
+    @app.get("/api/mail/{mailbox_id}/sso-descriptor")
+    async def mail_sso_descriptor(
+        mailbox_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        descriptor = await deps.runtime.setup_service.sso_descriptor(
+            resolved_tenant_id,
+            None if mailbox_id == SYSTEM_MAILBOX_ID else mailbox_id,
+        )
+        # The redirect URI must match how the browser actually reached us (and what's
+        # registered in Azure) — derive it from the request, not a hardcoded origin.
+        descriptor["redirect_uri"] = _public_origin(request)
+        return descriptor
+
+    @app.post("/api/mail/{mailbox_id}/sso-callback")
+    async def mail_sso_callback(
+        mailbox_id: str,
+        payload: SsoCallbackRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await _require_connection_authority(request, resolved_tenant_id, mailbox_id, payload.conversation_id)
+        result = await deps.runtime.setup_service.complete_sso(
+            resolved_tenant_id,
+            None if mailbox_id == SYSTEM_MAILBOX_ID else mailbox_id,
+            access_token=payload.access_token,
+            expires_at=payload.expires_at,
+            account_username=payload.account_username,
+            conversation_id=payload.conversation_id,
+        )
+        await _restart_watch_if_connected(deps, resolved_tenant_id, mailbox_id, result)
+        return result
+
+    @app.post("/api/mail/webhooks/graph")
+    async def graph_webhook(request: Request):
+        """Microsoft Graph change-notification receiver (WS-MW).
+
+        Two flows: (1) subscription validation — Graph calls with a
+        ``validationToken`` query param that must be echoed verbatim as
+        ``text/plain`` within seconds; (2) change notifications — a JSON body of
+        ``{value: [{subscriptionId, clientState, resourceData:{id}}...]}``. We
+        resolve the owning mailbox from the subscription id, let the driver
+        authenticate (clientState) and extract changed ids, then ingest them.
+        """
+        validation_token = request.query_params.get("validationToken")
+        if validation_token is not None:
+            return PlainTextResponse(validation_token)
+
+        body = await request.body()
+        try:
+            envelope = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            return JSONResponse(status_code=202, content={"status": "ignored"})
+        notifications = envelope.get("value") or []
+        subscription_id = next(
+            (n.get("subscriptionId") for n in notifications if n.get("subscriptionId")),
+            None,
+        )
+        if subscription_id is None:
+            return JSONResponse(status_code=202, content={"status": "ignored"})
+
+        resolved = await deps.mail_watch_supervisor.find_mailbox_by_subscription(subscription_id)
+        if resolved is None:
+            # Unknown subscription (stale, or belongs to another instance) — ack so
+            # Graph doesn't retry-storm, but do nothing.
+            return JSONResponse(status_code=202, content={"status": "unknown_subscription"})
+        tenant_id, mailbox_id = resolved
+        driver = await deps.get_mailbox_driver(tenant_id, mailbox_id)
+        headers = {key: value for key, value in request.headers.items()}
+        parsed = await driver.parse_webhook(headers, body)
+        if not parsed.verified:
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"code": "webhook_unverified", "message": "clientState mismatch"}},
+            )
+        if parsed.changed_message_ids:
+            for provider_message_id in parsed.changed_message_ids:
+                await deps.mail_watch_supervisor.ingest_provider_message(
+                    tenant_id, mailbox_id, provider_message_id
+                )
+        else:
+            # Notification with no explicit ids ("something changed") — drain the feed.
+            await deps.mail_watch_supervisor.drain(tenant_id, mailbox_id)
+        return JSONResponse(status_code=202, content={"status": "accepted"})
+
+    @app.post("/api/mail/webhooks/gmail")
+    async def gmail_webhook(request: Request):
+        """Gmail Pub/Sub push receiver — not implemented this phase (WS-E stub)."""
+        return JSONResponse(
+            status_code=501,
+            content={"error": {"code": "not_implemented", "message": "Gmail webhook not implemented"}},
+        )
+
+    @app.get("/api/mail/{mailbox_id}/folders")
+    async def list_mail_folders(
+        mailbox_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        folders = await driver.list_folders(mailbox_id)
+        # Labels/categories are optional metadata and live behind a *different*
+        # permission than folders (Graph categories need MailboxSettings.Read, which a
+        # mail-scoped token may lack). A categories permission gap must not break folder
+        # browsing, so degrade to no labels rather than failing the whole request.
+        try:
+            labels = await driver.list_labels(mailbox_id)
+        except AuthorizationError:
+            labels = []
+        # WS1 (US-UMT-F01): prefer a driver-reported tree (real unread/total) when
+        # the provider supports it; otherwise derive the hierarchy from folder
+        # paths with null counts (never fabricate counts). Back-compat: keep the
+        # flat folders/labels arrays for the frontend migration window.
+        if hasattr(driver, "list_folder_tree"):
+            raw_tree = await driver.list_folder_tree(mailbox_id)
+            tree = [node.model_dump(mode="json") if hasattr(node, "model_dump") else node for node in raw_tree]
+        else:
+            tree = build_folder_tree(folders)
+        return {
+            "mailbox_id": mailbox_id,
+            "tree": tree,
+            "folders": folders,
+            "labels": labels,
+        }
+
+    @app.post("/api/mail/{mailbox_id}/send")
+    async def send_mail(
+        mailbox_id: str,
+        payload: MailSendRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        deps._require_mailbox_access(request, mailbox_id)
+        mailbox = await deps.async_persistence.get_mailbox(resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        outbound = OutboundMessage(
+            to=payload.to,
+            cc=payload.cc,
+            bcc=payload.bcc,
+            subject=payload.subject,
+            text_body=payload.body,
+            html_body=payload.body_html,
+            attachments=_decode_outbound_attachments(payload.attachments),
+        )
+        message_id = await driver.send_message(mailbox_id, outbound)
+        # A brand-new compose starts a new thread conversation.
+        conversation_id = generate_event_id()
+        conversation = ConversationRecord(
+            id=conversation_id,
+            tenant_id=resolved_tenant_id,
+            mailbox_id=mailbox.id,
+            state=ConversationState.ACTIVE,
+            automation_mode=AutomationMode.ASSISTED,
+            root_message_id=message_id,
+            subject=payload.subject,
+            participants=list(payload.to),
+            labels=[],
+            metadata={"conversation_type": "general"},
+        )
+        await deps.async_persistence.upsert_conversation(conversation)
+        await deps.runtime.conversation_manager.append_event(
+            resolved_tenant_id,
+            conversation_id,
+            create_event(
+                conversation_id,
+                EventType.CONVERSATION_CREATED,
+                EventSource(kind="user", identity=deps._actor_id(request, mailbox)),
+                ConversationCreatedPayload(
+                    conversation_type="general",
+                    initial_message_id=message_id,
+                    mailbox_id=mailbox.id,
+                    automation_mode=conversation.automation_mode,
+                ),
+            ),
+            dispatch_wake=False,
+        )
+        event = await deps._append_manual_event(
+            resolved_tenant_id,
+            conversation,
+            EventType.EMAIL_SENT,
+            EmailSentPayload(
+                message_id=message_id,
+                to=list(payload.to),
+                cc=list(payload.cc),
+                bcc=list(payload.bcc),
+                subject=payload.subject,
+                body_preview=(payload.body or "")[:200],
+                sent_by=deps._actor_id(request, mailbox),
+            ),
+            deps._actor_id(request, mailbox),
+        )
+        return {
+            "message_id": message_id,
+            "conversation_id": conversation_id,
+            "event": event.model_dump(mode="json"),
+        }
+
+    @app.post("/api/mail/{mailbox_id}/reply")
+    async def reply_mail(
+        mailbox_id: str,
+        payload: MailReplyRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        deps._require_mailbox_access(request, mailbox_id)
+        mailbox = await deps.async_persistence.get_mailbox(resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        original = await driver.get_message(mailbox_id, payload.in_reply_to_message_id)
+        recipients = payload.to or [original.raw_headers.get("From", "")]
+        recipients = [address for address in recipients if address]
+        subject = payload.subject or original.raw_headers.get("Subject", "")
+        if subject and not subject.lower().startswith("re:"):
+            subject = f"Re: {subject}"
+        outbound = OutboundMessage(
+            to=recipients,
+            cc=payload.cc,
+            bcc=payload.bcc,
+            subject=subject,
+            text_body=payload.body,
+            html_body=payload.body_html,
+            in_reply_to=original.message_id,
+            attachments=_decode_outbound_attachments(payload.attachments),
+        )
+        sent_message_id = await driver.send_reply(mailbox_id, payload.in_reply_to_message_id, outbound)
+        conversation, _, _ = await deps.get_or_materialize_conversation(
+            resolved_tenant_id, mailbox_id, payload.in_reply_to_message_id, raw_message=original
+        )
+        event = await deps._append_manual_event(
+            resolved_tenant_id,
+            conversation,
+            EventType.EMAIL_SENT,
+            EmailSentPayload(
+                message_id=sent_message_id,
+                in_reply_to=original.message_id,
+                to=list(recipients),
+                cc=list(payload.cc),
+                bcc=list(payload.bcc),
+                subject=subject,
+                body_preview=(payload.body or "")[:200],
+                sent_by=deps._actor_id(request, mailbox),
+            ),
+            deps._actor_id(request, mailbox),
+        )
+        return {
+            "message_id": sent_message_id,
+            "conversation_id": conversation.id,
+            "event": event.model_dump(mode="json"),
+        }
+
+    @app.post("/api/mail/{mailbox_id}/forward")
+    async def forward_mail(
+        mailbox_id: str,
+        payload: MailForwardRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        deps._require_mailbox_access(request, mailbox_id)
+        mailbox = await deps.async_persistence.get_mailbox(resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        from automailic.email_tools import (
+            build_forward_html,
+            build_forward_text,
+            join_text_sections,
+            merge_html_sections,
+            resolve_forwarded_attachments,
+            text_to_html,
+        )
+
+        original = await driver.get_message(mailbox_id, payload.original_message_id)
+        subject = original.raw_headers.get("Subject", "")
+        if subject and not subject.lower().startswith("fwd:"):
+            subject = f"Fwd: {subject}"
+        # Append the quoted original (headers + body) below the user's note, and carry the
+        # original's attachments — same as the agent's forward, so the recipient sees the
+        # forwarded content (was a Domain 05 gap: the endpoint referenced but didn't quote).
+        note_text = payload.body_prepended or ""
+        combined_text = join_text_sections(note_text, build_forward_text(original))
+        combined_html = merge_html_sections(text_to_html(note_text), build_forward_html(original))
+        forwarded_files = await resolve_forwarded_attachments(
+            driver, mailbox_id, payload.original_message_id, original
+        )
+        outbound = OutboundMessage(
+            to=payload.to,
+            cc=payload.cc,
+            subject=subject,
+            text_body=combined_text,
+            html_body=combined_html,
+            references=[original.message_id] if original.message_id else [],
+            attachments=[*_decode_outbound_attachments(payload.attachments), *forwarded_files],
+        )
+        message_id = await driver.send_message(mailbox_id, outbound)
+        conversation, _, _ = await deps.get_or_materialize_conversation(
+            resolved_tenant_id, mailbox_id, payload.original_message_id, raw_message=original
+        )
+        await deps._append_manual_event(
+            resolved_tenant_id,
+            conversation,
+            EventType.EMAIL_SENT,
+            EmailSentPayload(
+                message_id=message_id,
+                to=list(payload.to),
+                cc=list(payload.cc),
+                subject=subject,
+                body_preview=(payload.body_prepended or "")[:200],
+                sent_by=deps._actor_id(request, mailbox),
+            ),
+            deps._actor_id(request, mailbox),
+        )
+        event = await deps._append_manual_event(
+            resolved_tenant_id,
+            conversation,
+            EventType.EMAIL_FORWARDED,
+            EmailForwardedPayload(
+                original_message_id=original.message_id,
+                new_message_id=message_id,
+                to=list(payload.to),
+                body_prepended=payload.body_prepended or None,
+                forwarded_by=deps._actor_id(request, mailbox),
+            ),
+            deps._actor_id(request, mailbox),
+        )
+        return {
+            "message_id": message_id,
+            "conversation_id": conversation.id,
+            "event": event.model_dump(mode="json"),
+        }
+
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/archive")
+    async def archive_mail(
+        mailbox_id: str,
+        provider_message_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        deps._require_mailbox_access(request, mailbox_id)
+        mailbox = await deps.async_persistence.get_mailbox(resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        original = await driver.get_message(mailbox_id, provider_message_id)
+        from_folder = original.folders[0] if original.folders else "INBOX"
+        await driver.archive_message(mailbox_id, provider_message_id)
+        conversation, _, _ = await deps.get_or_materialize_conversation(
+            resolved_tenant_id, mailbox_id, provider_message_id, raw_message=original
+        )
+        event = await deps._append_manual_event(
+            resolved_tenant_id,
+            conversation,
+            EventType.EMAIL_ARCHIVED,
+            EmailArchivedPayload(message_id=original.message_id, from_folder=from_folder),
+            deps._actor_id(request, mailbox),
+        )
+        return {
+            "message_id": original.message_id,
+            "conversation_id": conversation.id,
+            "event": event.model_dump(mode="json"),
+        }
+
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/trash")
+    async def trash_mail(
+        mailbox_id: str,
+        provider_message_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+        permanent: bool = Query(default=False),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        deps._require_mailbox_access(request, mailbox_id)
+        mailbox = await deps.async_persistence.get_mailbox(resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        original = await driver.get_message(mailbox_id, provider_message_id)
+        conversation, _, _ = await deps.get_or_materialize_conversation(
+            resolved_tenant_id, mailbox_id, provider_message_id, raw_message=original
+        )
+        await driver.delete_message(mailbox_id, provider_message_id, permanent=permanent)
+        event = await deps._append_manual_event(
+            resolved_tenant_id,
+            conversation,
+            EventType.EMAIL_DELETED,
+            EmailDeletedPayload(message_id=original.message_id, permanent=permanent),
+            deps._actor_id(request, mailbox),
+        )
+        return {
+            "message_id": original.message_id,
+            "conversation_id": conversation.id,
+            "event": event.model_dump(mode="json"),
+        }
+
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/flags")
+    async def flag_mail(
+        mailbox_id: str,
+        provider_message_id: str,
+        payload: MailFlagsRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        deps._require_mailbox_access(request, mailbox_id)
+        mailbox = await deps.async_persistence.get_mailbox(resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        original = await driver.get_message(mailbox_id, provider_message_id)
+        previous_flags = await driver.get_flags(mailbox_id, provider_message_id)
+        await driver.set_flags(mailbox_id, provider_message_id, payload.flags)
+        updated_flags = await driver.get_flags(mailbox_id, provider_message_id)
+        conversation, _, _ = await deps.get_or_materialize_conversation(
+            resolved_tenant_id, mailbox_id, provider_message_id, raw_message=original
+        )
+        event = await deps._append_manual_event(
+            resolved_tenant_id,
+            conversation,
+            EventType.EMAIL_FLAGGED,
+            EmailFlaggedPayload(
+                message_id=original.message_id,
+                flags_set=updated_flags,
+                previous_flags=previous_flags,
+            ),
+            deps._actor_id(request, mailbox),
+        )
+        return {
+            "message_id": original.message_id,
+            "conversation_id": conversation.id,
+            "flags": updated_flags,
+            "event": event.model_dump(mode="json"),
+        }
+
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/move")
+    async def move_mail(
+        mailbox_id: str,
+        provider_message_id: str,
+        payload: MailMoveRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        deps._require_mailbox_access(request, mailbox_id)
+        mailbox = await deps.async_persistence.get_mailbox(resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        original = await driver.get_message(mailbox_id, provider_message_id)
+        from_folder = original.folders[0] if original.folders else "INBOX"
+        await driver.move_message(mailbox_id, provider_message_id, payload.folder)
+        conversation, _, _ = await deps.get_or_materialize_conversation(
+            resolved_tenant_id, mailbox_id, provider_message_id, raw_message=original
+        )
+        event = await deps._append_manual_event(
+            resolved_tenant_id,
+            conversation,
+            EventType.EMAIL_MOVED,
+            EmailMovedPayload(
+                message_id=original.message_id,
+                from_folder=from_folder,
+                to_folder=payload.folder,
+            ),
+            deps._actor_id(request, mailbox),
+        )
+        return {
+            "message_id": original.message_id,
+            "conversation_id": conversation.id,
+            "event": event.model_dump(mode="json"),
+        }
+
+    @app.get("/api/mail/{mailbox_id}/messages")
+    async def list_mail_messages(
+        mailbox_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+        folder: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        page_size: int = Query(default=50, ge=1, le=200),
+        sort: str = Query(default="date_desc"),
+        cursor: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        next_cursor: str | None = None
+        if q:
+            rows = await driver.search_messages(mailbox_id, q, folder=folder)
+        elif hasattr(driver, "list_messages_page"):
+            rows, next_cursor = await driver.list_messages_page(
+                mailbox_id, folder=folder, page_cursor=cursor, page_size=page_size, sort=sort
+            )
+        else:
+            rows = await driver.list_messages(mailbox_id, folder=folder, page_size=page_size, sort=sort)
+        messages: list[dict[str, object]] = []
+        for row in rows:
+            item = await deps.summarize_message_list_item(resolved_tenant_id, mailbox_id, row)
+            item["conversation"] = await visibility.visible_summary(request, resolved_tenant_id, item.get("conversation"))
+            messages.append(item)
+        return {
+            "mailbox_id": mailbox_id,
+            "messages": messages,
+            "next_cursor": next_cursor,
+        }
+
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/body")
+    async def get_mail_message_body(
+        mailbox_id: str,
+        provider_message_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+        body_format: str = Query(default="html", alias="format"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        return {
+            "mailbox_id": mailbox_id,
+            "provider_message_id": provider_message_id,
+            "format": body_format,
+            "body": await driver.get_message_body(mailbox_id, provider_message_id, format=body_format),
+        }
+
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/headers")
+    async def get_mail_message_headers(
+        mailbox_id: str,
+        provider_message_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        return {
+            "mailbox_id": mailbox_id,
+            "provider_message_id": provider_message_id,
+            "headers":await driver.get_message_headers(mailbox_id, provider_message_id),
+        }
+
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/conversation")
+    async def get_mail_message_conversation(
+        mailbox_id: str,
+        provider_message_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        detail = await deps.message_detail_payload(resolved_tenant_id, mailbox_id, provider_message_id)
+        return {"conversation": await visibility.visible_summary(request, resolved_tenant_id, detail["conversation"])}
+
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/conversation")
+    async def create_mail_message_conversation(
+        mailbox_id: str,
+        provider_message_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        deps._require_mailbox_access(request, mailbox_id)
+        # Thread-complete from the mailserver so the conversation holds the whole
+        # thread (not just the opened message) and is keyed on the oldest message.
+        conversation = await deps.materialize_thread(resolved_tenant_id, mailbox_id, provider_message_id)
+        return {"conversation": await deps.summarize_conversation(conversation)}
+
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}")
+    async def get_mail_message(
+        mailbox_id: str,
+        provider_message_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        proxy_base = f"{request.base_url.scheme}://{request.base_url.netloc}"
+        detail = await deps.message_detail_payload(
+            resolved_tenant_id, mailbox_id, provider_message_id, image_proxy_base=proxy_base
+        )
+        detail["conversation"] = await visibility.visible_summary(request, resolved_tenant_id, detail["conversation"])
+        return detail
+
+    @app.get("/api/mail/{mailbox_id}/image-proxy")
+    async def proxy_remote_image(
+        mailbox_id: str,
+        request: Request,
+        url: str = Query(...),
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+        tenant: str | None = Query(default=None),
+    ) -> Response:
+        """Opt-in proxy for remote inline images. Gated on the mailbox's `mail.remote_images`
+        policy being "proxy"; SSRF-guarded and bounded. `tenant` is accepted as a query param
+        so a plain <img> (which can't set headers) inside the display iframe still works —
+        but only as a header stand-in: a session's pinned tenant always wins (mismatch → 403)."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id or tenant)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        if await deps.remote_image_mode(resolved_tenant_id, mailbox_id) != "proxy":
+            raise HTTPException(status_code=403, detail="Remote image proxying is disabled")
+        fetched = await net_guard.fetch_remote_image_bytes(url)
+        if fetched is None:
+            raise HTTPException(status_code=404, detail="Image could not be fetched")
+        data, content_type = fetched
+        return Response(
+            content=data,
+            media_type=content_type,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=3600",
+            },
+        )
+
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/attachments")
+    async def list_mail_attachments(
+        mailbox_id: str,
+        provider_message_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """List a message's attachments (T07.C2) — id/filename/type/size, and whether the
+        part is inline (a cid: image referenced by the body) vs a standalone attachment."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        descriptors = await driver.list_attachments(mailbox_id, provider_message_id)
+        return {
+            "attachments": [
+                {
+                    "id": d.id,
+                    "filename": d.filename,
+                    "mime_type": d.mime_type,
+                    "size_bytes": d.size_bytes,
+                    "inline": d.disposition == "inline" or d.content_id is not None,
+                }
+                for d in descriptors
+            ]
+        }
+
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/attachments/{attachment_id}")
+    async def get_mail_attachment(
+        mailbox_id: str,
+        provider_message_id: str,
+        attachment_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+        tenant: str | None = Query(default=None),
+        download: bool = Query(default=False),
+    ) -> Response:
+        """Return one attachment's bytes for download/preview. ``tenant`` is accepted as a
+        query param so a plain <a download> / <img> (which can't set headers) still works —
+        only as a header stand-in: a session's pinned tenant always wins (mismatch → 403).
+        Non-image parts are always served as a download (with nosniff) to avoid rendering
+        untrusted HTML/SVG same-origin; images may be served inline for preview."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id or tenant)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        descriptors = await driver.list_attachments(mailbox_id, provider_message_id)
+        descriptor = next((d for d in descriptors if d.id == attachment_id), None)
+        content = await driver.get_attachment(mailbox_id, provider_message_id, attachment_id)
+        media_type = descriptor.mime_type if descriptor else "application/octet-stream"
+        filename = (descriptor.filename if descriptor else attachment_id).replace('"', "")
+        is_image = media_type.startswith("image/")
+        disposition = "inline" if (is_image and not download) else "attachment"
+        return Response(
+            content=content,
+            media_type=media_type if is_image else "application/octet-stream",
+            headers={
+                "Content-Disposition": f'{disposition}; filename="{filename}"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )

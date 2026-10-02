@@ -1,0 +1,13 @@
+# Claim — Lane C (Auditability)
+- agent:        agent-ae03f5a1b93390200
+- branch:       domain-14-deployment (worktree)
+- status:       CLAIMED
+- tasks:        T14.C1, T14.C2
+- claimed_at:   2026-06-26T00:00:00Z
+- updated_at:   2026-06-26T00:00:00Z
+- owned_files:  [src/automailic/audit.py, src/automailic/persistence/audit_store.py, tests/test_audit.py]
+- hot_edits:    # to be filled on completion
+- tests_added:  # to be filled on completion
+- suite:        # to be filled on completion
+- blockers:     none
+- notes:        T14.C2 decrypt-audit closes secret-security.md §9 Tier-1 item

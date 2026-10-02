@@ -1,0 +1,13 @@
+# Claim — Lane B (Network hardening)
+- agent:        agent-a97704717e658687d
+- branch:       domain-14-deployment (worktree)
+- status:       CLAIMED
+- tasks:        T14.B1, T14.B2
+- claimed_at:   2026-06-26T00:00:00Z
+- updated_at:   2026-06-26T00:00:00Z
+- owned_files:  [src/automailic/api/rate_limit.py, src/automailic/cli.py, tests/test_rate_limit.py]
+- hot_edits:    # to be filled at NEEDS_INTEGRATION
+- tests_added:  # to be filled at NEEDS_INTEGRATION
+- suite:        # to be filled at NEEDS_INTEGRATION
+- blockers:     none
+- notes:        T14.B1 = per-principal + per-IP rate limits + request-size caps on chat/agent and auth endpoints; T14.B2 = server-mode HTTPS enforcement parity (refuse plaintext bind when not local_mode)

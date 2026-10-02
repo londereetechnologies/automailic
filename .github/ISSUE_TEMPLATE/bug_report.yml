@@ -1,0 +1,42 @@
+name: Bug report
+description: Something doesn't work the way it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please don't report security vulnerabilities here; see SECURITY.md.
+        Remove email addresses, message contents and API keys from anything you paste.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. automailic serve
+        2. ...
+  - type: input
+    id: version
+    attributes:
+      label: Automailic version or commit
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Mail provider
+      options: [Microsoft 365 / Graph, Gmail, IMAP/SMTP, Local sandbox, Not mail-related]
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, model provider, browser if it's a UI issue.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      render: text

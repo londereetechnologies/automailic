@@ -1,0 +1,38 @@
+{
+  "name": "automailic",
+  "displayName": "Automailic",
+  "version": "0.1.0",
+  "description": "Connect Claude Code to automailic, the email-automation workspace: work the tasks its agent delegates (documents, analysis), read conversations with email content labelled untrusted, pull and push files, and post instructions to its agent.",
+  "author": {
+    "name": "Londeree Technologies"
+  },
+  "license": "MIT",
+  "keywords": ["automailic", "email", "delegation", "mcp", "documents"],
+  "userConfig": {
+    "automailic_command": {
+      "type": "string",
+      "title": "automailic command",
+      "description": "How to run the automailic CLI, e.g. automailic or /path/to/automailic/.venv/bin/automailic.",
+      "default": "automailic"
+    },
+    "automailic_url": {
+      "type": "string",
+      "title": "automailic URL",
+      "description": "Leave empty to use the saved local server (https://127.0.0.1:3000 by default) or the client config written by `automailic apps register --write-client-config`.",
+      "default": ""
+    },
+    "automailic_token": {
+      "type": "string",
+      "title": "App token",
+      "description": "Leave empty when `automailic apps register --write-client-config` saved the token on this machine; otherwise paste the app token automailic showed you.",
+      "sensitive": true,
+      "default": ""
+    }
+  },
+  "channels": [
+    {
+      "server": "automailic",
+      "displayName": "Automailic"
+    }
+  ]
+}

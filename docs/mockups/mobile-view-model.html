@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Automailic — mobile view-model mockup</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script>tailwind.config = { theme: { extend: { colors: { accent: "#0b7285" } } } };</script>
+<style>
+  body { background:
+      radial-gradient(circle at top left, rgba(11,114,133,.14), transparent 34%),
+      radial-gradient(circle at top right, rgba(245,158,11,.10), transparent 30%),
+      linear-gradient(180deg,#eef6f5 0%,#f9f4ea 52%,#fbfcfd 100%); }
+  .peek { transition: background .15s, transform .35s ease, opacity .35s ease; }
+  .peek:hover { background:#f5f5f4; }
+  .ring1 { box-shadow: 0 0 0 2px rgba(11,114,133,.18); }
+  .scroller { overscroll-behavior: contain; }
+  /* converging close animation */
+  .zone { transition: max-height .38s ease, opacity .30s ease; overflow:hidden; }
+  .stage-thread .listview { display:none; }
+  .stage-list   .threadview { pointer-events:none; }
+  .collapsing .zone { max-height:0 !important; opacity:0; }
+  .collapsing .peek.top { transform: translateY(60%); opacity:.4; }
+  .collapsing .peek.bot { transform: translateY(-60%); opacity:.4; }
+</style>
+</head>
+<body class="min-h-screen text-stone-800">
+
+<div class="mx-auto max-w-6xl px-5 py-8">
+  <header class="mb-6">
+    <h1 class="text-xl font-semibold text-stone-900">Automailic — mobile view-model mockup</h1>
+    <p class="mt-1 text-sm text-stone-500">
+      <b>Peek = return to list</b>: tapping the top/bottom peek collapses the thread and the two bars
+      converge — the list closes back up (it does <i>not</i> jump to that thread). Open a message by clicking it in the list.
+      <b>Hybrid chip anchoring</b>: reply chip in-flow under its message; forward chip pinned above the composer.
+      <b>Read tracking</b>: scroll the conversation — unread dots clear as each message comes on-screen.
+    </p>
+    <p class="mt-1 text-xs text-stone-400">Static mockup · green dashed outline = the single scroller per pane.</p>
+  </header>
+
+  <!-- ================= DESKTOP ================= -->
+  <h2 class="mb-2 text-xs font-semibold uppercase tracking-wide text-stone-400">Desktop — two panes, thread-takeover</h2>
+  <div class="mb-10 flex h-[620px] w-full overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-sm">
+    <!-- sidebar -->
+    <aside class="flex w-60 shrink-0 flex-col border-r border-stone-200 bg-stone-50/60">
+      <div class="px-4 pb-2 pt-4"><h1 class="text-base font-semibold text-stone-800">Automailic</h1></div>
+      <div class="px-3 pb-2"><button class="flex w-full items-center justify-between rounded-lg border border-stone-200 bg-white px-3 py-2 text-sm"><span class="truncate">dana@northwind.co</span><span class="text-stone-400">▾</span></button></div>
+      <div class="flex gap-1 px-2"><span class="flex-1 rounded-lg bg-white px-3 py-1.5 text-center text-sm font-medium text-stone-900 shadow-sm">Inbox</span><span class="flex-1 rounded-lg px-3 py-1.5 text-center text-sm text-stone-500">Chats</span></div>
+      <div class="mt-2 flex-1 space-y-0.5 overflow-y-auto p-2 text-sm">
+        <div class="rounded-lg bg-accent/10 px-3 py-1.5 font-medium text-accent">Inbox <span class="float-right text-stone-400">12</span></div>
+        <div class="px-3 py-1.5 text-stone-600">Sent</div><div class="px-3 py-1.5 text-stone-600">Drafts <span class="float-right text-stone-400">3</span></div><div class="px-3 py-1.5 text-stone-600">Archive</div>
+      </div>
+    </aside>
+
+    <!-- main pane -->
+    <section id="d-stage" class="stage-thread relative flex min-w-0 flex-1 flex-col">
+      <div class="flex items-center gap-3 border-b border-stone-200 px-4 py-2.5">
+        <div class="flex-1 rounded-full border border-stone-200 bg-white px-4 py-1.5 text-sm text-stone-400">Search or ask the agent…</div>
+        <button class="rounded-lg bg-accent px-3 py-1.5 text-sm font-semibold text-white">＋ New message</button>
+      </div>
+
+      <!-- LIST VIEW -->
+      <div class="listview min-h-0 flex-1 overflow-y-auto [outline:2px_dashed_rgba(11,114,133,.35)] [outline-offset:-6px]">
+        <div class="divide-y divide-stone-100">
+          <button onclick="openDesk()" class="block w-full px-5 py-3 text-left hover:bg-stone-50"><div class="flex justify-between"><span class="text-sm text-stone-700">Priya Shah</span><span class="text-[10px] text-stone-400">Mon</span></div><div class="text-sm text-stone-600">Contractor onboarding — IT access</div></button>
+          <button onclick="openDesk()" class="block w-full bg-accent/5 px-5 py-3 text-left hover:bg-stone-50"><div class="flex justify-between"><span class="text-sm font-semibold text-stone-900">Dana Wright</span><span class="text-[10px] text-stone-400">Tue</span></div><div class="text-sm font-medium text-stone-900">Q3 budget approval</div><div class="truncate text-xs text-stone-400">Approving the revised budget — can you confirm…</div></button>
+          <button onclick="openDesk()" class="block w-full px-5 py-3 text-left hover:bg-stone-50"><div class="flex justify-between"><span class="text-sm text-stone-700">Accounts Payable</span><span class="text-[10px] text-stone-400">Tue</span></div><div class="text-sm text-stone-600">Invoice #882 — payment terms</div></button>
+        </div>
+      </div>
+
+      <!-- THREAD VIEW -->
+      <div class="threadview flex min-h-0 flex-1 flex-col">
+        <button onclick="closeDesk()" class="peek top flex shrink-0 items-center gap-2 border-b border-stone-100 px-4 py-2 text-left">
+          <span class="text-stone-400">↑</span><span class="min-w-0 flex-1 truncate text-xs text-stone-500">Priya Shah — Contractor onboarding</span><span class="text-[10px] text-stone-300">back to list</span>
+        </button>
+
+        <div class="zone flex min-h-0 max-h-[520px] flex-1 flex-col">
+          <div class="flex shrink-0 items-center justify-between gap-3 border-b border-stone-200 px-4 py-2.5">
+            <div class="flex min-w-0 items-center gap-2"><button onclick="closeDesk()" class="rounded-md px-2 py-1 text-xs font-medium text-accent hover:bg-accent/10">‹ All messages</button><span class="truncate text-sm font-semibold text-stone-900">Q3 budget approval</span></div>
+            <div class="flex shrink-0 items-center gap-1.5 text-xs"><span class="rounded-full border border-stone-200 px-2 py-1 text-stone-600">Automation: Assisted ▾</span><span class="rounded-full border border-stone-200 px-2 py-1 text-stone-600">Pause</span></div>
+          </div>
+
+          <div id="d-conv" class="scroller min-h-0 flex-1 overflow-y-auto px-6 py-4 [outline:2px_dashed_rgba(11,114,133,.35)] [outline-offset:-6px]">
+            <div class="mx-auto flex max-w-[680px] flex-col gap-3">
+              <article data-unread class="rounded-xl border border-stone-200 bg-white">
+                <div class="flex items-baseline justify-between px-4 py-2.5"><span class="flex items-center gap-2 text-sm font-medium text-stone-800"><span class="dot h-1.5 w-1.5 rounded-full bg-amber-500"></span>Dana Wright</span><span class="text-[10px] text-stone-400">Mon 9:14am</span></div>
+                <div class="px-4 pb-2 text-sm text-stone-600 [display:-webkit-box] [-webkit-line-clamp:2] [-webkit-box-orient:vertical] overflow-hidden">Hi — sending over the revised Q3 budget for sign-off. Main changes are marketing spend and the new contractor line…</div>
+                <div class="border-t border-stone-100 px-4 py-1.5 text-center text-xs font-medium text-accent">Show more ⌄</div>
+              </article>
+              <div class="flex items-center gap-2 rounded-xl border border-stone-200 bg-stone-50/70 px-4 py-2 text-xs text-stone-600"><span class="text-accent">⚙</span> Agent read budget_q3.xlsx</div>
+              <div class="h-40 shrink-0"></div>
+              <article data-unread class="rounded-xl border border-stone-200 bg-white ring1">
+                <div class="flex items-baseline justify-between px-4 py-2.5"><span class="flex items-center gap-2 text-sm font-medium text-stone-800"><span class="dot h-1.5 w-1.5 rounded-full bg-amber-500"></span>Dana Wright</span><span class="text-[10px] text-stone-400">Tue 3:40pm</span></div>
+                <div class="px-4 pb-2 text-sm leading-relaxed text-stone-700">Approving the revised budget — can you confirm the Q3 marketing line matches the figure we discussed on the call?</div>
+                <div class="border-t border-stone-100 px-4 py-1.5 text-xs text-stone-400"><span class="font-medium text-accent">Show quoted text ⌄</span> · Show less ⌃</div>
+                <!-- in-flow reply chip -->
+                <button onclick="togglePopout()" class="flex w-full items-center gap-2 border-t border-dashed border-accent/40 bg-accent/5 px-4 py-2 text-left">
+                  <span class="text-accent">✎</span><span class="min-w-0 flex-1 truncate text-xs text-stone-700"><b class="text-stone-800">Reply draft</b> · to Dana +1 · “Confirmed — the marketing line matches…”</span><span class="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-700">Edited by AI</span><span class="text-stone-400">›</span>
+                </button>
+              </article>
+              <p class="text-center text-[11px] text-stone-300">— scroll up: dots clear as each message is seen · click reply chip → popout —</p>
+            </div>
+          </div>
+
+          <!-- pinned forward chip -->
+          <button onclick="togglePopout()" class="flex shrink-0 items-center gap-2 border-t border-stone-200 bg-amber-50/60 px-6 py-2 text-left">
+            <span class="text-amber-600">⤳</span><span class="min-w-0 flex-1 truncate text-xs text-stone-700"><b class="text-stone-800">Forward draft</b> · to legal@northwind.co · “Looping you in on the Q3 sign-off…”</span><span class="text-stone-400">›</span>
+          </button>
+          <div class="shrink-0 border-t border-stone-200 px-6 py-3"><div class="relative mx-auto max-w-[680px] rounded-2xl border border-stone-200 bg-white px-4 py-3 text-sm text-stone-400 shadow-sm">Message the agent about this thread…<span class="absolute bottom-2.5 right-3 grid h-7 w-7 place-items-center rounded-full bg-accent text-white">↑</span></div></div>
+        </div>
+
+        <button onclick="closeDesk()" class="peek bot flex shrink-0 items-center gap-2 border-t border-stone-100 px-4 py-2 text-left">
+          <span class="text-stone-400">↓</span><span class="min-w-0 flex-1 truncate text-xs text-stone-500">Accounts Payable — Invoice #882</span><span class="text-[10px] text-stone-300">back to list</span>
+        </button>
+      </div>
+
+      <!-- popout -->
+      <div id="popout" class="pointer-events-none absolute inset-0 z-20 hidden items-end justify-center pb-4">
+        <div class="pointer-events-auto w-[560px] max-w-[92%] overflow-hidden rounded-2xl border border-stone-300 bg-white shadow-2xl">
+          <div class="flex items-center justify-between border-b border-stone-100 px-4 py-2.5"><span class="text-sm font-semibold text-stone-800">Reply to Dana</span><button onclick="togglePopout()" class="text-stone-400 hover:text-stone-700">✕</button></div>
+          <div class="space-y-2 px-4 py-3 text-sm"><div class="border-b border-stone-100 pb-2 text-stone-500">To: <span class="text-stone-800">Dana Wright ×</span> &nbsp; +Cc</div><div class="border-b border-stone-100 pb-2 text-stone-500">Subject: <span class="text-stone-800">Re: Q3 budget approval</span></div><div class="max-h-40 overflow-y-auto py-1 text-stone-700">Confirmed — the marketing line matches the $48k we agreed on the call. I’ll send it to finance today.</div></div>
+          <div class="flex items-center justify-between border-t border-stone-100 bg-stone-50/70 px-4 py-2"><span class="text-[11px] text-stone-400">✨ Edit with AI — nothing sends until Send</span><button class="rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white">Send reply</button></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ================= MOBILE ================= -->
+  <h2 class="mb-2 text-xs font-semibold uppercase tracking-wide text-stone-400">Mobile — single pane, navigation stack (375px)</h2>
+  <div class="flex flex-wrap items-start gap-6">
+    <div class="relative h-[680px] w-[360px] shrink-0 overflow-hidden rounded-[28px] border-[6px] border-stone-800 bg-white shadow-xl">
+      <div id="m-stage" class="stage-thread relative flex h-full flex-col">
+        <div class="flex items-center gap-2 border-b border-stone-200 px-3 py-2.5">
+          <button onclick="toggleDrawer()" class="grid h-9 w-9 place-items-center rounded-lg text-stone-600 hover:bg-stone-100">☰</button>
+          <span class="min-w-0 flex-1 truncate text-sm font-semibold text-stone-900"><span class="threadview">Q3 budget approval</span><span class="listview">Inbox</span></span>
+          <span class="threadview rounded-full border border-stone-200 px-2 py-1 text-[11px] text-stone-600">Assisted ▾</span>
+        </div>
+
+        <!-- LIST -->
+        <div class="listview min-h-0 flex-1 overflow-y-auto [outline:2px_dashed_rgba(11,114,133,.35)] [outline-offset:-5px]">
+          <div class="divide-y divide-stone-100">
+            <button onclick="openMob()" class="block w-full px-3 py-3 text-left"><div class="flex justify-between"><span class="text-sm text-stone-700">Priya Shah</span><span class="text-[10px] text-stone-400">Mon</span></div><div class="text-sm text-stone-600">Contractor onboarding — IT access</div></button>
+            <button onclick="openMob()" class="block w-full bg-accent/5 px-3 py-3 text-left"><div class="flex justify-between"><span class="text-sm font-semibold text-stone-900">Dana Wright</span><span class="text-[10px] text-stone-400">Tue</span></div><div class="text-sm font-medium text-stone-900">Q3 budget approval</div><div class="truncate text-xs text-stone-400">Approving the revised budget…</div></button>
+            <button onclick="openMob()" class="block w-full px-3 py-3 text-left"><div class="flex justify-between"><span class="text-sm text-stone-700">Accounts Payable</span><span class="text-[10px] text-stone-400">Tue</span></div><div class="text-sm text-stone-600">Invoice #882 — payment terms</div></button>
+          </div>
+        </div>
+
+        <!-- THREAD -->
+        <div class="threadview flex min-h-0 flex-1 flex-col">
+          <button onclick="closeMob()" class="peek top flex w-full items-center gap-2 border-b border-stone-100 px-3 py-2 text-left"><span class="text-stone-400">↑</span><span class="min-w-0 flex-1 truncate text-xs text-stone-500">Priya Shah — Contractor onboarding</span><span class="text-[10px] text-stone-300">back to list</span></button>
+          <div class="zone flex min-h-0 max-h-[560px] flex-1 flex-col">
+            <div id="m-conv" class="scroller min-h-0 flex-1 overflow-y-auto px-3 py-3 [outline:2px_dashed_rgba(11,114,133,.35)] [outline-offset:-5px]">
+              <div class="flex flex-col gap-2.5">
+                <article data-unread class="rounded-xl border border-stone-200 bg-white"><div class="flex items-baseline justify-between px-3 py-2"><span class="flex items-center gap-2 text-sm font-medium"><span class="dot h-1.5 w-1.5 rounded-full bg-amber-500"></span>Dana Wright</span><span class="text-[10px] text-stone-400">Mon</span></div><div class="px-3 pb-2 text-sm text-stone-600 [display:-webkit-box] [-webkit-line-clamp:2] [-webkit-box-orient:vertical] overflow-hidden">Hi — sending over the revised Q3 budget for sign-off…</div><div class="border-t border-stone-100 py-1.5 text-center text-xs font-medium text-accent">Show more ⌄</div></article>
+                <div class="flex items-center gap-2 rounded-xl border border-stone-200 bg-stone-50/70 px-3 py-2 text-xs text-stone-600"><span class="text-accent">⚙</span> Agent read budget_q3.xlsx</div>
+                <div class="h-44 shrink-0"></div>
+                <article data-unread class="rounded-xl border border-stone-200 bg-white ring1"><div class="flex items-baseline justify-between px-3 py-2"><span class="flex items-center gap-2 text-sm font-medium"><span class="dot h-1.5 w-1.5 rounded-full bg-amber-500"></span>Dana Wright</span><span class="text-[10px] text-stone-400">Tue</span></div><div class="px-3 pb-2 text-sm leading-relaxed text-stone-700">Approving the revised budget — can you confirm the Q3 marketing line matches what we discussed?</div><div class="border-t border-stone-100 px-3 py-1.5 text-xs text-stone-400"><span class="font-medium text-accent">Show quoted text ⌄</span></div>
+                  <button onclick="openSurface()" class="flex w-full items-center gap-2 border-t border-dashed border-accent/40 bg-accent/5 px-3 py-2 text-left"><span class="text-accent">✎</span><span class="min-w-0 flex-1 truncate text-xs text-stone-700"><b>Reply draft</b> · to Dana +1 · “Confirmed…”</span><span class="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-medium text-amber-700">AI</span><span class="text-stone-400">›</span></button>
+                </article>
+              </div>
+            </div>
+            <button onclick="openSurface()" class="flex shrink-0 items-center gap-2 border-t border-stone-200 bg-amber-50/60 px-3 py-2 text-left"><span class="text-amber-600">⤳</span><span class="min-w-0 flex-1 truncate text-xs text-stone-700"><b>Forward draft</b> · to legal@northwind.co</span><span class="text-stone-400">›</span></button>
+            <div class="shrink-0 px-3 py-2"><div class="relative rounded-2xl border border-stone-200 bg-white px-3 py-2.5 text-sm text-stone-400">Message the agent…<span class="absolute bottom-2 right-2.5 grid h-7 w-7 place-items-center rounded-full bg-accent text-white">↑</span></div></div>
+          </div>
+          <button onclick="closeMob()" class="peek bot flex w-full items-center gap-2 border-t border-stone-100 px-3 py-2 text-left"><span class="text-stone-400">↓</span><span class="min-w-0 flex-1 truncate text-xs text-stone-500">Accounts Payable — Invoice #882</span><span class="text-[10px] text-stone-300">back to list</span></button>
+        </div>
+      </div>
+
+      <!-- drawer -->
+      <div id="drawer" class="absolute inset-0 z-30 hidden">
+        <div class="absolute inset-0 bg-black/40" onclick="toggleDrawer()"></div>
+        <aside class="absolute inset-y-0 left-0 flex w-[80%] flex-col border-r border-stone-200 bg-stone-50">
+          <div class="px-4 pb-2 pt-4"><h1 class="text-base font-semibold text-stone-800">Automailic</h1></div>
+          <div class="px-3 pb-2"><div class="rounded-lg border border-stone-200 bg-white px-3 py-2 text-sm">dana@northwind.co ▾</div></div>
+          <div class="flex gap-1 px-2"><span class="flex-1 rounded-lg bg-white px-3 py-2 text-center text-sm font-medium shadow-sm">Inbox</span><span class="flex-1 rounded-lg px-3 py-2 text-center text-sm text-stone-500">Chats</span></div>
+          <div class="mt-2 space-y-0.5 p-2 text-sm"><div class="rounded-lg bg-accent/10 px-3 py-2.5 font-medium text-accent">Inbox <span class="float-right text-stone-400">12</span></div><div class="px-3 py-2.5 text-stone-600">Sent</div><div class="px-3 py-2.5 text-stone-600">Drafts</div><div class="px-3 py-2.5 text-stone-600">Archive</div></div>
+        </aside>
+      </div>
+
+      <!-- full-screen draft surface -->
+      <div id="surface" class="absolute inset-0 z-40 hidden flex-col bg-white">
+        <div class="flex items-center justify-between border-b border-stone-200 px-3 py-2.5"><button onclick="closeSurface()" class="rounded-md px-2 py-1 text-sm font-medium text-accent">‹ Back</button><span class="text-sm font-semibold text-stone-900">Reply to Dana</span><button class="rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white">Send</button></div>
+        <div class="shrink-0 border-b border-stone-100 px-3 py-2 text-sm text-stone-500">To: <span class="text-stone-800">Dana Wright ×</span> &nbsp; +Cc</div>
+        <div class="shrink-0 border-b border-stone-100 px-3 py-2 text-sm text-stone-500">Subject: <span class="text-stone-800">Re: Q3 budget approval</span></div>
+        <div class="scroller min-h-0 flex-1 overflow-y-auto px-3 py-3 text-sm leading-relaxed text-stone-700 [outline:2px_dashed_rgba(11,114,133,.35)] [outline-offset:-5px]">Confirmed — the marketing line matches the $48k we agreed on the call. I’ll send it to finance today.<br><br>Best,<br>Dana</div>
+        <div class="shrink-0 border-t border-stone-100 px-3 py-2 text-stone-500">B&nbsp; <i>I</i>&nbsp; <u>U</u>&nbsp; •&nbsp; 🔗&nbsp; 📎 <span class="float-right text-xs text-accent">Style with AI</span></div>
+        <div class="shrink-0 border-t border-stone-100 bg-stone-50/70 px-3 py-2.5"><div class="rounded-full border border-stone-200 bg-white px-3 py-1.5 text-sm text-stone-400">✨ Edit with AI…</div></div>
+      </div>
+    </div>
+
+    <!-- annotations -->
+    <div class="w-[300px] shrink-0 space-y-3 text-sm">
+      <div class="rounded-xl border border-stone-200 bg-white p-3"><p class="font-semibold text-stone-800">Peek = return to list</p><p class="mt-1 text-stone-500">Tapping either peek collapses the thread; the bars converge and the list reopens. It never jumps to the adjacent thread — open one by clicking it in the list.</p></div>
+      <div class="rounded-xl border border-stone-200 bg-white p-3"><p class="font-semibold text-stone-800">Read tracking</p><p class="mt-1 text-stone-500">An IntersectionObserver on the conversation marks each message read as its widget comes on-screen (amber dot clears). Scroll up to the older message to see it fire.</p></div>
+      <div class="rounded-xl border border-stone-200 bg-white p-3"><p class="font-semibold text-stone-800">Chip anchoring = hybrid</p><p class="mt-1 text-stone-500"><b>Reply</b> chips sit in-flow under their message; <b>forward / agent</b> chips pin above the composer.</p></div>
+      <div class="rounded-xl border border-stone-200 bg-white p-3"><p class="font-semibold text-stone-800">One scroller (dashed)</p><p class="mt-1 text-stone-500">Exactly one scroll region per pane. Emails & the draft body grow in flow.</p></div>
+    </div>
+  </div>
+</div>
+
+<script>
+  // ---- thread open/close with converging animation ----
+  function setStage(el, state){ el.classList.remove("stage-list","stage-thread"); el.classList.add(state); }
+  function closeStage(stageId){
+    const el = document.getElementById(stageId);
+    el.classList.add("collapsing");
+    setTimeout(() => { el.classList.remove("collapsing"); setStage(el, "stage-list"); }, 400);
+  }
+  function openStage(stageId){
+    const el = document.getElementById(stageId);
+    setStage(el, "stage-thread");
+    el.classList.add("collapsing");                 // start collapsed…
+    requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove("collapsing"))); // …then expand
+  }
+  const closeDesk = () => closeStage("d-stage");
+  const openDesk  = () => openStage("d-stage");
+  const closeMob  = () => closeStage("m-stage");
+  const openMob   = () => openStage("m-stage");
+
+  // ---- overlays ----
+  function togglePopout(){ const p=document.getElementById("popout"); p.classList.toggle("hidden"); p.classList.toggle("flex"); }
+  function toggleDrawer(){ document.getElementById("drawer").classList.toggle("hidden"); }
+  function openSurface(){ const s=document.getElementById("surface"); s.classList.remove("hidden"); s.classList.add("flex"); }
+  function closeSurface(){ const s=document.getElementById("surface"); s.classList.add("hidden"); s.classList.remove("flex"); }
+
+  // ---- read tracking: mark a message read once its widget is on-screen ----
+  function wireReadTracking(scrollerId){
+    const root = document.getElementById(scrollerId);
+    const io = new IntersectionObserver((entries) => {
+      for (const e of entries){
+        if (e.isIntersecting && e.target.hasAttribute("data-unread")){
+          e.target.removeAttribute("data-unread");
+          const dot = e.target.querySelector(".dot");
+          if (dot){ dot.style.transition="opacity .3s"; dot.style.opacity="0"; }
+          io.unobserve(e.target);
+        }
+      }
+    }, { root, threshold: 0.6 });
+    root.querySelectorAll("[data-unread]").forEach((n) => io.observe(n));
+  }
+  wireReadTracking("d-conv");
+  wireReadTracking("m-conv");
+</script>
+</body>
+</html>
+</content>
