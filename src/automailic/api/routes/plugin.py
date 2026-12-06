@@ -7,7 +7,7 @@ import logging
 from automailic.api.models import ConversationApprovalRequest, ConversationChatRequest, ConversationDenyRequest, ConversationModeRequest, ConversationStartRequest, ConversationViewRequest, PluginQuickActionRequest
 from automailic.events import ApprovalDeniedPayload, ApprovalGrantedPayload, ApprovalModifiedPayload, EventSource, EventType, ModeChangedPayload, create_event, create_user_chat_event
 from automailic.plugin_api import PluginAuthMethod, PluginContextCreateRequest, PluginSessionCreateRequest
-from fastapi import Header, Query
+from fastapi import Header, Query, Request
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +33,11 @@ def register(app, deps):
         }
 
     @app.post("/api/plugin/session")
-    async def create_plugin_session(payload: PluginSessionCreateRequest) -> dict[str, object]:
-        return await deps.plugin_service.create_session(payload)
+    async def create_plugin_session(payload: PluginSessionCreateRequest, request: Request) -> dict[str, object]:
+        # Only the trusted local host (no session enforcement) may mint a plugin session
+        # without proving the identity to the provider — there every route is already open.
+        require_verified = bool(request.app.state.settings.require_session)
+        return await deps.plugin_service.create_session(payload, require_verified_identity=require_verified)
 
     @app.get("/api/plugin/session/validate")
     async def validate_plugin_session(
@@ -206,7 +209,10 @@ def register(app, deps):
     ) -> dict[str, object]:
         session = await deps.get_plugin_session(authorization, plugin_session_token)
         conversation = await deps.plugin_service.get_conversation(session, conversation_id)
-        await deps.ensure_pending_request(session.tenant_id, conversation_id, payload.request_id)
+        request_payload = await deps.ensure_pending_request(session.tenant_id, conversation_id, payload.request_id)
+        # Same gate as the web route: a call that requires a permission may only be
+        # resolved by a user who holds it.
+        await deps.enforce_approval_permission(session.tenant_id, session.user_id, request_payload)
         if payload.modifications:
             event = create_event(
                 conversation_id,
@@ -247,7 +253,10 @@ def register(app, deps):
     ) -> dict[str, object]:
         session = await deps.get_plugin_session(authorization, plugin_session_token)
         conversation = await deps.plugin_service.get_conversation(session, conversation_id)
-        await deps.ensure_pending_request(session.tenant_id, conversation_id, payload.request_id)
+        request_payload = await deps.ensure_pending_request(session.tenant_id, conversation_id, payload.request_id)
+        # Same gate as the web route: a call that requires a permission may only be
+        # resolved by a user who holds it.
+        await deps.enforce_approval_permission(session.tenant_id, session.user_id, request_payload)
         stored_event = await deps.runtime.conversation_manager.append_event(
             session.tenant_id,
             conversation_id,

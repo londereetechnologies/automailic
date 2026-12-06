@@ -23,6 +23,7 @@ class IngestionMixin:
         attachment_fetcher: AttachmentFetcher | None = None,
         backfill: bool = False,
         background_wake: bool = False,
+        tenant_id: str | None = None,
     ) -> ConversationIngestionResult:
         """Ingest one message into its conversation.
 
@@ -36,7 +37,7 @@ class IngestionMixin:
         ``mail_agent_concurrency``) and this returns once the message is stored, so the
         mail watcher reads the next message instead of waiting minutes per turn.
         """
-        mailbox = await self._resolve_mailbox(mailbox_id)
+        mailbox = await self._resolve_mailbox(mailbox_id, tenant_id=tenant_id)
         headers = self._normalized_headers(raw_message)
         threading = parse_threading_headers(headers)
         existing_by_message = await self.get_conversation_by_message_id(mailbox.tenant_id, threading.message_id)
@@ -139,6 +140,7 @@ class IngestionMixin:
                 message_record=message_record,
                 rule_evaluation=rule_evaluation,
                 dispatch_wake=not backfill and not background_wake,
+                tenant_id=mailbox.tenant_id,
             )
             # Wire orchestration mode: promote based on the message class.
             conversation = await self._promote_orchestration_mode(

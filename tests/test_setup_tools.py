@@ -1072,6 +1072,67 @@ def test_configure_mailbox_accepts_driver_alias_for_provider(tmp_path) -> None:
     assert configured.status == ToolInvocationStatus.COMPLETED
 
 
+def test_secure_field_spec_accepts_label_and_defaults_description() -> None:
+    from automailic.setup_tools import SecureFieldSpec
+
+    assert SecureFieldSpec.model_validate({"name": "client_secret", "label": "Client secret"}).description == (
+        "Client secret"
+    )
+    assert SecureFieldSpec.model_validate({"name": "refresh_token"}).description == "Refresh token"
+    explicit = SecureFieldSpec.model_validate({"name": "password", "description": "Mailbox password", "label": "x"})
+    assert explicit.description == "Mailbox password"
+
+
+def test_configure_mailbox_accepts_label_on_secret_fields(tmp_path) -> None:
+    """Regression: the tool schema used to advertise `label` while the model required
+    `description` and forbade extras, so the agent's first Gmail configure call failed."""
+    runtime, _fake_driver, conversation_id = seed_setup_runtime(tmp_path)
+
+    configured = invoke_with_approval(
+        runtime,
+        conversation_id,
+        "run_1",
+        "drivers.configure_mailbox",
+        {
+            "mailbox_id": "mailbox_a",
+            "provider": "gmail_api",
+            "credential_kind": "gmail_api",
+            "driver_config": {"client_id": "abc.apps.googleusercontent.com", "email_address": "me@gmail.com"},
+            "secret_fields": [
+                {"name": "client_secret", "label": "Google OAuth client secret"},
+                {"name": "refresh_token", "label": "Google OAuth refresh token"},
+            ],
+        },
+    )
+
+    assert configured.status == ToolInvocationStatus.COMPLETED
+    pending = asyncio.run(runtime.setup_service.list_secure_input_requests("tenant_a"))
+    descriptions = {item.field_name: item.description for item in pending}
+    assert descriptions["client_secret"] == "Google OAuth client secret"
+    assert descriptions["refresh_token"] == "Google OAuth refresh token"
+
+
+def test_configure_mailbox_schema_advertises_description_for_secret_fields(tmp_path) -> None:
+    runtime, _fake_driver, _conversation_id = seed_setup_runtime(tmp_path)
+    tool = runtime.tool_registry.get_tool("tenant_a", "drivers.configure_mailbox")
+    item_schema = tool.parameters["properties"]["secret_fields"]["items"]
+    assert "description" in item_schema["properties"]
+    assert "label" not in item_schema["properties"]
+
+
+def test_gmail_skill_leads_with_app_password_route() -> None:
+    from automailic.builtin_skills import BUILTIN_SKILL_BUNDLES
+
+    skill = next(item for item in BUILTIN_SKILL_BUNDLES if item.id == "builtin.connect_gmail")
+    text = skill.instructions
+    assert text.index("ROUTE A: APP PASSWORD") < text.index("ROUTE B")
+    for needle in ("imap.gmail.com", "smtp.gmail.com", "myaccount.google.com/apppasswords", "[Gmail]/Drafts"):
+        assert needle in text
+    # The app has no Google OAuth callback; the Playground is the only redirect URI to add.
+    assert "https://developers.google.com/oauthplayground" in text
+    assert "BOTH client_secret AND refresh_token" in text
+
+
 def test_mcp_refresh_discovers_live_tools_that_execute_through_gateway(tmp_path, monkeypatch) -> None:
     """WS-T3: a registered MCP server's tools, after refresh, become callable governed
     tools — they route through the invocation gateway (approval + events) and reach the

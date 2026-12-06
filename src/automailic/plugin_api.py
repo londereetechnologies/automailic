@@ -126,11 +126,15 @@ class PluginApiService:
         driver_manager: AsyncPersistedMailboxDriverManager,
         *,
         server_version: str,
+        identity_verifiers: dict[str, Any] | None = None,
     ) -> None:
         self._persistence = persistence
         self._conversation_manager = conversation_manager
         self._driver_manager = driver_manager
         self._server_version = server_version
+        # provider ("microsoft" / "google") -> automailic.auth.IdentityVerifier. Used to turn
+        # the host's external token into a provider-verified email before minting a session.
+        self._identity_verifiers = dict(identity_verifiers or {})
 
     def get_info(self) -> PluginInfo:
         return PluginInfo(
@@ -146,10 +150,26 @@ class PluginApiService:
             branding={"name": "Automailic", "icon": "thread-panel"},
         )
 
-    async def create_session(self, request: PluginSessionCreateRequest) -> dict[str, Any]:
-        user = await self._persistence.get_user(request.tenant_id, request.user_id)
+    async def create_session(
+        self, request: PluginSessionCreateRequest, *, require_verified_identity: bool = True
+    ) -> dict[str, Any]:
+        """Mint a plugin session for ``request.user_id``.
+
+        With ``require_verified_identity`` (any deployment that enforces sessions) the
+        caller's claim is never trusted: ``external_token`` is presented to the provider
+        (Graph ``/me`` / Google userinfo) and the verified email must belong to the named
+        user. Methods with no external proof (``local_dev``, ``client_session``) and
+        providers with no verifier are refused. Only the trusted local host — where every
+        API route is already open to the caller — may skip verification.
+        """
+        try:
+            user = await self._persistence.get_user(request.tenant_id, request.user_id)
+        except PersistenceNotFoundError as exc:
+            raise PluginAuthorizationError("unknown plugin user") from exc
         if request.email is not None and request.email.lower() != user.email.lower():
             raise PluginAuthorizationError("plugin session email does not match the selected user")
+        if require_verified_identity:
+            await self._verify_external_identity(request, user)
         accessible_mailboxes = await self._persistence.list_mailboxes(request.tenant_id, user_id=user.id)
         accessible_ids = {mailbox.id for mailbox in accessible_mailboxes}
         mailbox_ids = request.mailbox_ids or sorted(accessible_ids)
@@ -182,6 +202,31 @@ class PluginApiService:
             record.model_dump(mode="json"),
         )
         return {"session_token": token, "session": self._session_summary(record)}
+
+    async def _verify_external_identity(self, request: PluginSessionCreateRequest, user: Any) -> None:
+        from automailic.auth import AppAuthError  # noqa: PLC0415
+
+        if request.auth_method in {PluginAuthMethod.LOCAL_DEV, PluginAuthMethod.CLIENT_SESSION}:
+            raise PluginAuthenticationError(
+                f"auth_method {request.auth_method.value!r} is only accepted on the trusted local host"
+            )
+        verifier = self._identity_verifiers.get(str(request.provider.value))
+        if verifier is None or not request.external_token:
+            raise PluginAuthenticationError(
+                f"plugin sign-in for provider {request.provider.value!r} cannot be verified on this server"
+            )
+        try:
+            identity = await verifier.verify(request.external_token)
+        except AppAuthError as exc:
+            raise PluginAuthenticationError(str(exc)) from exc
+        verified = identity.email.strip().lower()
+        if verified == (user.email or "").strip().lower():
+            return
+        # The verified address may be a mailbox the user owns rather than their login email.
+        for mailbox in await self._persistence.list_mailboxes(request.tenant_id, user_id=user.id):
+            if (mailbox.address or "").strip().lower() == verified:
+                return
+        raise PluginAuthorizationError("the signed-in account does not belong to the selected user")
 
     async def validate_session_token(self, token: str) -> PluginSessionRecord:
         # T03.S3 — Timing-safe verification: parse the token format first, then
@@ -305,7 +350,7 @@ class PluginApiService:
         driver = await self._driver_manager.get_driver(session.tenant_id, request.mailbox_id)
         raw_message = await driver.get_message(request.mailbox_id, request.message_id)
         result = await self._conversation_manager.ingest_message(
-            request.mailbox_id, raw_message, background_wake=True
+            request.mailbox_id, raw_message, background_wake=True, tenant_id=session.tenant_id
         )
         conversation = await self._persistence.get_conversation(session.tenant_id, result.conversation_id)
         return {**await self._conversation_summary(conversation), "created": result.created}

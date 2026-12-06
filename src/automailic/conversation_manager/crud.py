@@ -22,8 +22,9 @@ class CrudMixin:
         message_record: MessageRecord,
         rule_evaluation: RuleEvaluationResult | None = None,
         dispatch_wake: bool = True,
+        tenant_id: str | None = None,
     ) -> ConversationRecord:
-        mailbox = await self._resolve_mailbox(mailbox_id)
+        mailbox = await self._resolve_mailbox(mailbox_id, tenant_id=tenant_id)
         try:
             return await self._persistence.get_conversation(mailbox.tenant_id, initial_email_event.conversation_id)
         except PersistenceNotFoundError:

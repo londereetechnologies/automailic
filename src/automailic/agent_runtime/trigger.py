@@ -12,6 +12,21 @@ from automailic.agent_runtime.models import AgentExecutionResult, AgentExecution
 
 logger = logging.getLogger(__name__)
 
+#: Triggers bound to one specific parked tool call (by request id in the event): each
+#: must run, in order. Coalescing them away left the other runs parked forever with
+#: their approval recorded as granted but the action never executed.
+_NON_COALESCING_TRIGGERS = frozenset(
+    {WakeTrigger.APPROVAL_RESOLVED.value, WakeTrigger.SECURE_INPUT_PROVIDED.value}
+)
+
+
+def _plan_drained_triggers(drained: list[QueuedTriggerRecord]) -> list[QueuedTriggerRecord]:
+    """Every approval/secure-input resolution in arrival order, then the latest of the
+    remaining (ambient) triggers, if any."""
+    must_run = [record for record in drained if str(record.trigger) in _NON_COALESCING_TRIGGERS]
+    ambient = [record for record in drained if str(record.trigger) not in _NON_COALESCING_TRIGGERS]
+    return must_run + ambient[-1:]
+
 class TriggerMixin:
     async def edit_draft(
         self,
@@ -119,13 +134,17 @@ class TriggerMixin:
                     trigger=trigger,
                     queued_triggers=len(pending),
                 )
-            # We acquired the lock; replace this run with the most recent queued
-            # trigger (coalescing), draining the rest.
-            drained = await self._persistence.drain_queued_triggers(tenant_id, conversation_id)
-            if drained:
-                latest = drained[-1]
-                trigger = WakeTrigger(latest.trigger)
-                trigger_event = Event.from_dict(latest.event)
+            # We acquired the lock: run the first planned trigger now and put the rest
+            # back so the tail drain below processes them after this run releases.
+            plan = _plan_drained_triggers(
+                await self._persistence.drain_queued_triggers(tenant_id, conversation_id)
+            )
+            if plan:
+                first, rest = plan[0], plan[1:]
+                trigger = WakeTrigger(first.trigger)
+                trigger_event = Event.from_dict(first.event)
+                for record in rest:
+                    await self._persistence.enqueue_trigger(record)
 
         started_at = utc_now()
         run = await self._prepare_run(conversation, trigger, trigger_event)
@@ -203,17 +222,20 @@ class TriggerMixin:
                 last_agent_run_at=utc_now(),
             )
             # T01.6: drain durably-queued triggers (claimed atomically so a peer worker
-            # can't double-process them). Coalesce to the latest. This is the tail of the
-            # contention path the holder-token fix above revives: a trigger that lost the
-            # race while this run held the lock now gets processed once we release.
-            drained = await self._persistence.drain_queued_triggers(tenant_id, conversation_id)
-            if drained:
-                latest = drained[-1]
+            # can't double-process them). This is the tail of the contention path the
+            # holder-token fix above revives: a trigger that lost the race while this
+            # run held the lock now gets processed once we release. Approval resolutions
+            # each resume their own parked call, so every one runs; ambient triggers
+            # (mail, chat, view) coalesce to the latest since a run reads the whole thread.
+            plan = _plan_drained_triggers(
+                await self._persistence.drain_queued_triggers(tenant_id, conversation_id)
+            )
+            for record in plan:
                 follow_up = await self.handle_trigger(
-                    latest.tenant_id,
-                    latest.conversation_id,
-                    WakeTrigger(latest.trigger),
-                    Event.from_dict(latest.event),
+                    record.tenant_id,
+                    record.conversation_id,
+                    WakeTrigger(record.trigger),
+                    Event.from_dict(record.event),
                 )
                 execution.queued_triggers = follow_up.queued_triggers
         return execution

@@ -31,6 +31,10 @@ class ApiSettings(ApiModel):
     # certificate, a non-loopback bind, or an app built without the CLI (tests).
     managed_tls_cert: str | None = None
     cors_allow_origins: list[str] = Field(default_factory=list)
+    # Extra host names this server answers to on the trusted local host (loopback names
+    # are always allowed). Requests whose Host header names anything else are refused, which
+    # is what stops a DNS-rebinding page from reaching the unauthenticated local API.
+    allowed_hosts: list[str] = Field(default_factory=list)
     # When True (the default), PLUGIN_EMBED_ORIGINS are automatically included
     # in the CORS allow-list for /api/plugin/* so the in-host shell can reach the
     # backend without callers having to enumerate those well-known origins manually.

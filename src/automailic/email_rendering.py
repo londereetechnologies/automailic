@@ -108,12 +108,44 @@ def _parse_html(html_body: str) -> BeautifulSoup:
     return BeautifulSoup(html_body, "lxml")
 
 
+# Inline styles that make an element invisible to the human reader. Text hidden this way
+# is the classic carrier for prompt-injection in email ("ignore previous instructions…" in
+# a white 0px span), so the agent must see what the person sees — nothing more.
+_HIDDEN_STYLE_RE = re.compile(
+    r"(?:^|;)\s*(?:"
+    r"display\s*:\s*none"
+    r"|visibility\s*:\s*(?:hidden|collapse)"
+    r"|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?\s*(?:!important)?\s*(?:;|$)"
+    r"|opacity\s*:\s*0(?:\.0+)?\s*(?:!important)?\s*(?:;|$)"
+    r"|mso-hide\s*:\s*all"
+    r"|max-height\s*:\s*0(?:px)?\s*(?:!important)?\s*;[^\"]*overflow\s*:\s*hidden"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _remove_hidden_elements(soup: BeautifulSoup) -> None:
+    """Drop elements a mail client would not show: ``hidden``/``aria-hidden`` and inline
+    styles such as ``display:none``, ``visibility:hidden``, ``font-size:0``, ``opacity:0``."""
+    for tag in list(soup.find_all(True)):
+        if not isinstance(tag, Tag) or tag.decomposed:
+            continue
+        attrs = tag.attrs or {}
+        if "hidden" in attrs or str(attrs.get("aria-hidden", "")).strip().lower() == "true":
+            tag.decompose()
+            continue
+        style = attrs.get("style")
+        if isinstance(style, str) and _HIDDEN_STYLE_RE.search(style):
+            tag.decompose()
+
+
 def _extract_text(html_body: str) -> str:
     """Return the visible plain text from an HTML string."""
     soup = _parse_html(html_body)
     # Remove invisible elements.
     for tag in soup(["script", "style", "head"]):
         tag.decompose()
+    _remove_hidden_elements(soup)
     text = soup.get_text(separator=" ")
     return " ".join(text.split())
 
@@ -231,6 +263,7 @@ def to_simplified_html(html_body: str) -> str:
     for tag_name in _REMOVE_ENTIRELY:
         for tag in soup.find_all(tag_name):
             tag.decompose()
+    _remove_hidden_elements(soup)
 
     # Remove HTML comments.
     for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
@@ -277,7 +310,25 @@ def to_markdown(html_or_text: str) -> str:
     """
     if not _HTML_SIGNAL_RE.search(html_or_text):
         return html_or_text.strip()
+    try:
+        return _html_to_markdown(html_or_text)
+    except RecursionError:
+        # Pathologically deep nesting (a few thousand <div>s — trivial to send) blows
+        # markdownify's recursive walk. Fall back to the visible text, extracted
+        # iteratively, rather than failing the message.
+        return _visible_text_lines(html_or_text)
 
+
+def _visible_text_lines(html_body: str) -> str:
+    soup = _parse_html(html_body)
+    for tag in soup(["script", "style", "head"]):
+        tag.decompose()
+    _remove_hidden_elements(soup)
+    lines = (" ".join(line.split()) for line in soup.get_text(separator="\n").splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+def _html_to_markdown(html_or_text: str) -> str:
     # Pre-process: classify each <table> and convert layout tables to plain text
     # so markdownify only sees data tables.
     soup = _parse_html(html_or_text)
@@ -286,6 +337,7 @@ def to_markdown(html_or_text: str) -> str:
     for tag_name in ("script", "style", "head"):
         for tag in soup.find_all(tag_name):
             tag.decompose()
+    _remove_hidden_elements(soup)
 
     # Handle each outermost <table>.
     for table in soup.find_all("table"):
@@ -714,6 +766,7 @@ def to_markdown_keeping_images(html_body: str) -> str:
     tags are restored so :func:`build_content_parts` can split on them.
     """
     soup = _parse_html(html_body)
+    _remove_hidden_elements(soup)
     placeholders: dict[str, str] = {}
     for index, img in enumerate(soup.find_all("img")):
         if not isinstance(img, Tag):

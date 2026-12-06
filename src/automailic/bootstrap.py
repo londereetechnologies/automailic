@@ -42,8 +42,10 @@ from automailic.security import (
     AsyncEncryptingPersistenceDriver,
     EncryptingPersistenceDriver,
     SecretVault,
+    InMemoryKeyProvider,
     resolve_key_provider,
 )
+from automailic.security.keyprovider import KEY_PROVIDER_ENV, MASTER_KEY_ENV
 from automailic.security.backup import BackupService, RateLimitedSnapshotter
 from automailic.backup_tools import BackupCoordinator, register_backup_tools
 from automailic.security_tools import register_security_tools
@@ -433,7 +435,21 @@ async def build_async_encrypting_persistence(async_driver: Any) -> AsyncEncrypti
     # The key provider for async drivers falls back to ``resolve_key_provider(None)`` because
     # async drivers (Postgres) have no ``_db_path`` attribute — env-key or keychain tiers are used.
     key_provider = resolve_key_provider(getattr(async_driver, "_db_path", None))
+    if isinstance(key_provider, InMemoryKeyProvider) and _is_durable_external_driver(async_driver):
+        # A durable database encrypted under a root key that dies with this process would
+        # make every stored secret unreadable after the next restart. Refuse to start.
+        raise RuntimeError(
+            "No durable root key for a Postgres-backed deployment: set "
+            f"{MASTER_KEY_ENV} (base64, 32 bytes) or {KEY_PROVIDER_ENV}=keychain. "
+            "Refusing to encrypt secrets under an in-memory key that would be lost on restart."
+        )
     return await AsyncEncryptingPersistenceDriver.create(async_driver, key_provider)
+
+
+def _is_durable_external_driver(driver: Any) -> bool:
+    from automailic.persistence.postgres_async import PostgresAsyncPersistenceDriver  # noqa: PLC0415
+
+    return isinstance(driver, PostgresAsyncPersistenceDriver)
 
 
 async def build_tenant_embedder(persistence: AsyncPersistenceDriver, tenant_id: str) -> Embedder | None:

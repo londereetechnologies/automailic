@@ -57,7 +57,9 @@ async def register_security_tools(
             ),
             source=ToolSource.BUILTIN,
             category=ToolCategory.AUTOMATION,
-            side_effects=False,
+            # Destructive key operations: always ask a person first.
+            side_effects=True,
+            requires_approval=True,
             tags=[ADMIN_TOOL_TAG],
             parameters=empty_schema,
         ),
@@ -74,7 +76,9 @@ async def register_security_tools(
             ),
             source=ToolSource.BUILTIN,
             category=ToolCategory.AUTOMATION,
-            side_effects=False,
+            # Destructive key operations: always ask a person first.
+            side_effects=True,
+            requires_approval=True,
             tags=[ADMIN_TOOL_TAG],
             parameters=empty_schema,
         ),

@@ -6,10 +6,11 @@ import base64
 import imaplib
 import re
 import smtplib
+import ssl
 import threading
 import time
-from datetime import datetime
-from email.parser import BytesParser
+from datetime import datetime, timedelta
+from email.parser import BytesHeaderParser, BytesParser
 from email.utils import make_msgid
 from typing import Any, Callable
 
@@ -103,6 +104,10 @@ class ImapSmtpDriver(EmailDriver):
         self._watch_threads: dict[str, threading.Thread] = {}
         self._watch_stop_events: dict[str, threading.Event] = {}
         self._poll_state: dict[str, str] = {}
+        # One IMAP connection carries a selected-folder state, so two calls interleaving on
+        # it (SELECT Archive / FETCH 12 from another thread) act on the wrong message. The
+        # async adapter (ThreadedAsyncEmailDriver) and the watch thread take this lock.
+        self.serial_lock = threading.RLock()
 
     def connect(self, credentials: CredentialBundle) -> None:
         self._credentials = credentials
@@ -314,6 +319,11 @@ class ImapSmtpDriver(EmailDriver):
         raw_bytes, _ = self._fetch_message(folder_name, uid)
         email_message = BytesParser().parsebytes(raw_bytes)
         recipients = collect_recipient_addresses(email_message)
+        # The stored draft keeps its Bcc header (so the Sent copy shows who was Bcc'd);
+        # the copy handed to SMTP must not, or every To/Cc recipient sees the Bcc list.
+        if "Bcc" in email_message:
+            del email_message["Bcc"]
+            raw_bytes = serialize_message(email_message)
         self._smtp_client.sendmail(self._config.email_address, recipients, raw_bytes)
         self.delete_draft(mailbox_id, draft_id)
         return str(email_message.get("Message-ID") or make_msgid())
@@ -452,7 +462,8 @@ class ImapSmtpDriver(EmailDriver):
         def runner() -> None:
             state = self._poll_state.get(mailbox_id)
             while not stop_event.wait(self._config.poll_interval_seconds):
-                events = self.poll(mailbox_id, state)
+                with self.serial_lock:
+                    events = self.poll(mailbox_id, state)
                 if events:
                     state = events[-1].payload.get("state")
                     for event in events:
@@ -464,28 +475,7 @@ class ImapSmtpDriver(EmailDriver):
         return watcher_id
 
     def poll(self, mailbox_id: str, since_state: str | None = None) -> list[EmailWatchEvent]:
-        self._ensure_mailbox(mailbox_id)
-        folder_name = self._config.inbox_folder
-        self._select_folder(folder_name)
-        uids = sorted(self._search_uids("ALL"), key=int)
-        last_seen = int(since_state or self._poll_state.get(mailbox_id) or 0)
-        new_uids = [uid for uid in uids if int(uid) > last_seen]
-        events: list[EmailWatchEvent] = []
-        for uid in new_uids:
-            raw_bytes, _ = self._fetch_message(folder_name, uid)
-            message = parse_rfc822_message(self._provider_message_id(folder_name, uid), raw_bytes)
-            events.append(
-                EmailWatchEvent(
-                    event_type="message-received",
-                    mailbox_id=mailbox_id,
-                    provider_message_id=self._provider_message_id(folder_name, uid),
-                    message_id=message.message_id,
-                    occurred_at=utc_now(),
-                    payload={"folder": folder_name, "state": uid},
-                )
-            )
-        if new_uids:
-            self._poll_state[mailbox_id] = new_uids[-1]
+        events, _cursor = self._poll_inbox(mailbox_id, since_state)
         return events
 
     def poll_changes(
@@ -493,30 +483,90 @@ class ImapSmtpDriver(EmailDriver):
     ) -> MailPollResult:
         """Cursor-explicit poll for the MailWatchSupervisor (WS-MW Component 1).
 
-        Resumes from ``since_state`` (the last UID high-water mark) in preference
-        to the in-memory ``_poll_state``, returns the new ``message-received``
-        events, and reports the new high-water UID as ``MailPollResult.cursor`` so
-        the supervisor owns the durable cursor. Behavior matches ``poll`` when
-        ``since_state`` is None — the first poll establishes the baseline by
-        returning whatever ``poll`` returns and advancing the cursor to the high
-        water mark.
+        The cursor is ``"<UIDVALIDITY>:<uid>"`` (a bare ``"<uid>"`` from older versions is
+        still accepted). With no cursor at all the first call is a *priming* round: it
+        records the current high-water UID and returns no events, matching the other
+        providers' forward-only feeds (history is the supervisor's backfill, not live
+        mail). If the server's UIDVALIDITY changed (folder rebuilt, UIDs renumbered), the
+        last few days are re-scanned; ingest de-duplicates by Message-ID.
         """
-        # Resolve the resume point exactly as poll() does, so the returned cursor
-        # is authoritative even when no new mail arrived.
-        last_seen = int(since_state or self._poll_state.get(mailbox_id) or 0)
-        events = self.poll(mailbox_id, since_state)
-        if events:
-            # poll() advanced _poll_state to the highest new UID; surface it.
-            cursor: str | None = self._poll_state.get(mailbox_id, str(last_seen))
-        elif last_seen:
-            # No new mail: hold the cursor at the existing high-water mark so the
-            # supervisor persists a stable resume point.
-            cursor = str(last_seen)
-        else:
-            # No baseline established yet (empty mailbox, first poll): leave the
-            # cursor unchanged.
-            cursor = since_state
+        events, cursor = self._poll_inbox(mailbox_id, since_state)
         return MailPollResult(events=events, cursor=cursor)
+
+    def _poll_inbox(
+        self, mailbox_id: str, since_state: str | None
+    ) -> tuple[list[EmailWatchEvent], str | None]:
+        self._ensure_mailbox(mailbox_id)
+        folder_name = self._config.inbox_folder
+        self._select_folder(folder_name)
+        validity = self._uidvalidity()
+        resume = since_state or self._poll_state.get(mailbox_id)
+        cursor_validity, last_seen = _parse_imap_cursor(resume)
+        uids = sorted(self._search_uids("ALL"), key=int)
+        high_water = int(uids[-1]) if uids else 0
+
+        if resume is None:
+            # Priming round: establish the baseline, emit nothing.
+            cursor = _format_imap_cursor(validity, high_water)
+            self._poll_state[mailbox_id] = cursor
+            return [], cursor
+
+        if validity is not None and cursor_validity is not None and validity != cursor_validity:
+            # UIDs were renumbered: the old high-water mark means nothing any more.
+            since = (utc_now() - timedelta(days=_UIDVALIDITY_RESCAN_DAYS)).strftime("%d-%b-%Y")
+            new_uids = sorted(self._search_uids(f"SINCE {since}"), key=int)
+            newest = high_water
+        else:
+            new_uids = [uid for uid in uids if int(uid) > last_seen]
+            newest = max([last_seen, *(int(uid) for uid in new_uids)])
+
+        events: list[EmailWatchEvent] = []
+        for uid in new_uids:
+            provider_message_id = self._provider_message_id(folder_name, uid)
+            events.append(
+                EmailWatchEvent(
+                    event_type="message-received",
+                    mailbox_id=mailbox_id,
+                    provider_message_id=provider_message_id,
+                    message_id=self._peek_message_id(uid),
+                    occurred_at=utc_now(),
+                    payload={"folder": folder_name, "state": _format_imap_cursor(validity, int(uid))},
+                )
+            )
+        cursor = _format_imap_cursor(validity, newest)
+        self._poll_state[mailbox_id] = cursor
+        return events, cursor
+
+    def _uidvalidity(self) -> int | None:
+        """UIDVALIDITY of the folder just SELECTed (imaplib keeps it as an untagged response)."""
+        response = getattr(self._imap_client, "response", None)
+        if not callable(response):
+            return None
+        try:
+            _typ, data = response("UIDVALIDITY")
+        except Exception:  # noqa: BLE001 - not every server/library exposes it
+            return None
+        for item in data or []:
+            text = item.decode("ascii", "ignore") if isinstance(item, bytes) else str(item or "")
+            if text.strip().isdigit():
+                return int(text.strip())
+        return None
+
+    def _peek_message_id(self, uid: str) -> str | None:
+        """The Message-ID header only (``BODY.PEEK`` — never sets \\Seen). Best effort: a
+        malformed header must not fail the poll; the full fetch at ingest reports it."""
+        try:
+            typ, data = self._imap_client.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            if str(typ).upper() != "OK":
+                return None
+            for item in data or []:
+                if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
+                    headers = BytesHeaderParser().parsebytes(item[1])
+                    value = headers.get("Message-ID")
+                    return str(value).strip() if value else None
+        except Exception:  # noqa: BLE001
+            return None
+        return None
 
     # ------------------------------------------------------------------
     # IDLE support (RFC 2177)
@@ -715,7 +765,9 @@ class ImapSmtpDriver(EmailDriver):
 
     def _fetch_message(self, folder_name: str, uid: str) -> tuple[bytes, list[str]]:
         self._select_folder(folder_name)
-        typ, data = self._imap_client.uid("FETCH", uid, "(RFC822 FLAGS)")
+        # BODY.PEEK[] — unlike RFC822 / BODY[] it does not set \\Seen, so reading mail for
+        # the agent never marks it read in the user's own mail client.
+        typ, data = self._imap_client.uid("FETCH", uid, "(BODY.PEEK[] FLAGS)")
         self._ensure_imap_ok(typ, data)
         raw_bytes = b""
         for item in data or []:
@@ -837,22 +889,55 @@ class ImapSmtpDriver(EmailDriver):
         return ProviderError(str(exc))
 
 
+_UIDVALIDITY_RESCAN_DAYS = 3
+
+
+def _parse_imap_cursor(cursor: str | None) -> tuple[int | None, int]:
+    """``"<validity>:<uid>"`` or legacy ``"<uid>"`` → ``(validity, uid)``."""
+    if not cursor:
+        return None, 0
+    validity_text, _, uid_text = str(cursor).rpartition(":")
+    try:
+        uid = int(uid_text)
+    except ValueError:
+        return None, 0
+    return (int(validity_text) if validity_text.isdigit() else None), uid
+
+
+def _format_imap_cursor(validity: int | None, uid: int) -> str:
+    return f"{validity}:{uid}" if validity is not None else str(uid)
+
+
+def _tls_context() -> ssl.SSLContext:
+    """A verifying TLS context (system CA store, hostname checked).
+
+    imaplib/smtplib fall back to ``ssl._create_stdlib_context()`` when no context is
+    passed, which does NOT verify the server certificate — anyone on the network path
+    could then impersonate the mail server and capture the login. Always pass this.
+    """
+    return ssl.create_default_context()
+
+
 def _default_imap_factory(endpoint: ImapEndpoint) -> Any:
     if endpoint.use_tls:
-        return imaplib.IMAP4_SSL(endpoint.host, endpoint.port, timeout=endpoint.timeout_seconds)
+        return imaplib.IMAP4_SSL(
+            endpoint.host, endpoint.port, ssl_context=_tls_context(), timeout=endpoint.timeout_seconds
+        )
     client = imaplib.IMAP4(endpoint.host, endpoint.port, timeout=endpoint.timeout_seconds)
     if endpoint.starttls and hasattr(client, "starttls"):
-        client.starttls()
+        client.starttls(ssl_context=_tls_context())
     return client
 
 
 def _default_smtp_factory(endpoint: SmtpEndpoint) -> Any:
     if endpoint.use_tls:
-        client = smtplib.SMTP_SSL(endpoint.host, endpoint.port, timeout=endpoint.timeout_seconds)
+        client = smtplib.SMTP_SSL(
+            endpoint.host, endpoint.port, timeout=endpoint.timeout_seconds, context=_tls_context()
+        )
     else:
         client = smtplib.SMTP(endpoint.host, endpoint.port, timeout=endpoint.timeout_seconds)
         if endpoint.starttls:
-            client.starttls()
+            client.starttls(context=_tls_context())
     return client
 
 

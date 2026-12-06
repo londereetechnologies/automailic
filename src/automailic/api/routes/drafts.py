@@ -17,6 +17,7 @@ from automailic.email_tools.attachments import (
 )
 from automailic.events import EmailDraftCreatedPayload, EmailDraftDiscardedPayload, EmailDraftUpdatedPayload, EmailSentPayload, EventType, generate_event_id
 from automailic.tool_framework import ToolValidationError
+from automailic.api.visibility import ConversationVisibility
 from fastapi import HTTPException, Header, Query, Request
 from fastapi.responses import Response
 
@@ -65,9 +66,14 @@ def register(app, deps):
         driver = await deps.get_mailbox_driver(resolved_tenant_id, payload.mailbox_id)
 
         if payload.conversation_id:
-            conversation = await deps.runtime.conversation_manager.get_conversation(
-                resolved_tenant_id, payload.conversation_id
+            # The caller must be able to act in that conversation, and it must belong to the
+            # mailbox the draft is written from — otherwise a draft (and its timeline event)
+            # could be planted in someone else's thread.
+            conversation = await ConversationVisibility(deps).require_actionable(
+                request, resolved_tenant_id, payload.conversation_id
             )
+            if conversation.mailbox_id != payload.mailbox_id:
+                raise HTTPException(status_code=400, detail="conversation belongs to a different mailbox")
         else:
             conversation = await deps._create_draft_conversation(request, resolved_tenant_id, mailbox, payload.subject)
 

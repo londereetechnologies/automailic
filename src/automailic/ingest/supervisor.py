@@ -24,6 +24,7 @@ from typing import Any
 from automailic.email import (
     AuthenticationError,
     AuthorizationError,
+    EmailNotFoundError,
     SubscriptionHandle,
     utc_now,
 )
@@ -36,6 +37,11 @@ from automailic.ingest.contract import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Rounds a single message may fail before it is dead-lettered and skipped.
+_MAX_INGEST_ATTEMPTS = 3
+#: Dead letters kept per mailbox (newest last).
+_MAX_DEAD_LETTERS = 100
 
 
 # How close to a subscription's expiry we proactively renew it inside the loop.
@@ -125,6 +131,9 @@ class MailWatchSupervisor:
         self._inline_syncs: dict[tuple[str, str], asyncio.Task[dict[str, Any]]] = {}
         self._poll_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._push_live: dict[tuple[str, str], bool] = {}
+        # Consecutive ingest failures per (tenant, mailbox, provider message id). A message
+        # that keeps failing is dead-lettered so the cursor can move past it.
+        self._ingest_failures: dict[tuple[str, str, str], int] = {}
         self._started = False
 
     # ------------------------------------------------------------------ #
@@ -400,7 +409,20 @@ class MailWatchSupervisor:
             for event in result.events:
                 if event.provider_message_id is None:
                     continue
-                ingested = await self._ingest_one(tenant_id, mailbox_id, event.provider_message_id, driver=driver)
+                message_id = event.provider_message_id
+                try:
+                    ingested = await self._ingest_one(tenant_id, mailbox_id, message_id, driver=driver)
+                except (AuthenticationError, AuthorizationError):
+                    raise  # mailbox-wide: stop and surface "needs sign-in", cursor untouched
+                except EmailNotFoundError:
+                    # Gone between the change feed and the fetch (deleted/moved): nothing to ingest.
+                    logger.info("mail-watch: %s/%s vanished before fetch; skipping", mailbox_id, message_id)
+                    continue
+                except Exception as exc:  # noqa: BLE001 - one bad message must not stall the mailbox
+                    if not self._record_ingest_failure(key, state, message_id, exc):
+                        raise  # retry the whole round (transient errors usually clear)
+                    continue
+                self._ingest_failures.pop((*key, message_id), None)
                 if not getattr(ingested, "deduplicated", False):
                     new_messages += 1
 
@@ -411,6 +433,39 @@ class MailWatchSupervisor:
             state.consecutive_failures = 0
             await self._store.put(tenant_id, state)
             return result.fully_drained, new_messages
+
+    def _record_ingest_failure(
+        self, key: tuple[str, str], state: WatchState, message_id: str, exc: Exception
+    ) -> bool:
+        """Count a failed ingest of one message. Returns True once it has failed
+        ``_MAX_INGEST_ATTEMPTS`` rounds in a row: the message is then dead-lettered (kept
+        in ``state.extra["dead_letters"]`` for the operator) and the poll moves past it.
+        Before that, False — the caller re-raises so the whole round retries with backoff
+        and the cursor stays put."""
+        failure_key = (*key, message_id)
+        attempts = self._ingest_failures.get(failure_key, 0) + 1
+        if attempts < _MAX_INGEST_ATTEMPTS:
+            self._ingest_failures[failure_key] = attempts
+            logger.warning(
+                "mail-watch: ingest of %s/%s failed (attempt %d/%d): %s",
+                key[1], message_id, attempts, _MAX_INGEST_ATTEMPTS, exc,
+            )
+            return False
+        self._ingest_failures.pop(failure_key, None)
+        logger.error(
+            "mail-watch: dead-lettering %s/%s after %d failed attempts: %s",
+            key[1], message_id, attempts, exc, exc_info=exc,
+        )
+        dead = [entry for entry in state.extra.get("dead_letters", []) if entry.get("provider_message_id") != message_id]
+        dead.append(
+            {
+                "provider_message_id": message_id,
+                "error": f"{type(exc).__name__}: {exc}"[:500],
+                "at": utc_now().isoformat(),
+            }
+        )
+        state.extra["dead_letters"] = dead[-_MAX_DEAD_LETTERS:]
+        return True
 
     # ------------------------------------------------------------------ #
     # "Sync now" (docs/mail-push.md)
@@ -636,6 +691,7 @@ class MailWatchSupervisor:
                 driver, mailbox_id, message.provider_message_id
             ),
             background_wake=True,
+            tenant_id=tenant_id,
         )
 
     async def _maybe_initial_sync(self, tenant_id: str, mailbox_id: str) -> None:
@@ -721,7 +777,7 @@ class MailWatchSupervisor:
                 driver = await self._driver_manager.get_driver(tenant_id, mailbox_id)
                 message = await driver.get_message(mailbox_id, provider_message_id)
                 result = await self._conversation_manager.ingest_message(
-                    mailbox_id, message, backfill=True
+                    mailbox_id, message, backfill=True, tenant_id=tenant_id
                 )
             except asyncio.CancelledError:
                 raise

@@ -101,6 +101,42 @@ def test_configure_only_writes_config_without_prompting(tmp_path, monkeypatch) -
     assert "Configuration saved" in result.stdout
 
 
+@pytest.fixture(autouse=True)
+def _key_entered_in_browser(monkeypatch) -> None:
+    """The browser modal is not exercised here: pretend the key was already entered."""
+    monkeypatch.setattr(cli, "request_agent_key_in_browser", lambda config, runtime, **kw: True)
+
+
+def test_key_entry_needs_a_running_server(tmp_path, monkeypatch, capsys) -> None:
+    """Without a server there is no page to enter the key on: say so rather than prompt in the terminal."""
+    monkeypatch.undo()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "is_server_running", lambda config: False)
+    config = LocalCliConfig(data_dir=str(tmp_path / "data"), agent_model="gpt-4o-mini")
+    runtime = ensure_local_runtime(config)
+    try:
+        assert cli.request_agent_key_in_browser(config, runtime) is False
+    finally:
+        close_runtime(runtime)
+    assert "entered in your browser" in capsys.readouterr().out
+
+
+def test_key_entry_mints_a_one_time_browser_link(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.undo()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    opened: list[str] = []
+    monkeypatch.setattr(cli, "is_server_running", lambda config: True)
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url: opened.append(url))
+    config = LocalCliConfig(data_dir=str(tmp_path / "data"), agent_model="gpt-4o-mini")
+    runtime = ensure_local_runtime(config)
+    try:
+        assert cli.request_agent_key_in_browser(config, runtime, timeout=0) is False  # nobody typed a key
+    finally:
+        close_runtime(runtime)
+    assert len(opened) == 1 and "/secret-entry/" in opened[0]
+    assert opened[0] in capsys.readouterr().out
+
+
 def test_chat_prompts_for_provider_when_unconfigured(tmp_path, monkeypatch) -> None:
     """US-UMT-14: `automailic chat` is the only path that prompts, and only when unconfigured."""
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -111,21 +147,18 @@ def test_chat_prompts_for_provider_when_unconfigured(tmp_path, monkeypatch) -> N
     result = runner.invoke(
         app,
         ["chat"],
-        input="https://api.anthropic.com\nsk-secret-value-1234\nhi\nexit\n",
+        input="https://api.anthropic.com\nhi\nexit\n",
     )
 
     assert result.exit_code == 0
     assert "claude-sonnet-5" in result.stdout
-    assert "sk-…1234" in result.stdout
-    assert "sk-secret-value-1234" not in result.stdout
+    assert "API key" not in result.stdout  # the key is never asked for in the terminal
 
     config_payload = json.loads((tmp_path / ".automailic" / "config.json").read_text())
     assert config_payload["agent_model"] == "claude-sonnet-5"
     # Anthropic's OpenAI-compat shim only answers under /v1 (live 404 otherwise).
     assert config_payload["agent_base_url"] == "https://api.anthropic.com/v1"
 
-    sensitive_payload = json.loads((tmp_path / ".automailic" / "sensitive-config.json").read_text())
-    assert sensitive_payload["tenants"]["local"]["agent_runtime"]["api_key"] == "sk-secret-value-1234"
     assert "agent>" in result.stdout
     assert "hello back" in result.stdout
 
@@ -138,7 +171,7 @@ def test_chat_prompts_for_model_when_host_unknown(tmp_path, monkeypatch) -> None
     result = runner.invoke(
         app,
         ["chat"],
-        input="http://localhost:11434/v1\nllama3.1\n\nexit\n",
+        input="http://localhost:11434/v1\nllama3.1\nexit\n",
     )
 
     assert result.exit_code == 0
@@ -153,7 +186,7 @@ def test_chat_does_not_reprompt_when_already_configured(tmp_path, monkeypatch) -
     monkeypatch.setattr(cli, "_greet_turn", lambda runtime, config, conv_id: _async_result((None, None)))
 
     # First run: capture provider config via the one allowed prompt.
-    first = runner.invoke(app, ["chat"], input="https://api.openai.com/v1\nsk-aaaa1111\nexit\n")
+    first = runner.invoke(app, ["chat"], input="https://api.openai.com/v1\nexit\n")
     assert first.exit_code == 0
 
     # Second run: config is saved, so no base-URL/key prompt should occur.
@@ -181,7 +214,7 @@ def test_chat_reprompts_on_auth_or_url_error(tmp_path, monkeypatch) -> None:
     result = runner.invoke(
         app,
         ["chat"],
-        input="https://api.anthropic.com\n\nhi\nhttps://api.anthropic.com/v1\nsk-newkey9999\nexit\n",
+        input="https://api.anthropic.com\nhi\nhttps://api.anthropic.com/v1\nexit\n",
     )
 
     assert result.exit_code == 0
@@ -201,7 +234,7 @@ def test_chat_does_not_reprompt_on_non_auth_error(tmp_path, monkeypatch) -> None
     result = runner.invoke(
         app,
         ["chat"],
-        input="https://api.openai.com/v1\nsk-aaaa1111\nhi\nexit\n",
+        input="https://api.openai.com/v1\nhi\nexit\n",
     )
 
     assert result.exit_code == 0
@@ -282,6 +315,14 @@ def test_ensure_local_runtime_builds_agent_runtime_when_model_configured(tmp_pat
     config.sensitive_config_file.write_text(json.dumps(sensitive_payload, indent=2) + "\n")
 
     runtime = ensure_local_runtime(config)
+    try:
+        assert runtime.agent_runtime is not None
+    finally:
+        close_runtime(runtime)
+    # The legacy plaintext hand-off is scrubbed once the key is in the vault.
+    assert "sk-local-test" not in config.sensitive_config_file.read_text()
+
+    runtime = ensure_local_runtime(config)  # still configured on the next run, from the vault alone
     try:
         assert runtime.agent_runtime is not None
     finally:

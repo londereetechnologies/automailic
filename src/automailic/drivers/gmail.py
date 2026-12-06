@@ -12,7 +12,7 @@ from pydantic import Field
 
 from automailic.drivers.common import build_mime_message, parse_from_header, serialize_message
 from automailic.drivers.gmail_auth import CredentialWriteback, GmailTokenSource
-from automailic.drivers.rest import AsyncHttpClient, HttpResponse, HttpxAsyncClient
+from automailic.drivers.rest import AsyncHttpClient, HttpResponse, HttpxAsyncClient, parse_retry_after
 from automailic.email import (
     AttachmentDescriptor,
     AuthenticationError,
@@ -38,6 +38,21 @@ from automailic.email import (
     utc_now,
 )
 
+
+
+#: history.list pages walked per poll before handing back a partial cursor.
+_HISTORY_MAX_PAGES = 20
+
+
+def _max_history_id(a: str | None, b: str | None) -> str | None:
+    """The larger of two Gmail historyIds (numeric strings); ignores empties."""
+    values = [v for v in (a, b) if v]
+    if not values:
+        return None
+    try:
+        return max(values, key=int)
+    except ValueError:
+        return values[-1]
 
 class GmailApiDriverConfig(EmailModel):
     mailbox_id: str
@@ -455,36 +470,50 @@ class GmailApiDriver(EmailDriver):
                 self._history_state[mailbox_id] = baseline
             return MailPollResult(events=[], cursor=baseline or None, fully_drained=True)
 
-        params: dict[str, Any] = {
-            "startHistoryId": history_id,
-            "historyTypes": "messageAdded",
-            "labelId": self._config.inbox_label,
-        }
-        payload = await self._request_json("GET", "/history", params=params)
-
-        # The response ``historyId`` is authoritative; never regress to a smaller value.
-        response_cursor = str(payload.get("historyId") or "") or history_id
-        # Store in driver-local state for callers that still use the legacy poll() path.
-        self._history_state[mailbox_id] = response_cursor
-
+        # Page through every buffered page. The response ``historyId`` is the mailbox's
+        # *current* head, so jumping the cursor there after page 1 silently skipped every
+        # later page; only a fully drained walk may advance to it. If the page cap is hit,
+        # the cursor advances to the last history record actually processed instead and
+        # ``fully_drained=False`` makes the supervisor call straight back.
         events: list[EmailWatchEvent] = []
-        for item in payload.get("history") or []:
-            for added in item.get("messagesAdded") or []:
-                message = added.get("message") or {}
-                msg_id = message.get("id")
-                if not msg_id:
-                    continue
-                events.append(
-                    EmailWatchEvent(
-                        event_type="email.received",
-                        mailbox_id=mailbox_id,
-                        provider_message_id=msg_id,
-                        occurred_at=utc_now(),
+        page_token: str | None = None
+        head_cursor = history_id
+        last_record_id: str | None = None
+        for _page in range(_HISTORY_MAX_PAGES):
+            params: dict[str, Any] = {
+                "startHistoryId": history_id,
+                "historyTypes": "messageAdded",
+                "labelId": self._config.inbox_label,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            payload = await self._request_json("GET", "/history", params=params)
+            head_cursor = _max_history_id(head_cursor, str(payload.get("historyId") or ""))
+            for item in payload.get("history") or []:
+                if item.get("id"):
+                    last_record_id = _max_history_id(last_record_id, str(item["id"]))
+                for added in item.get("messagesAdded") or []:
+                    message = added.get("message") or {}
+                    msg_id = message.get("id")
+                    if not msg_id:
+                        continue
+                    events.append(
+                        EmailWatchEvent(
+                            event_type="email.received",
+                            mailbox_id=mailbox_id,
+                            provider_message_id=msg_id,
+                            occurred_at=utc_now(),
+                        )
                     )
-                )
-
-        fully_drained = "nextPageToken" not in payload
-        return MailPollResult(events=events, cursor=response_cursor, fully_drained=fully_drained)
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+        fully_drained = not page_token
+        cursor = head_cursor if fully_drained else (last_record_id or history_id)
+        # Never regress (the legacy poll() path reads this too).
+        cursor = _max_history_id(history_id, cursor) or history_id
+        self._history_state[mailbox_id] = cursor
+        return MailPollResult(events=events, cursor=cursor, fully_drained=fully_drained)
 
     async def stop_watch(self, mailbox_id: str) -> None:
         stop_event = self._watch_stop_events.pop(mailbox_id, None)
@@ -579,7 +608,8 @@ class GmailApiDriver(EmailDriver):
                 attempts += 1
                 continue
             if response.status_code == 429 and attempts < self._config.max_retries:
-                await self._sleep(float(response.headers.get("Retry-After") or self._config.retry_delay_seconds))
+                delay = parse_retry_after(response.headers.get("Retry-After"))
+                await self._sleep(self._config.retry_delay_seconds if delay is None else delay)
                 attempts += 1
                 continue
             if 200 <= response.status_code < 300:
@@ -617,7 +647,8 @@ class GmailApiDriver(EmailDriver):
         if response.status_code == 404:
             return EmailNotFoundError(message)
         if response.status_code == 429:
-            retry_after = int(response.headers.get("Retry-After") or 0) or None
+            parsed = parse_retry_after(response.headers.get("Retry-After"))
+            retry_after = int(parsed) if parsed else None
             return RateLimitError(message, retry_after=retry_after)
         if response.status_code in {500, 503}:
             return EmailConnectionError(message)

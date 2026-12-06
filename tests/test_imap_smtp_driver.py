@@ -99,6 +99,16 @@ class FakeImapClient:
             query = str(args[1])
             if query == "(FLAGS)":
                 return "OK", [f'{uid} (FLAGS ({flags}))'.encode("utf-8")]
+            if "PEEK" not in query.upper() and ("RFC822" in query.upper() or "BODY[" in query.upper()):
+                # Real servers set \Seen on a non-PEEK body fetch.
+                if r"\Seen" not in entry["flags"]:
+                    entry["flags"].append(r"\Seen")
+                flags = " ".join(entry["flags"])
+            if "HEADER.FIELDS" in query.upper():
+                header_end = entry["raw"].find(b"\r\n\r\n")
+                header_end = entry["raw"].find(b"\n\n") if header_end < 0 else header_end
+                headers = entry["raw"][: header_end if header_end >= 0 else len(entry["raw"])]
+                return "OK", [(f"{uid} (BODY[HEADER] {{{len(headers)}}})".encode("utf-8"), headers)]
             return (
                 "OK",
                 [
@@ -536,10 +546,10 @@ def test_poll_changes_cursor_correct_after_idle_wake() -> None:
     """
     driver, fake_imap, _ = make_idle_driver(support_idle=True)
 
-    # Baseline: empty inbox — no events, cursor stays None.
+    # Priming round on an empty inbox: no events, baseline cursor at UID 0.
     result0 = driver.poll_changes("mailbox_idle")
     assert result0.events == []
-    assert result0.cursor is None
+    assert result0.cursor == "0"
 
     # Simulate an IDLE wake: inject EXISTS, then have idle_wait return True.
     fake_imap.inject_exists()

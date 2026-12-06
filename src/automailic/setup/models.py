@@ -75,6 +75,24 @@ class SecureFieldSpec(SetupModel):
     description: str
     required: bool = True
 
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_label(cls, data: Any) -> Any:
+        """Accept ``label`` as a synonym for ``description``, and default it from the name.
+
+        Models naturally call the form's caption a "label"; rejecting it failed the whole
+        mailbox configuration over a cosmetic field.
+        """
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        label = data.pop("label", None)
+        if not data.get("description"):
+            fallback = label or str(data.get("name") or "").replace("_", " ").strip().capitalize()
+            if fallback:
+                data["description"] = fallback
+        return data
+
 
 class SecureInputRequestRecord(SetupModel):
     id: str

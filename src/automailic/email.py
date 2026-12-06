@@ -681,10 +681,24 @@ class ThreadedAsyncEmailDriver:
         if not callable(attribute):
             return attribute
 
-        async def invoke(*args: Any, **kwargs: Any) -> Any:
-            return await asyncio.to_thread(attribute, *args, **kwargs)
+        # A driver whose calls share connection state (IMAP's selected folder) exposes a
+        # ``serial_lock``; hold it across the call so worker threads never interleave.
+        lock = getattr(self._driver, "serial_lock", None)
+        if lock is None:
 
-        return invoke
+            async def invoke(*args: Any, **kwargs: Any) -> Any:
+                return await asyncio.to_thread(attribute, *args, **kwargs)
+
+            return invoke
+
+        def locked(*args: Any, **kwargs: Any) -> Any:
+            with lock:
+                return attribute(*args, **kwargs)
+
+        async def invoke_locked(*args: Any, **kwargs: Any) -> Any:
+            return await asyncio.to_thread(locked, *args, **kwargs)
+
+        return invoke_locked
 
 
 def ensure_async_email_driver(driver: EmailDriver | AsyncEmailDriver) -> AsyncEmailDriver:

@@ -8,6 +8,7 @@ import json
 import os
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.request
 import webbrowser
@@ -302,20 +303,6 @@ def mask_secret(value: str) -> str:
     return f"{cleaned[:3]}…{cleaned[-4:]}"
 
 
-def prompt_secret_masked(label: str) -> str | None:
-    """Prompt for a secret with hidden input; empty input means skip.
-
-    A standard terminal can't live-mask each pasted character, so we hide the
-    input entirely and echo a masked confirmation so the user can verify it
-    without exposing the value in scrollback.
-    """
-    value = typer.prompt(label, hide_input=True, default="", show_default=False).strip()
-    if not value:
-        return None
-    typer.echo(f"Saved key {mask_secret(value)}")
-    return value
-
-
 _REMOVED_CONFIG_KEYS = {"frontend"}
 
 
@@ -372,6 +359,21 @@ def configured_agent_api_key(config: LocalCliConfig) -> str | None:
         return None
     normalized = tenant_payload.agent_runtime.api_key.strip()
     return normalized or None
+
+
+def scrub_agent_api_key(config: LocalCliConfig) -> None:
+    """Drop the tenant's key from the sensitive config file once it is in the encrypted vault.
+
+    The file is only a hand-off for scripted setups (and installs from before keys went straight
+    to the vault); the vault is the store of record, so no plaintext copy is left behind.
+    """
+    payload = load_sensitive_config(config)
+    if payload is None or config.tenant_id not in payload.tenants:
+        return
+    tenants = dict(payload.tenants)
+    tenants[config.tenant_id] = TenantSensitiveConfig()
+    target = config.sensitive_config_file
+    target.write_text(json.dumps(LocalSensitiveConfig(tenants=tenants).model_dump(mode="json"), indent=2) + "\n")
 
 
 def dump_json(data: object) -> None:
@@ -475,6 +477,7 @@ def ensure_local_runtime(config: LocalCliConfig) -> RuntimeServices:
                 source_kind="system",
             )
         )
+        scrub_agent_api_key(config)
     asyncio.run(refresh_agent_runtime(runtime))
     return runtime
 
@@ -506,6 +509,7 @@ async def _apply_provider_config_async(runtime: RuntimeServices, config: LocalCl
             actor="cli.sensitive-config",
             source_kind="system",
         )
+        scrub_agent_api_key(config)
     await refresh_agent_runtime(runtime)
 
 
@@ -601,27 +605,62 @@ def resolve_mail_watch_settings(
     return {"mail_watch_notification_url": url, "mail_watch_poll_seconds": seconds}
 
 
-def store_agent_api_key(config: LocalCliConfig, api_key: str) -> Path:
-    """Persist the agent runtime API key into the sensitive config file."""
-    existing = load_sensitive_config(config) or LocalSensitiveConfig()
-    tenants = dict(existing.tenants)
-    tenants[config.tenant_id] = TenantSensitiveConfig(
-        agent_runtime=AgentRuntimeSensitiveConfig(api_key=api_key)
+def request_agent_key_in_browser(config: LocalCliConfig, runtime: RuntimeServices, *, timeout: float = 900.0) -> bool:
+    """Collect the model API key in the browser, never in the terminal.
+
+    Mints a one-time secret-entry link for the pending agent-key request (the page the admin
+    console uses, ``bridge/secret_links.py``), opens it, and waits for the value to arrive.
+    The key goes from the browser to the encrypted vault; this process never sees it.
+    Returns whether the key is now configured.
+    """
+    from urllib.parse import quote
+
+    from automailic.bridge.secret_links import create_link
+    from automailic.persistence.base import ensure_async_persistence
+
+    setup = runtime.setup_service
+    summary = asyncio.run(setup.get_agent_runtime_bootstrap_summary(config.tenant_id))
+    if summary.secret_configured:
+        return True
+    if not is_server_running(config):
+        typer.echo("The API key is entered in your browser, and automailic isn't running yet.")
+        typer.echo("Start it with 'automailic', then run this command again.")
+        return False
+    pending = asyncio.run(setup.list_secure_input_requests(config.tenant_id))
+    target = next((item for item in pending if item.target_config_key == summary.secret_ref), None)
+    if target is None:
+        return False
+    nonce, _expires = asyncio.run(
+        create_link(
+            ensure_async_persistence(runtime.persistence),
+            config.tenant_id,
+            request_id=target.id,
+            bundle_key=target.bundle_key,
+            created_for=config.user_id,
+            app_id=None,
+        )
     )
-    target = config.sensitive_config_file
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(LocalSensitiveConfig(tenants=tenants).model_dump(mode="json"), indent=2) + "\n")
-    return target
+    url = f"{config.scheme}://{config.host}:{config.port}/secret-entry/{quote(config.tenant_id, safe='')}/{nonce}"
+    typer.echo("Enter your API key in the browser window that just opened (this link works once, for 15 minutes):")
+    typer.echo(f"  {url}")
+    webbrowser.open(url)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(1.0)
+        if asyncio.run(setup.get_agent_runtime_bootstrap_summary(config.tenant_id)).secret_configured:
+            typer.echo("Key saved.")
+            return True
+    typer.echo("Timed out waiting for the key.")
+    return False
 
 
 def prompt_provider_config(config: LocalCliConfig, *, reason: str | None = None) -> LocalCliConfig:
-    """Terminal-only provider setup: collect endpoint, infer the model, take a masked key.
+    """Terminal-only provider setup: collect the endpoint and infer the model. The key is not asked for here.
 
     This is the ONLY place in the CLI that may prompt for the LLM API base
-    URL / key (`automailic chat`, US-UMT-14) — it runs outside any agent
-    context, so it is safe to paste the API key here. The web UI captures
-    the same values later through an in-chat secure-input widget instead of
-    a terminal prompt (US-UMT-12/13).
+    URL (`automailic chat`, US-UMT-14). The API key is never typed into the terminal: it is
+    entered in the browser (`request_agent_key_in_browser`), the same one-time secret page the
+    web UI and the admin console use.
     """
     if reason:
         typer.echo(reason)
@@ -642,9 +681,6 @@ def prompt_provider_config(config: LocalCliConfig, *, reason: str | None = None)
     save_config(updated)
     ensure_sensitive_config(updated)
 
-    api_key = prompt_secret_masked("API key (leave blank to add later in the web UI)")
-    if api_key:
-        store_agent_api_key(updated, api_key)
     return updated
 
 
@@ -677,7 +713,8 @@ def launch_server(
     # ensure_https (above) always provisions TLS, but this guard is an explicit
     # safety net so the server can never start unencrypted when reachable by
     # more than one person, regardless of how launch_server is invoked.
-    _loopback_hosts = {"127.0.0.1", "localhost", "::1", ""}
+    # "" is NOT loopback: uvicorn/asyncio bind an empty host to every interface.
+    _loopback_hosts = {"127.0.0.1", "localhost", "::1"}
     is_remote = config.host not in _loopback_hosts
     if is_remote and not config.tls_enabled:
         raise typer.BadParameter(
@@ -696,6 +733,9 @@ def launch_server(
             local_mode=True,
             docs_enabled=True,
             require_session=require_session,
+            # Answer to the configured host name too (it is a loopback name here, or the
+            # Host check is off because sessions are enforced).
+            allowed_hosts=[config.host] if config.host else [],
             # The certificate automailic manages, so the UI can offer "Trust automailic on this
             # computer" (None: the operator's own certificate, or a non-loopback bind).
             managed_tls_cert=config.ssl_certfile if managed_tls else None,
@@ -879,13 +919,17 @@ def run_terminal_chat(config: LocalCliConfig) -> None:
 
     typer.echo("Automailic terminal chat. Type 'exit' or 'quit' to leave, Ctrl+C to interrupt.")
     runtime = ensure_local_runtime(config)
-    conversation_id = asyncio.run(_create_chat_conversation(runtime, config))
     try:
+        if not request_agent_key_in_browser(config, runtime):
+            return
+        asyncio.run(refresh_agent_runtime(runtime))
+        conversation_id = asyncio.run(_create_chat_conversation(runtime, config))
         # Agent takes the first turn: greet + guide configuration, no "hello" needed.
         greeting, greet_error = asyncio.run(_greet_turn(runtime, config, conversation_id))
         if greet_error is not None and is_auth_or_url_error(greet_error):
             config = prompt_provider_config(
-                config, reason="That looks like a provider/auth problem — let's re-check the connection."
+                config,
+                reason="That looks like a provider/auth problem — let's re-check the connection.",
             )
             asyncio.run(_apply_provider_config_async(runtime, config))
             greeting, greet_error = asyncio.run(_greet_turn(runtime, config, conversation_id))

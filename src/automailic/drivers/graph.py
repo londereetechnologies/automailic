@@ -16,7 +16,7 @@ from pydantic import Field
 
 from automailic.drivers.common import build_mime_message
 from automailic.drivers.graph_auth import CredentialWriteback, GraphTokenSource
-from automailic.drivers.rest import AsyncHttpClient, HttpResponse, HttpxAsyncClient
+from automailic.drivers.rest import AsyncHttpClient, HttpResponse, HttpxAsyncClient, parse_retry_after
 from automailic.email import (
     AttachmentDescriptor,
     AuthenticationError,
@@ -1017,12 +1017,9 @@ class MicrosoftGraphDriver(EmailDriver):
         return "Throttled" in text or "MailboxConcurrency" in text
 
     def _retry_delay(self, response: HttpResponse, attempts: int) -> float:
-        header = response.headers.get("Retry-After") if response.headers else None
-        if header:
-            try:
-                return max(0.0, float(header))
-            except ValueError:
-                pass
+        delay = parse_retry_after(response.headers.get("Retry-After") if response.headers else None)
+        if delay is not None:
+            return delay
         # Exponential backoff with a little jitter so parallel callers don't re-collide.
         base = self._config.retry_delay_seconds * (2 ** attempts)
         return base + random.uniform(0, base / 4)
@@ -1071,7 +1068,8 @@ class MicrosoftGraphDriver(EmailDriver):
         if response.status_code == 404 or code == "MailboxNotFound":
             return EmailNotFoundError(message)
         if response.status_code == 429:
-            retry_after = int(response.headers.get("Retry-After") or 0) or None
+            parsed = parse_retry_after(response.headers.get("Retry-After"))
+            retry_after = int(parsed) if parsed else None
             return RateLimitError(message, retry_after=retry_after)
         if response.status_code == 503:
             return EmailConnectionError(message)

@@ -21,10 +21,59 @@ from urllib.request import Request, urlopen
 import httpx
 
 
+class ResponseHeaders(dict):
+    """Case-insensitive header dict (HTTP header names are case-insensitive; httpx hands
+    them back lower-cased, so ``headers.get("Retry-After")`` used to always miss)."""
+
+    def __init__(self, data: Any = None) -> None:
+        super().__init__()
+        for key, value in dict(data or {}).items():
+            self[key] = value
+
+    def __setitem__(self, key: str, value: str) -> None:
+        super().__setitem__(str(key).lower(), value)
+
+    def __getitem__(self, key: str) -> str:
+        return super().__getitem__(str(key).lower())
+
+    def __contains__(self, key: object) -> bool:
+        return super().__contains__(str(key).lower())
+
+    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        return super().get(str(key).lower(), default)
+
+
+def parse_retry_after(value: str | None, *, cap: float = 300.0) -> float | None:
+    """Seconds to wait from a ``Retry-After`` value: delta-seconds or an HTTP-date.
+    ``None`` if absent or unparseable; never negative; capped so a hostile/broken
+    server can't park a worker for hours."""
+    if value is None or not str(value).strip():
+        return None
+    text = str(value).strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        from email.utils import parsedate_to_datetime  # noqa: PLC0415
+        from datetime import datetime, timezone  # noqa: PLC0415
+
+        try:
+            when = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    return min(max(0.0, seconds), cap)
+
+
 @dataclass(slots=True)
 class HttpResponse:
     status_code: int
-    headers: dict[str, str] = field(default_factory=dict)
+    headers: dict[str, str] = field(default_factory=ResponseHeaders)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.headers, ResponseHeaders):
+            self.headers = ResponseHeaders(self.headers)
     json_body: Any | None = None
     text: str | None = None
 

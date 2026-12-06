@@ -247,12 +247,26 @@ class InboxThreadingMixin:
             combined = combined[: filters.limit]
         return combined
 
-    async def _resolve_mailbox(self, mailbox_id: str) -> Mailbox:
-        for tenant in await self._persistence.list_tenants():
-            for mailbox in await self._persistence.list_mailboxes(tenant.id):
-                if mailbox.id == mailbox_id:
-                    return mailbox
-        raise PersistenceNotFoundError("Mailbox")
+    async def _resolve_mailbox(self, mailbox_id: str, *, tenant_id: str | None = None) -> Mailbox:
+        """The mailbox ``mailbox_id`` — in ``tenant_id`` when given (callers that know the
+        tenant must pass it: mailbox ids like ``"primary"`` repeat across tenants). Without
+        a tenant, an id that exists in more than one tenant is refused rather than
+        resolved to whichever tenant happens to list first."""
+        if tenant_id is not None:
+            return await self._persistence.get_mailbox(tenant_id, mailbox_id)
+        matches = [
+            mailbox
+            for tenant in await self._persistence.list_tenants()
+            for mailbox in await self._persistence.list_mailboxes(tenant.id)
+            if mailbox.id == mailbox_id
+        ]
+        if not matches:
+            raise PersistenceNotFoundError("Mailbox")
+        if len(matches) > 1:
+            raise ValueError(
+                f"mailbox id {mailbox_id!r} exists in several tenants; pass tenant_id to resolve it"
+            )
+        return matches[0]
 
     async def _parent_lookup(self, tenant_id: str, message_id: str) -> ParentConversationRef | None:
         conversation = await self._persistence.find_conversation_by_message_id(tenant_id, message_id)

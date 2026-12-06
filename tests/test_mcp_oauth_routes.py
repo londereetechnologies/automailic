@@ -156,8 +156,6 @@ def _redirect_uri(response) -> str:
         ({"Origin": "http://127.0.0.1:5173"}, "http://127.0.0.1:5173/api/mcp/oauth/callback"),  # Vite dev proxy
         ({"Origin": "http://localhost:3000"}, "http://localhost:3000/api/mcp/oauth/callback"),
         ({"Origin": "http://testserver"}, "http://testserver/api/mcp/oauth/callback"),  # the public origin
-        ({"Origin": "https://evil.example"}, "http://testserver/api/mcp/oauth/callback"),  # never a foreign origin
-        ({"Origin": "null"}, "http://testserver/api/mcp/oauth/callback"),
         ({}, "http://testserver/api/mcp/oauth/callback"),
         ({"X-Forwarded-Proto": "https", "X-Forwarded-Host": "app.example.com"}, "https://app.example.com/api/mcp/oauth/callback"),
     ],
@@ -167,6 +165,15 @@ def test_redirect_uri_follows_the_app_origin(app_env, headers: dict[str, str], e
     with TestClient(create_app(runtime, ApiSettings(docs_enabled=False))) as client:
         response = client.post("/api/mcp/servers/notes/oauth/start", json={}, headers=headers)
     assert _redirect_uri(response) == expected
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "null"])
+def test_cross_site_oauth_start_is_refused(app_env, origin: str) -> None:
+    """A foreign page can't start a connect flow at all (HostOriginGuard)."""
+    runtime, _, _ = app_env
+    with TestClient(create_app(runtime, ApiSettings(docs_enabled=False))) as client:
+        response = client.post("/api/mcp/servers/notes/oauth/start", json={}, headers={"Origin": origin})
+    assert response.status_code == 403 and response.json()["error"]["code"] == "origin_not_allowed"
 
 
 def test_start_request_validation_and_errors(app_env, tmp_path) -> None:

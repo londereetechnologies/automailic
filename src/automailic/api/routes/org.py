@@ -6,6 +6,7 @@ import logging
 
 from automailic.api.models import AcceptInvitationRequest, InviteUserRequest, MapUserToSharedMailboxRequest, RegisterSharedMailboxRequest, SetDefaultResponderRequest
 from automailic.identity import InsufficientPermissionsError, InvitationAlreadyUsedError, InvitationExpiredError, InvitationNotFoundError
+from automailic.api.visibility import ConversationVisibility
 from fastapi import HTTPException, Header, Request
 
 logger = logging.getLogger(__name__)
@@ -26,8 +27,8 @@ def register(app, deps):
             inv = svc.invite_user(
                 resolved_tenant_id,
                 payload.email,
-                inviter_user_id=actor_user_id,
-                actor_roles=deps._actor_roles_from_request(request),
+                inviter_user_id=deps._actor_user_id_from_request(request, actor_user_id),
+                actor_roles=await deps._actor_roles_from_request(request, resolved_tenant_id),
                 roles=payload.roles,
                 ttl_hours=payload.ttl_hours,
                 metadata=dict(payload.metadata),
@@ -43,8 +44,10 @@ def register(app, deps):
     ) -> dict[str, object]:
         """List all invitations for the tenant."""
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await ConversationVisibility(deps).require_org_admin(request, resolved_tenant_id)
         invitations = deps._get_invitation_service().list_invitations(resolved_tenant_id)
-        return {"invitations": [i.model_dump(mode="json") for i in invitations]}
+        # The token is the acceptance secret: only the invite response carries it, once.
+        return {"invitations": [i.model_dump(mode="json", exclude={"token"}) for i in invitations]}
 
     @app.get("/api/org/invitations/{invitation_id}")
     async def get_invitation(
@@ -55,10 +58,11 @@ def register(app, deps):
         """Fetch a single invitation by ID."""
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         try:
+            await ConversationVisibility(deps).require_org_admin(request, resolved_tenant_id)
             inv = deps._get_invitation_service().get_invitation(resolved_tenant_id, invitation_id)
         except InvitationNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
-        return {"invitation": inv.model_dump(mode="json")}
+        return {"invitation": inv.model_dump(mode="json", exclude={"token"})}
 
     @app.delete("/api/org/invitations/{invitation_id}")
     async def revoke_invitation_route(
@@ -73,7 +77,7 @@ def register(app, deps):
             inv = svc.revoke_invitation(
                 resolved_tenant_id,
                 invitation_id,
-                actor_roles=deps._actor_roles_from_request(request),
+                actor_roles=await deps._actor_roles_from_request(request, resolved_tenant_id),
             )
         except InsufficientPermissionsError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
@@ -106,8 +110,10 @@ def register(app, deps):
             raise HTTPException(status_code=409, detail=str(exc))
         except InvitationExpiredError as exc:
             raise HTTPException(status_code=410, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         return {
-            "invitation": inv.model_dump(mode="json"),
+            "invitation": inv.model_dump(mode="json", exclude={"token"}),
             "user": user.model_dump(mode="json"),
             "mailbox": mailbox.model_dump(mode="json"),
         }
@@ -131,7 +137,7 @@ def register(app, deps):
                 default_responder_user_id=payload.default_responder_user_id,
                 default_author_name=payload.default_author_name,
                 is_distribution_list=payload.is_distribution_list,
-                actor_roles=deps._actor_roles_from_request(request),
+                actor_roles=await deps._actor_roles_from_request(request, resolved_tenant_id),
                 metadata=dict(payload.metadata),
             )
         except InsufficientPermissionsError as exc:
@@ -177,7 +183,7 @@ def register(app, deps):
                 resolved_tenant_id,
                 mailbox_id,
                 payload.user_id,
-                actor_roles=deps._actor_roles_from_request(request),
+                actor_roles=await deps._actor_roles_from_request(request, resolved_tenant_id),
             )
         except InsufficientPermissionsError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
@@ -199,7 +205,7 @@ def register(app, deps):
                 mailbox_id,
                 responder_user_id=payload.responder_user_id,
                 author_name=payload.author_name,
-                actor_roles=deps._actor_roles_from_request(request),
+                actor_roles=await deps._actor_roles_from_request(request, resolved_tenant_id),
             )
         except InsufficientPermissionsError as exc:
             raise HTTPException(status_code=403, detail=str(exc))

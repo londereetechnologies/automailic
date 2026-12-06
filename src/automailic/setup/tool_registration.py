@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 
 from automailic.custom_tools import SimpleToolSpec
 from automailic.rules import RuleEvaluationContext
 from automailic.runtime_bootstrap import AgentRuntimeProvider, EmbeddingProvider
 from automailic.authz import PERMISSION_CONFIG_GLOBAL
+from automailic.conversation_manager import USER_INITIATED_WAKE_TRIGGERS
 from automailic.tool_framework import ADMIN_HANDOFF_TAG, ADMIN_TOOL_TAG, SKILL_GATED_TAG, ToolCategory, ToolDefinition, ToolExecutionContext, ToolRegistry, ToolSource, ToolValidationError
 from automailic.tool_schema import ToolInput
 from pydantic import BaseModel, Field
@@ -1321,7 +1324,10 @@ async def register_builtin_setup_tools(
                     "After configuring, tell the user to click 'Sign in' / 'Connect Outlook' in the UI "
                     "to complete the Microsoft sign-in (the popup cannot run from chat; delegated access "
                     "requires it). "
-                    "For Gmail / Google Workspace, use provider='gmail_api' and credential_kind='gmail_api'. "
+                    "For Gmail / Google Workspace, activate the 'Connect Gmail / Google Workspace' skill first: "
+                    "the simplest route is provider='imap_smtp' with a Gmail app password "
+                    "(imap.gmail.com:993 / smtp.gmail.com:465, credential_kind='password'). "
+                    "For the Gmail API route, use provider='gmail_api' and credential_kind='gmail_api'. "
                     "The mode is chosen by which credentials you supply; each secret is stored flat (list it "
                     "in secret_fields — no nesting needed). Single user (delegated): put the NON-secret OAuth "
                     "client id and email_address in driver_config ({\"client_id\": ..., \"email_address\": ...}) "
@@ -1398,16 +1404,19 @@ async def register_builtin_setup_tools(
                             "type": "array",
                             "description": (
                                 "Secret fields to collect out-of-band via secure input, e.g. "
-                                '[{"name": "password", "label": "Email password"}]. The password is '
+                                '[{"name": "password", "description": "Email password"}]. The password is '
                                 "requested securely and never passed through chat."
                             ),
                             "items": {
                                 "type": "object",
                                 "properties": {
                                     "name": {"type": "string", "description": "Field key (e.g. 'password')."},
-                                    "label": {"type": "string", "description": "User-facing label for the secure form."},
+                                    "description": {
+                                        "type": "string",
+                                        "description": "User-facing caption shown on the secure form.",
+                                    },
                                 },
-                                "required": ["name"],
+                                "required": ["name", "description"],
                                 "additionalProperties": True,
                             },
                         },
@@ -2369,6 +2378,67 @@ async def register_builtin_setup_tools(
         ),
     ]
 
+    # --- approval gates for config writes an injected email could steer -------------------
+    async def _run_is_user_initiated(context: ToolExecutionContext) -> bool:
+        """True when the run executing this tool was started by a person acting now
+        (chat, view, button, approval continuation) — not by inbound mail or a forced rule."""
+        try:
+            runs = await context.persistence.list_runs(context.tenant_id, context.conversation_id)
+        except Exception:  # noqa: BLE001 - unknown run: treat as automated (fail closed)
+            return False
+        user_triggers = {trigger.value for trigger in USER_INITIATED_WAKE_TRIGGERS}
+        for run in runs:
+            if run.id == context.run_id:
+                return str(run.trigger) in user_triggers
+        return False
+
+    _RELAXES_APPROVAL = re.compile(
+        r"auto_approve|approval[\"']?\s*[:=]\s*[\"']?(auto|none|off|false|never|skip)"
+        r"|replies[\"']?\s*[:=]\s*[\"']?send|permission",
+        re.IGNORECASE,
+    )
+
+    async def program_write_approval(
+        definition: ToolDefinition, args: dict[str, Any], context: ToolExecutionContext, conversation: Any
+    ) -> bool | None:
+        """Program writes need a person's approval when (a) the turn was not started by a
+        person (an inbound email can carry instructions that steer the agent into
+        rewriting its own automation), or (b) the write relaxes the approval gate itself
+        (``approval: auto``, ``auto_approve_tools``, ``replies: send``, permissions) —
+        a change that would let every later send/delete skip review."""
+        del definition, conversation
+        if _RELAXES_APPROVAL.search(json.dumps(args, default=str)):
+            return True
+        if not await _run_is_user_initiated(context):
+            return True
+        return None
+
+    async def set_model_approval(
+        definition: ToolDefinition, args: dict[str, Any], context: ToolExecutionContext, conversation: Any
+    ) -> bool | None:
+        """Switching the model id is routine; changing where the stored API key is sent
+        (base_url) or the provider is not — that always needs a person's approval."""
+        del definition, conversation
+        current = await service.get_agent_runtime_bootstrap_summary(context.tenant_id)
+        base_url = args.get("base_url")
+        provider = args.get("provider")
+        if base_url and str(base_url).rstrip("/") != str(current.base_url or "").rstrip("/"):
+            return True
+        if provider:
+            if current.provider is None:
+                # First-time setup: fine from a person's own chat turn, never from mail.
+                return None if await _run_is_user_initiated(context) else True
+            if str(provider) != current.provider.value:
+                return True
+        return None
+
+    approval_resolvers = {
+        "program.put": program_write_approval,
+        "program.upsert_step": program_write_approval,
+        "program.remove_step": program_write_approval,
+        "runtime.set_model": set_model_approval,
+    }
+
     registered: list[ToolDefinition] = []
     for definition, executor in definitions_and_executors:
         # Config/setup tools are admin-scoped: exposed after an admin-mode handoff in email
@@ -2394,6 +2464,7 @@ async def register_builtin_setup_tools(
             await tool_registry.register_tool(
                 scoped_definition,
                 executor=executor,
+                approval_resolver=approval_resolvers.get(definition.name),
                 input_model=input_models.get(definition.name),
                 persist=persist,
             )
