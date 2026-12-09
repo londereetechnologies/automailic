@@ -1552,6 +1552,9 @@ def create_app(
     register_drafts(app, deps)
     register_search(app, deps)
     register_mail(app, deps)
+    from automailic.api.routes.catalog import register as register_catalog  # noqa: PLC0415
+
+    register_catalog(app, deps)
     register_org(app, deps)
     # Claude Code bridge (docs/claude-code-bridge.md): app registrations + scoped app tokens,
     # delegated tasks, and the app-token gate middleware.

@@ -98,6 +98,9 @@ class RuntimeServices:
     # Claude Code bridge (docs/claude-code-bridge.md): app registrations, delegated tasks,
     # headless-worker spawner. Typed loosely to keep this module's imports one-directional.
     bridge: Any | None = None
+    # Whole-mailbox header catalog (mail_catalog.py): every message's sender, subject, date,
+    # read state and list headers, for questions the ingested store can't answer.
+    mail_catalog_service: Any | None = None
     # The AgentRuntimeConfig the runtime was built with, kept so refresh_agent_runtime
     # rebuilds the agent with the same limits instead of silently reverting to defaults.
     agent_runtime_config: AgentRuntimeConfig | None = None
@@ -239,7 +242,14 @@ def build_runtime_services(
         bridge=_build_bridge_service(persistence, async_persistence, conversation_manager, vfs),
         agent_runtime_config=agent_runtime_config,
         decision_breaker=decision_breaker,
+        mail_catalog_service=_build_mail_catalog_service(persistence, active_driver_manager),
     )
+
+
+def _build_mail_catalog_service(persistence: Any, driver_manager: Any) -> Any:
+    from automailic.mail_catalog import MailCatalog, MailCatalogService, catalog_path_for
+
+    return MailCatalogService(MailCatalog(catalog_path_for(persistence)), driver_manager)
 
 
 def _build_bridge_service(persistence: Any, async_persistence: Any, conversation_manager: Any, vfs: Any) -> Any:
