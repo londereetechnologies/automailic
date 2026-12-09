@@ -82,3 +82,6 @@ automailic = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Tests import shared helpers as `tests.support_*`; put the repo root (and src/) on the
+# import path so plain `pytest` works the same as `python -m pytest`.
+pythonpath = [".", "src"]
