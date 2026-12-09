@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from automailic.snippets import clean_snippet
 
 
 def utc_now() -> datetime:
@@ -183,6 +185,12 @@ class MessageRecord(DomainModel):
     # positions (email-representation-design §3.3). Built at ingest; replayed by
     # the prompt assembler. None when the message has no body/inline images.
     body_content_parts: list[dict[str, Any]] | None = None
+
+    @field_validator("snippet")
+    @classmethod
+    def _snippet_is_plain_text(cls, value: str | None) -> str | None:
+        # Shown verbatim in lists; also repairs snippets stored with markup.
+        return clean_snippet(value)
 
 
 # Agentic Inbox Search (docs/agentic-search.md §4.2): an ephemeral conversation kind.

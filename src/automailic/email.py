@@ -8,7 +8,9 @@ from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from automailic.snippets import clean_snippet
 
 
 def utc_now() -> datetime:
@@ -96,6 +98,12 @@ class MessageListItem(EmailModel):
     labels: list[str] = Field(default_factory=list)
     has_attachments: bool = False
     attachment_count: int = 0
+
+    @field_validator("snippet")
+    @classmethod
+    def _snippet_is_plain_text(cls, value: str | None) -> str | None:
+        # Shown verbatim in lists; also repairs snippets stored with markup.
+        return clean_snippet(value)
 
 
 class RawMessage(EmailModel):

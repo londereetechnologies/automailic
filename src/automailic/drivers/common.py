@@ -9,6 +9,7 @@ from email.parser import BytesParser
 from email.utils import format_datetime, getaddresses, make_msgid, parsedate_to_datetime
 from typing import Any
 
+from automailic.snippets import preview_text
 from automailic.email import (
     AttachmentDescriptor,
     MessageListItem,
@@ -126,7 +127,6 @@ def build_message_list_item(
     text_body, html_body = extract_bodies(message)
     attachments = extract_attachments(message)
     headers = {key: value for key, value in message.items()}
-    snippet_source = text_body or html_body or ""
     from_address, from_name = parse_from_header(headers.get("From"))
     return MessageListItem(
         provider_message_id=provider_message_id,
@@ -134,7 +134,7 @@ def build_message_list_item(
         from_name=from_name,
         subject=headers.get("Subject", ""),
         date=parse_message_date(headers.get("Date")),
-        snippet=_build_snippet(snippet_source),
+        snippet=preview_text(text_body, html_body, 160) or None,
         flags=flags or {},
         labels=labels or [],
         has_attachments=bool(attachments),
@@ -245,13 +245,6 @@ def _split_mime_type(mime_type: str) -> tuple[str, str]:
         return mime_type, "octet-stream"
     maintype, subtype = mime_type.split("/", 1)
     return maintype, subtype
-
-
-def _build_snippet(content: str, limit: int = 160) -> str | None:
-    compact = " ".join(content.split())
-    if not compact:
-        return None
-    return compact[:limit]
 
 
 def _html_to_text_fallback(html: str) -> str:
