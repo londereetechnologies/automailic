@@ -6,6 +6,7 @@ import logging
 import json
 
 from automailic import net_guard
+from automailic.api import message_id_path  # noqa: F401 - registers the {…:message_id} path convertor
 from automailic.api._constants import SYSTEM_MAILBOX_ID
 from automailic.api._helpers import _decode_outbound_attachments, _public_origin, build_folder_tree
 from automailic.api.visibility import ConversationVisibility  # Domain 14 — mailbox read visibility
@@ -501,7 +502,7 @@ def register(app, deps):
             "event": event.model_dump(mode="json"),
         }
 
-    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/archive")
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/archive")
     async def archive_mail(
         mailbox_id: str,
         provider_message_id: str,
@@ -531,7 +532,7 @@ def register(app, deps):
             "event": event.model_dump(mode="json"),
         }
 
-    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/trash")
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/trash")
     async def trash_mail(
         mailbox_id: str,
         provider_message_id: str,
@@ -561,7 +562,7 @@ def register(app, deps):
             "event": event.model_dump(mode="json"),
         }
 
-    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/flags")
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/flags")
     async def flag_mail(
         mailbox_id: str,
         provider_message_id: str,
@@ -598,7 +599,7 @@ def register(app, deps):
             "event": event.model_dump(mode="json"),
         }
 
-    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/move")
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/move")
     async def move_mail(
         mailbox_id: str,
         provider_message_id: str,
@@ -667,7 +668,7 @@ def register(app, deps):
             "next_cursor": next_cursor,
         }
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/body")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/body")
     async def get_mail_message_body(
         mailbox_id: str,
         provider_message_id: str,
@@ -685,7 +686,7 @@ def register(app, deps):
             "body": await driver.get_message_body(mailbox_id, provider_message_id, format=body_format),
         }
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/headers")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/headers")
     async def get_mail_message_headers(
         mailbox_id: str,
         provider_message_id: str,
@@ -701,7 +702,7 @@ def register(app, deps):
             "headers":await driver.get_message_headers(mailbox_id, provider_message_id),
         }
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/conversation")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/conversation")
     async def get_mail_message_conversation(
         mailbox_id: str,
         provider_message_id: str,
@@ -713,7 +714,7 @@ def register(app, deps):
         detail = await deps.message_detail_payload(resolved_tenant_id, mailbox_id, provider_message_id)
         return {"conversation": await visibility.visible_summary(request, resolved_tenant_id, detail["conversation"])}
 
-    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/conversation")
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/conversation")
     async def create_mail_message_conversation(
         mailbox_id: str,
         provider_message_id: str,
@@ -727,7 +728,7 @@ def register(app, deps):
         conversation = await deps.materialize_thread(resolved_tenant_id, mailbox_id, provider_message_id)
         return {"conversation": await deps.summarize_conversation(conversation)}
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}")
     async def get_mail_message(
         mailbox_id: str,
         provider_message_id: str,
@@ -772,7 +773,7 @@ def register(app, deps):
             },
         )
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/attachments")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/attachments")
     async def list_mail_attachments(
         mailbox_id: str,
         provider_message_id: str,
@@ -798,7 +799,7 @@ def register(app, deps):
             ]
         }
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/attachments/{attachment_id}")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/attachments/{attachment_id}")
     async def get_mail_attachment(
         mailbox_id: str,
         provider_message_id: str,

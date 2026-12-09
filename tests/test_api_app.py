@@ -1464,3 +1464,40 @@ def test_remote_image_proxy_opt_in_and_gating(tmp_path, monkeypatch) -> None:
             params={"url": "https://track.example/p.gif"},
         )
         assert blocked.status_code == 403
+
+
+def test_message_routes_accept_ids_whose_folder_has_a_slash(tmp_path) -> None:
+    """IMAP ids are '<folder>:<uid>' and Gmail's system folders are '[Gmail]/...', so a
+    message in Spam is '[Gmail]/Spam:11080'. The client encodes the slash, but routing
+    sees the decoded path: every such request used to 404 (mail in Spam could not be
+    opened or moved). The suffixed routes must still win over the bare message route."""
+    from urllib.parse import quote
+
+    runtime, fake_driver, _ = seed_setup_runtime(tmp_path)
+    _enable_fake_driver(runtime)
+    spam_id = "[Gmail]/Spam:11080"
+    original = fake_driver.messages["provider-msg-1"]
+    fake_driver.messages[spam_id] = original.model_copy(update={"provider_message_id": spam_id, "folders": ["[Gmail]/Spam"]})
+    app = create_app(runtime, ApiSettings(docs_enabled=False))
+    encoded = quote(spam_id, safe="")
+
+    with TestClient(app) as client:
+        headers = {"X-Tenant-Id": "tenant_a"}
+        opened = client.get(f"/api/mail/mailbox_a/messages/{encoded}", headers=headers)
+        assert opened.status_code == 200, opened.text
+        body = client.get(f"/api/mail/mailbox_a/messages/{encoded}/body", headers=headers)
+        assert body.status_code == 200 and body.json()["provider_message_id"] == spam_id
+        attachments = client.get(f"/api/mail/mailbox_a/messages/{encoded}/attachments", headers=headers)
+        assert attachments.status_code == 200, attachments.text
+        assert isinstance(attachments.json(), (list, dict))
+        moved = client.post(f"/api/mail/mailbox_a/messages/{encoded}/move", headers=headers, json={"folder": "INBOX"})
+        assert moved.status_code == 200, moved.text
+        assert fake_driver.moved == [(spam_id, "INBOX")]
+        # A user folder whose own name ends in a route word is still one id.
+        odd_id = "Work/move:7"
+        fake_driver.messages[odd_id] = original.model_copy(update={"provider_message_id": odd_id})
+        flagged = client.post(
+            f"/api/mail/mailbox_a/messages/{quote(odd_id, safe='')}/flags", headers=headers, json={"flags": {"read": True}}
+        )
+        assert flagged.status_code == 200, flagged.text
+        assert fake_driver.get_flags("mailbox_a", odd_id)["read"] is True
