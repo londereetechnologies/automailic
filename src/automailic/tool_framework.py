@@ -91,10 +91,12 @@ ToolReadinessProvider = Callable[[str, Mailbox], Awaitable[set[str]]]
 # of definitions this conversation may use (see ToolRegistry.set_conversation_tool_filter).
 ConversationToolFilter = Callable[[str, ConversationRecord, list["ToolDefinition"]], Awaitable[list["ToolDefinition"]]]
 # --- end mcp oauth: per-user connections ---
-# Read-only discovery tools an agent needs to author *working* configuration from the
-# config/chat surface — e.g. the real folder names a route rule must target ("Junk Email",
-# not "Junk"). Exempt from the mail-surface hide above.
-CONFIG_SURFACE_DISCOVERY_TOOLS = frozenset({"email.list_folders"})
+# Folder tools an agent needs to author *working* configuration from the config/chat
+# surface: the real folder names a route step must target ("Junk Email", not "Junk"), and
+# creating the folder a new route step files into ("put family mail in a Family folder").
+# Exempt from the mail-surface hide above. Creating is additive and never touches a
+# message; deleting folders and every message action stay off this surface.
+CONFIG_SURFACE_DISCOVERY_TOOLS = frozenset({"email.list_folders", "email.create_folder"})
 # ``tool.call_failed`` error_code for a call cancelled mid-flight; the timeline shows it as
 # "interrupted", not as a failure.
 INTERRUPTED_ERROR_CODE = "Interrupted"
