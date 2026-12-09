@@ -207,7 +207,7 @@ folder whose first scan is still running answers `status: building`.
 
 **Writes are only requests (owner decision 1).** A batch or an undo never runs on the app's say-so:
 - The route builds a chat message itself, in a per-app chat on the system mailbox called
-  "<app name> triage requests" (created on first use and reused), and attaches
+  "Triage requests from <app name>" (created on first use and reused), and attaches
   `requested_tool = {tool_name, arguments}` to the event's metadata.
 - At run start, `agent_runtime.rules.bridge_tool_request` honours that marker only when the event
   is a `USER_CHAT` with `via: claude_code_bridge` and the tool is on `BRIDGE_REQUESTABLE_TOOLS`
