@@ -637,6 +637,15 @@ async def bootstrap_tenant(runtime: RuntimeServices, tenant_id: str) -> None:
     await register_builtin_url_tools(runtime.tool_registry, tenant_id, persist=False)
     await register_builtin_setup_tools(runtime.tool_registry, tenant_id, runtime.setup_service, persist=False)
     await register_search_tools(runtime.tool_registry, tenant_id, runtime.search_service, persist=False)
+    if runtime.mail_catalog_service is not None:
+        from automailic.catalog_tools import CatalogToolService, register_catalog_tools  # noqa: PLC0415
+
+        await register_catalog_tools(
+            runtime.tool_registry,
+            tenant_id,
+            CatalogToolService(runtime.mail_catalog_service, runtime.email_tool_service),
+            persist=False,
+        )
     if runtime.backup_coordinator is not None:
         await register_backup_tools(runtime.tool_registry, tenant_id, runtime.backup_coordinator, persist=False)
     if runtime.secret_vault is not None:

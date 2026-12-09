@@ -17,12 +17,19 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import re
 import sqlite3
 import threading
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+from automailic.drivers.common import parse_from_header
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +39,8 @@ _FALLBACK_PAGE_SIZE = 200
 # New messages' headers are fetched this many per driver call. Each call holds the
 # mailbox connection, so chunks let listing and the mail watcher run in between.
 HEADER_SCAN_CHUNK = 2000
+# Stats and selections refresh a folder (incrementally) when its scan is older than this.
+FRESH_SECONDS = 600.0
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS catalog_messages (
@@ -55,6 +64,21 @@ CREATE INDEX IF NOT EXISTS idx_catalog_uid ON catalog_messages (tenant_id, mailb
 CREATE INDEX IF NOT EXISTS idx_catalog_folder ON catalog_messages (tenant_id, mailbox_id, folder, date);
 CREATE INDEX IF NOT EXISTS idx_catalog_sender ON catalog_messages (tenant_id, mailbox_id, from_address);
 CREATE INDEX IF NOT EXISTS idx_catalog_domain ON catalog_messages (tenant_id, mailbox_id, from_domain);
+CREATE TABLE IF NOT EXISTS catalog_selections (
+    tenant_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    filter_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, id)
+);
+CREATE TABLE IF NOT EXISTS catalog_selection_members (
+    tenant_id TEXT NOT NULL,
+    selection_id TEXT NOT NULL,
+    provider_message_id TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, selection_id, provider_message_id)
+);
 CREATE TABLE IF NOT EXISTS catalog_folders (
     tenant_id TEXT NOT NULL,
     mailbox_id TEXT NOT NULL,
@@ -80,7 +104,12 @@ def _uid_of(provider_message_id: str) -> int | None:
 
 def _record(tenant_id: str, mailbox_id: str, folder: str, row: dict[str, Any]) -> tuple[Any, ...]:
     provider_message_id = str(row["provider_message_id"])
-    address = str(row.get("from_address") or "").lower()
+    address = str(row.get("from_address") or "")
+    name = row.get("from_name")
+    if "<" in address:  # a raw From header where an address belongs ("Ann <ann@x.com>")
+        address, parsed_name = parse_from_header(address)
+        name = name or parsed_name
+    address = address.strip().lower()
     return (
         tenant_id,
         mailbox_id,
@@ -88,7 +117,7 @@ def _record(tenant_id: str, mailbox_id: str, folder: str, row: dict[str, Any]) -
         provider_message_id,
         address,
         _domain(address),
-        row.get("from_name"),
+        name,
         str(row.get("subject") or ""),
         row.get("date"),
         1 if row.get("read") else 0,
@@ -99,7 +128,144 @@ def _record(tenant_id: str, mailbox_id: str, folder: str, row: dict[str, Any]) -
     )
 
 
+GroupBy = Literal["sender", "domain", "list", "month", "year", "folder", "read", "unsubscribe"]
+
+# SQL for each group_by: the grouping key, and an optional display label.
+_GROUP_KEYS: dict[str, tuple[str, str | None]] = {
+    "sender": ("from_address", "MAX(from_name)"),
+    "domain": ("from_domain", None),
+    "list": ("COALESCE(list_id, '')", None),
+    "month": ("COALESCE(substr(date, 1, 7), '')", None),
+    "year": ("COALESCE(substr(date, 1, 4), '')", None),
+    "folder": ("folder", None),
+    "read": ("CASE read WHEN 1 THEN 'read' ELSE 'unread' END", None),
+    "unsubscribe": ("CASE WHEN list_unsubscribe IS NULL THEN 'no' ELSE 'yes' END", None),
+}
+# Group keys whose groups are senders' mail, so a few newest subjects describe them.
+_SAMPLED_GROUPS = {"sender", "domain", "list"}
+_ORDERS = {"count": "count DESC", "unread": "unread DESC, count DESC", "newest": "newest DESC"}
+_RELATIVE_RE = re.compile(r"^\s*(\d+)\s*([dwmy])\s*$", re.IGNORECASE)
+
+
+class CatalogFilter(BaseModel):
+    """Which catalogued messages a stats/select call covers. Every field narrows (AND);
+    a list means any of its values. Email-derived text is matched, never interpreted."""
+
+    folders: list[str] = Field(
+        default_factory=lambda: ["INBOX"],
+        description="Folders to cover, by provider name (default the inbox). Each is scanned on first use.",
+    )
+    unread: bool | None = Field(default=None, description="true: only unread; false: only read.")
+    senders: list[str] = Field(
+        default_factory=list,
+        description="Sender addresses; '*' is a wildcard, so '*@x.com' is a whole domain.",
+    )
+    domains: list[str] = Field(
+        default_factory=list, description="Sender domains; 'x.com' also matches subdomains like 'e.x.com'."
+    )
+    subject_contains: list[str] = Field(default_factory=list, description="Subject contains any of these (case-insensitive).")
+    has_unsubscribe: bool | None = Field(default=None, description="true: only mail with a List-Unsubscribe header.")
+    list_id_contains: str | None = Field(default=None, description="List-Id header contains this.")
+    since: str | None = Field(default=None, description="On or after: ISO date, or relative like '90d', '6m', '1y'.")
+    until: str | None = Field(default=None, description="Before: ISO date, or relative like '1y' (older than a year).")
+    exclude_senders: list[str] = Field(default_factory=list, description="Leave out these senders (wildcards allowed).")
+    exclude_domains: list[str] = Field(default_factory=list, description="Leave out these domains (and subdomains).")
+
+    @field_validator("folders")
+    @classmethod
+    def _some_folder(cls, value: list[str]) -> list[str]:
+        cleaned = [v.strip() for v in value if v and v.strip()]
+        return cleaned or ["INBOX"]
+
+
+def _when(value: str | None, *, now: datetime | None = None) -> str | None:
+    """An ISO timestamp for ``since``/``until``: '2025-01-01', or '90d' / '6m' / '1y' ago."""
+    if value is None or not str(value).strip():
+        return None
+    text = str(value).strip()
+    match = _RELATIVE_RE.match(text)
+    if match:
+        amount, unit = int(match.group(1)), match.group(2).lower()
+        days = amount * {"d": 1, "w": 7, "m": 30, "y": 365}[unit]
+        return ((now or datetime.now(timezone.utc)) - timedelta(days=days)).isoformat()
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"unreadable date {text!r}: use an ISO date like 2025-01-01 or '90d' / '6m' / '1y'") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def _like(pattern: str) -> str:
+    escaped = pattern.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return escaped.replace("*", "%")
+
+
+def _where(tenant_id: str, mailbox_id: str, spec: CatalogFilter) -> tuple[str, list[Any]]:
+    clauses = ["tenant_id = ?", "mailbox_id = ?"]
+    params: list[Any] = [tenant_id, mailbox_id]
+    clauses.append(f"folder IN ({', '.join('?' for _ in spec.folders)})")
+    params += spec.folders
+    if spec.unread is not None:
+        clauses.append("read = ?")
+        params.append(0 if spec.unread else 1)
+    if spec.senders:
+        clauses.append("(" + " OR ".join("from_address LIKE ? ESCAPE '\\'" for _ in spec.senders) + ")")
+        params += [_like(s) for s in spec.senders]
+    if spec.domains:
+        clauses.append("(" + " OR ".join("(from_domain = ? OR from_domain LIKE ? ESCAPE '\\')" for _ in spec.domains) + ")")
+        for domain in spec.domains:
+            domain = domain.strip().lower().lstrip("@")
+            params += [domain, "%." + _like(domain)]
+    if spec.subject_contains:
+        clauses.append("(" + " OR ".join("lower(subject) LIKE ? ESCAPE '\\'" for _ in spec.subject_contains) + ")")
+        params += ["%" + _like(term) + "%" for term in spec.subject_contains]
+    if spec.has_unsubscribe is not None:
+        clauses.append("list_unsubscribe IS NOT NULL" if spec.has_unsubscribe else "list_unsubscribe IS NULL")
+    if spec.list_id_contains:
+        clauses.append("lower(list_id) LIKE ? ESCAPE '\\'")
+        params.append("%" + _like(spec.list_id_contains) + "%")
+    since, until = _when(spec.since), _when(spec.until)
+    if since:
+        clauses.append("date >= ?")
+        params.append(since)
+    if until:
+        clauses.append("date < ?")
+        params.append(until)
+    for sender in spec.exclude_senders:
+        clauses.append("from_address NOT LIKE ? ESCAPE '\\'")
+        params.append(_like(sender))
+    for domain in spec.exclude_domains:
+        domain = domain.strip().lower().lstrip("@")
+        clauses.append("NOT (from_domain = ? OR from_domain LIKE ? ESCAPE '\\')")
+        params += [domain, "%." + _like(domain)]
+    return " AND ".join(clauses), params
+
+
+def _row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "provider_message_id": row["provider_message_id"],
+        "folder": row["folder"],
+        "from": row["from_address"],
+        "from_name": row["from_name"],
+        "subject": row["subject"],
+        "date": row["date"],
+        "unread": not row["read"],
+        "has_unsubscribe": row["list_unsubscribe"] is not None,
+    }
+
+
 _INSERT = "INSERT OR REPLACE INTO catalog_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
+
+class CatalogBuilding(Exception):
+    """A folder's first scan is running in the background; ask again shortly."""
+
+    def __init__(self, folders: list[str], catalogued_so_far: int) -> None:
+        super().__init__(f"first scan of {', '.join(folders)} in progress ({catalogued_so_far} messages so far)")
+        self.folders = folders
+        self.catalogued_so_far = catalogued_so_far
 
 
 class MailCatalog:
@@ -248,6 +414,136 @@ class MailCatalog:
             folder["complete"] = bool(folder["complete"])
         return {"mailbox_id": mailbox_id, **dict(totals), "folders": folders}
 
+    def folders_scanned(self, tenant_id: str, mailbox_id: str) -> dict[str, str]:
+        """``{folder: scanned_at}`` for folders with a finished scan."""
+        with self._lock:
+            return {
+                row[0]: row[1]
+                for row in self._conn.execute(
+                    "SELECT folder, scanned_at FROM catalog_folders WHERE tenant_id = ? AND mailbox_id = ? AND complete = 1",
+                    (tenant_id, mailbox_id),
+                )
+            }
+
+    def stats(
+        self,
+        tenant_id: str,
+        mailbox_id: str,
+        spec: CatalogFilter,
+        *,
+        group_by: str,
+        order_by: str = "count",
+        limit: int = 25,
+        samples: int = 3,
+    ) -> dict[str, Any]:
+        """Totals for the filter, and its messages grouped by ``group_by`` (largest first)."""
+        key_sql, label_sql = _GROUP_KEYS[group_by]
+        where, params = _where(tenant_id, mailbox_id, spec)
+        limit = max(1, min(int(limit), 200))
+        with self._lock:
+            totals = self._conn.execute(
+                f"""SELECT COUNT(*) AS count, COALESCE(SUM(1 - read), 0) AS unread,
+                           COALESCE(SUM(list_unsubscribe IS NOT NULL), 0) AS with_unsubscribe,
+                           COUNT(DISTINCT from_address) AS senders,
+                           COUNT(DISTINCT {key_sql}) AS group_count
+                    FROM catalog_messages WHERE {where}""",
+                params,
+            ).fetchone()
+            groups = []
+            for row in self._conn.execute(
+                f"""SELECT {key_sql} AS key, {label_sql or 'NULL'} AS label, COUNT(*) AS count,
+                           COALESCE(SUM(1 - read), 0) AS unread,
+                           COALESCE(SUM(list_unsubscribe IS NOT NULL), 0) AS with_unsubscribe,
+                           MIN(date) AS oldest, MAX(date) AS newest
+                    FROM catalog_messages WHERE {where}
+                    GROUP BY key ORDER BY {_ORDERS.get(order_by, _ORDERS['count'])} LIMIT ?""",
+                [*params, limit],
+            ):
+                group = {k: row[k] for k in ("key", "count", "unread", "with_unsubscribe", "oldest", "newest")}
+                if row["label"]:
+                    group["name"] = row["label"]
+                groups.append(group)
+            if group_by in _SAMPLED_GROUPS and samples > 0:
+                for group in groups:
+                    group["recent_subjects"] = [
+                        r[0]
+                        for r in self._conn.execute(
+                            f"SELECT DISTINCT subject FROM catalog_messages WHERE {where} AND {key_sql} = ? "
+                            "ORDER BY date DESC LIMIT ?",
+                            [*params, group["key"], samples],
+                        )
+                    ]
+        result = dict(totals)
+        result.update({"group_by": group_by, "groups": groups, "truncated": result["group_count"] > len(groups)})
+        return result
+
+    def create_selection(
+        self, tenant_id: str, mailbox_id: str, spec: CatalogFilter, *, name: str
+    ) -> dict[str, Any]:
+        """Snapshot the messages matching ``spec`` under a new selection id, so a later
+        batch action works on exactly what was reviewed (not on whatever matches then)."""
+        selection_id = "sel_" + uuid.uuid4().hex[:12]
+        where, params = _where(tenant_id, mailbox_id, spec)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO catalog_selections VALUES (?, ?, ?, ?, ?, ?)",
+                (tenant_id, selection_id, mailbox_id, name, spec.model_dump_json(), datetime.now(timezone.utc).isoformat()),
+            )
+            self._conn.execute(
+                f"""INSERT INTO catalog_selection_members (tenant_id, selection_id, provider_message_id)
+                    SELECT tenant_id, ?, provider_message_id FROM catalog_messages WHERE {where}""",
+                [selection_id, *params],
+            )
+        return self.selection(tenant_id, selection_id)
+
+    def selection(self, tenant_id: str, selection_id: str, *, offset: int = 0, limit: int = 10) -> dict[str, Any]:
+        """A selection's summary (counts, top senders) and one page of its messages, newest
+        first. Members that have since left the catalogued folders are not counted."""
+        with self._lock:
+            meta = self._conn.execute(
+                "SELECT * FROM catalog_selections WHERE tenant_id = ? AND id = ?", (tenant_id, selection_id)
+            ).fetchone()
+            if meta is None:
+                raise KeyError(selection_id)
+            join = (
+                "FROM catalog_selection_members s JOIN catalog_messages m "
+                "ON m.tenant_id = s.tenant_id AND m.mailbox_id = ? AND m.provider_message_id = s.provider_message_id "
+                "WHERE s.tenant_id = ? AND s.selection_id = ?"
+            )
+            args = [meta["mailbox_id"], tenant_id, selection_id]
+            totals = self._conn.execute(
+                f"""SELECT COUNT(*) AS count, COALESCE(SUM(1 - m.read), 0) AS unread,
+                           COALESCE(SUM(m.list_unsubscribe IS NOT NULL), 0) AS with_unsubscribe,
+                           COUNT(DISTINCT m.from_address) AS senders {join}""",
+                args,
+            ).fetchone()
+            top = [
+                {"from": r[0], "name": r[1], "count": r[2]}
+                for r in self._conn.execute(
+                    f"SELECT m.from_address, MAX(m.from_name), COUNT(*) AS n {join} "
+                    "GROUP BY m.from_address ORDER BY n DESC LIMIT 10",
+                    args,
+                )
+            ]
+            rows = [
+                _row(r)
+                for r in self._conn.execute(
+                    f"SELECT m.* {join} ORDER BY m.date DESC LIMIT ? OFFSET ?",
+                    [*args, max(0, min(int(limit), 200)), max(0, int(offset))],
+                )
+            ]
+        return {
+            "selection_id": selection_id,
+            "name": meta["name"],
+            "mailbox_id": meta["mailbox_id"],
+            "created_at": meta["created_at"],
+            "filter": json.loads(meta["filter_json"]),
+            **dict(totals),
+            "top_senders": top,
+            "offset": max(0, int(offset)),
+            "rows": rows,
+        }
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -260,6 +556,7 @@ class MailCatalogService:
         self._catalog = catalog
         self._driver_manager = driver_manager
         self._refresh_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._background: dict[tuple[str, str], asyncio.Task[Any]] = {}
 
     @property
     def catalog(self) -> MailCatalog:
@@ -303,6 +600,58 @@ class MailCatalogService:
 
     async def summary(self, tenant_id: str, mailbox_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(self._catalog.summary, tenant_id, mailbox_id)
+
+    async def ensure_fresh(
+        self, tenant_id: str, mailbox_id: str, folders: list[str], *, max_age_seconds: float = FRESH_SECONDS
+    ) -> dict[str, str]:
+        """Refresh any of ``folders`` never scanned or scanned more than ``max_age_seconds``
+        ago (incremental after the first scan), and return ``{folder: scanned_at}``."""
+        scanned = await asyncio.to_thread(self._catalog.folders_scanned, tenant_id, mailbox_id)
+        never = [folder for folder in folders if folder not in scanned]
+        if never:
+            # A first scan of a big folder takes minutes (65k messages: ~7 min on Gmail):
+            # run it in the background instead of holding a tool call open that long.
+            self._start_background_refresh(tenant_id, mailbox_id, never)
+            summary = await self.summary(tenant_id, mailbox_id)
+            so_far = sum(f["total"] for f in summary["folders"] if f["folder"] in never)
+            raise CatalogBuilding(never, so_far)
+        now = datetime.now(timezone.utc)
+        stale = [
+            folder for folder in folders if (now - datetime.fromisoformat(scanned[folder])).total_seconds() > max_age_seconds
+        ]
+        if stale:
+            await self.refresh(tenant_id, mailbox_id, stale)
+            scanned = await asyncio.to_thread(self._catalog.folders_scanned, tenant_id, mailbox_id)
+        return {folder: scanned[folder] for folder in folders if folder in scanned}
+
+    def _start_background_refresh(self, tenant_id: str, mailbox_id: str, folders: list[str]) -> None:
+        key = (tenant_id, mailbox_id)
+        running = self._background.get(key)
+        if running is not None and not running.done():
+            return
+
+        async def run() -> None:
+            try:
+                await self.refresh(tenant_id, mailbox_id, folders)
+            except Exception:  # noqa: BLE001 - reported on the next call, which starts it again
+                logger.exception("mail catalog: background scan failed for %s/%s %s", tenant_id, mailbox_id, folders)
+
+        self._background[key] = asyncio.create_task(run())
+
+    async def stats(self, tenant_id: str, mailbox_id: str, spec: CatalogFilter, **kwargs: Any) -> dict[str, Any]:
+        as_of = await self.ensure_fresh(tenant_id, mailbox_id, spec.folders)
+        result = await asyncio.to_thread(self._catalog.stats, tenant_id, mailbox_id, spec, **kwargs)
+        result["as_of"] = as_of
+        return result
+
+    async def create_selection(self, tenant_id: str, mailbox_id: str, spec: CatalogFilter, *, name: str) -> dict[str, Any]:
+        as_of = await self.ensure_fresh(tenant_id, mailbox_id, spec.folders)
+        result = await asyncio.to_thread(self._catalog.create_selection, tenant_id, mailbox_id, spec, name=name)
+        result["as_of"] = as_of
+        return result
+
+    async def selection(self, tenant_id: str, selection_id: str, *, offset: int = 0, limit: int = 10) -> dict[str, Any]:
+        return await asyncio.to_thread(self._catalog.selection, tenant_id, selection_id, offset=offset, limit=limit)
 
     async def _refresh_incremental(
         self, tenant_id: str, mailbox_id: str, driver: Any, folder: str, started: datetime
