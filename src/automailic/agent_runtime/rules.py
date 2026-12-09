@@ -331,7 +331,7 @@ class RuntimeRulesMixin:
 
 #: Tools a connected app (the Claude Code bridge) may ask automailic to call. Each is
 #: approval-gated: the request becomes an approval card, never an action by itself.
-BRIDGE_REQUESTABLE_TOOLS = frozenset({"mail.batch", "mail.undo_batch"})
+BRIDGE_REQUESTABLE_TOOLS = frozenset({"mail.batch", "mail.undo_batch", "mail.apply_plan"})
 
 
 def bridge_tool_request(event: Event) -> dict[str, Any] | None:

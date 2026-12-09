@@ -697,6 +697,40 @@ class ImapSmtpDriver(EmailDriver):
                     )
         return moved
 
+    def copy_messages_mapped(
+        self, mailbox_id: str, provider_message_ids: list[str], target_folder: str
+    ) -> dict[str, str | None]:
+        """Copy many messages to ``target_folder`` with one UID COPY per folder chunk; the
+        originals stay put. On Gmail a copy adds the folder's label to the same message.
+        Returns ``{original id: copy's id}`` (None when the server gives no COPYUID)."""
+        self._ensure_mailbox(mailbox_id)
+        by_folder: dict[str, list[str]] = {}
+        for provider_message_id in provider_message_ids:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            by_folder.setdefault(folder_name, []).append(uid)
+        copied: dict[str, str | None] = {}
+        for folder_name, uids in by_folder.items():
+            if folder_name == target_folder:
+                continue
+            self._select_folder(folder_name)
+            for start in range(0, len(uids), _BULK_UID_CHUNK):
+                chunk = uids[start : start + _BULK_UID_CHUNK]
+                self._drain_response("COPYUID")
+                typ, data = self._imap_client.uid("COPY", _uid_set(chunk), _mailbox_arg(target_folder))
+                self._ensure_imap_ok(typ, data)
+                mapping = _copyuid_mapping([*_bytes_items(data), *self._drain_response("COPYUID")])
+                for uid in chunk:
+                    new_uid = mapping.get(int(uid))
+                    copied[self._provider_message_id(folder_name, uid)] = (
+                        self._provider_message_id(target_folder, str(new_uid)) if new_uid is not None else None
+                    )
+        return copied
+
+    def is_gmail(self, mailbox_id: str) -> bool:
+        """Whether this is Gmail, where folders are labels on one message (copy adds a label)."""
+        self._ensure_mailbox(mailbox_id)
+        return self._is_gmail()
+
     def set_flags_bulk(self, mailbox_id: str, provider_message_ids: list[str], flags: dict[str, bool]) -> int:
         """Set or clear ``flags`` (read, starred, ...) on many messages with one UID STORE
         per folder chunk. Returns how many messages it was applied to."""

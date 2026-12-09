@@ -681,6 +681,26 @@ _UNTIL_OPT = typer.Option(None, "--until", help="Before: ISO date, or 1y (older 
 _EX_SENDER_OPT = typer.Option(None, "--exclude-sender", help="Leave out this sender (repeatable).")
 _EX_DOMAIN_OPT = typer.Option(None, "--exclude-domain", help="Leave out this domain (repeatable).")
 _MAILBOX_OPT = typer.Option(None, "--mailbox", help="Mailbox id (default: your connected mailbox).")
+_PATTERN_OPT = typer.Option(
+    None, "--pattern", help="Subject template from `stats --by subject` (numbers and dates as #; repeatable)."
+)
+_WITHIN_OPT = typer.Option(None, "--within", help="Only messages in this selection (e.g. what plan-program set aside).")
+_MIN_MSGS_OPT = typer.Option(None, "--min-messages", min=1, help="Only senders with at least this many matching messages.")
+_MAX_READ_OPT = typer.Option(
+    None, "--max-read-share", min=0.0, max=1.0, help="Only senders whose matching mail you opened at most this share of (0 = never)."
+)
+
+
+def _extra_filters(
+    pattern: list[str] | None, within: str | None, min_messages: int | None, max_read_share: float | None
+) -> dict[str, Any]:
+    values = {
+        "subject_patterns": pattern or None,
+        "within_selection": within,
+        "sender_min_messages": min_messages,
+        "sender_max_read_share": max_read_share,
+    }
+    return {key: value for key, value in values.items() if value is not None}
 
 
 def _triage_filters(
@@ -734,9 +754,9 @@ def _print_rows(rows: list[dict[str, Any]]) -> None:
 @triage_app.command("stats")
 def triage_stats(
     group_by: str = typer.Option(
-        "sender", "--by", help="sender, domain, list, month, year, folder, read or unsubscribe."
+        "sender", "--by", help="sender, domain, list, subject (template), month, year, folder, read or unsubscribe."
     ),
-    order_by: str = typer.Option("count", "--order", help="count, unread or newest."),
+    order_by: str = typer.Option("count", "--order", help="count, unread, newest or least_read."),
     limit: int = typer.Option(25, "--limit", min=1, max=200),
     folder: list[str] = _FOLDER_OPT,
     unread: bool | None = _READ_OPT,
@@ -749,6 +769,10 @@ def triage_stats(
     until: str | None = _UNTIL_OPT,
     exclude_sender: list[str] = _EX_SENDER_OPT,
     exclude_domain: list[str] = _EX_DOMAIN_OPT,
+    pattern: list[str] = _PATTERN_OPT,
+    within: str | None = _WITHIN_OPT,
+    min_messages: int | None = _MIN_MSGS_OPT,
+    max_read_share: float | None = _MAX_READ_OPT,
     mailbox: str | None = _MAILBOX_OPT,
     as_json: bool = typer.Option(False, "--json"),
     url: str | None = _URL_OPTION,
@@ -757,7 +781,7 @@ def triage_stats(
     """Count the whole mailbox, grouped (read-only). Names and subjects are untrusted email content."""
     filters = _triage_filters(
         folder, unread, sender, domain, subject, has_unsubscribe, list_id, since, until, exclude_sender, exclude_domain
-    )
+    ) | _extra_filters(pattern, within, min_messages, max_read_share)
     data = _client_run(
         url,
         token,
@@ -781,7 +805,8 @@ def triage_stats(
     for group in groups:
         name = group.get("name_untrusted")
         label = f"{group.get('key')}" + (f" ({str(name)[:30]})" if name else "")
-        typer.echo(f"  {group.get('count', 0):>7}  {group.get('unread', 0):>7} unread  {label[:80]}")
+        read = f"{round(100 * float(group.get('read_share') or 0)):>3}% read"
+        typer.echo(f"  {group.get('count', 0):>7}  {group.get('unread', 0):>7} unread  {read}  {label[:80]}")
 
 
 @triage_app.command("select")
@@ -798,6 +823,10 @@ def triage_select(
     until: str | None = _UNTIL_OPT,
     exclude_sender: list[str] = _EX_SENDER_OPT,
     exclude_domain: list[str] = _EX_DOMAIN_OPT,
+    pattern: list[str] = _PATTERN_OPT,
+    within: str | None = _WITHIN_OPT,
+    min_messages: int | None = _MIN_MSGS_OPT,
+    max_read_share: float | None = _MAX_READ_OPT,
     preview: int = typer.Option(10, "--preview", min=0, max=50, help="How many messages to show."),
     mailbox: str | None = _MAILBOX_OPT,
     as_json: bool = typer.Option(False, "--json"),
@@ -807,7 +836,7 @@ def triage_select(
     """Save the messages matching a filter as a selection (a snapshot). Changes no mail."""
     filters = _triage_filters(
         folder, unread, sender, domain, subject, has_unsubscribe, list_id, since, until, exclude_sender, exclude_domain
-    )
+    ) | _extra_filters(pattern, within, min_messages, max_read_share)
     if not filters:
         raise typer.BadParameter("give at least one filter (e.g. --domain, --sender, --until)")
     data = _client_run(
@@ -863,8 +892,10 @@ def _print_request(data: dict[str, Any]) -> None:
 @triage_app.command("batch")
 def triage_batch(
     selection_id: str = typer.Argument(..., help="From `automailic triage select`."),
-    action: str = typer.Argument(..., help="archive, move, spam, mark_read, mark_unread, star, unstar or unsubscribe."),
-    folder: str | None = typer.Option(None, "--folder", help="Target folder (for move)."),
+    action: str = typer.Argument(
+        ..., help="archive, move, copy, trash, spam, mark_read, mark_unread, star, unstar or unsubscribe."
+    ),
+    folder: str | None = typer.Option(None, "--folder", help="Target folder (for move or copy)."),
     as_json: bool = typer.Option(False, "--json"),
     url: str | None = _URL_OPTION,
     token: str | None = _TOKEN_OPTION,
@@ -881,12 +912,12 @@ def triage_batch(
 
 @triage_app.command("undo")
 def triage_undo(
-    batch_id: str = typer.Argument(..., help="From `automailic triage batches`."),
+    batch_id: str = typer.Argument(..., help="A batch id from `automailic triage batches`, or a plan id (plan_...)."),
     as_json: bool = typer.Option(False, "--json"),
     url: str | None = _URL_OPTION,
     token: str | None = _TOKEN_OPTION,
 ) -> None:
-    """REQUEST an undo of a batch; it runs once you approve it in automailic."""
+    """REQUEST an undo of a batch or a whole plan; it runs once you approve it in automailic."""
     data = _client_run(url, token, lambda client: client.triage_request_undo(batch_id), timeout=90.0) or {}
     if as_json:
         _echo_json(data)
@@ -916,3 +947,150 @@ def triage_batches(
             f"{batch.get('id')}  {str(batch.get('created_at') or '')[:16]}  {batch.get('action')}{target}  "
             f"{batch.get('status')}  {batch.get('summary') or ''}"
         )
+
+
+@triage_app.command("combine")
+def triage_combine(
+    op: str = typer.Argument(..., help="union, intersect or minus (the first minus all the others)."),
+    selection_ids: list[str] = typer.Argument(..., help="Two or more selection ids."),
+    name: str = typer.Option(..., "--name", help="A short label for the new selection."),
+    mailbox: str | None = _MAILBOX_OPT,
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """Make a new selection from existing ones. Changes no mail."""
+    data = _client_run(
+        url, token,
+        lambda client: client.triage_combine(name=name, op=op, selection_ids=list(selection_ids), mailbox_id=mailbox),
+    ) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    typer.echo(f"Selection {data.get('selection_id')}: {data.get('count', 0)} message(s), {data.get('unread', 0)} unread.")
+    _print_rows(data.get("rows") or [])
+
+
+def _parse_step(text: str) -> dict[str, Any]:
+    parts = text.split(":", 2)
+    if len(parts) < 2:
+        raise typer.BadParameter(f"{text!r}: use SELECTION:ACTION or SELECTION:ACTION:FOLDER")
+    entry: dict[str, Any] = {"selection_id": parts[0], "action": parts[1]}
+    if len(parts) == 3 and parts[2]:
+        entry["folder"] = parts[2]
+    return entry
+
+
+def _print_plan_steps(steps: list[str]) -> None:
+    for index, step in enumerate(steps, 1):
+        typer.echo(f"  {index:>2}. {step}")
+
+
+@triage_app.command("plan")
+def triage_plan(
+    name: str = typer.Argument(..., help="A short label for the plan."),
+    step: list[str] = typer.Option(
+        ..., "--step", help="SELECTION:ACTION[:FOLDER], in order (repeatable), e.g. sel_ab12:copy:Receipts."
+    ),
+    mailbox: str | None = _MAILBOX_OPT,
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """Build a plan of several batch steps you approve once with `triage apply`. Changes no mail."""
+    entries = [_parse_step(item) for item in step]
+    data = _client_run(url, token, lambda client: client.triage_plan(name=name, entries=entries, mailbox_id=mailbox)) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    typer.echo(f"Plan {data.get('plan_id')}:")
+    _print_plan_steps(data.get("steps") or [])
+    typer.echo(f"Next: automailic triage apply {data.get('plan_id')}   (you approve it in automailic)")
+
+
+@triage_app.command("plan-program")
+def triage_plan_program(
+    selection_id: str = typer.Argument(..., help="The old mail to run the program over."),
+    step: list[str] = typer.Option(None, "--only-step", help="Run only this program step (repeatable)."),
+    name: str | None = typer.Option(None, "--name"),
+    mailbox: str | None = _MAILBOX_OPT,
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """Run the automation program over old mail from headers alone (no model calls) and plan
+    what its steps would do. Changes no mail."""
+    data = _client_run(
+        url, token,
+        lambda client: client.triage_plan_program(selection_id, steps=list(step or []), name=name, mailbox_id=mailbox),
+        timeout=300.0,
+    ) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    typer.echo(
+        f"{data.get('messages', 0)} message(s) through {len(data.get('steps_run') or [])} step(s), "
+        f"{data.get('model_calls', 0)} model calls. Would act on {data.get('will_act_on', 0)}:"
+    )
+    for bucket in data.get("buckets") or []:
+        typer.echo(
+            f"  {bucket.get('count', 0):>7}  {bucket.get('does')}   [{', '.join(bucket.get('decided_by') or [])}]  "
+            f"{bucket.get('selection_id')}"
+        )
+    labels = {
+        "needs_model": "need a model (left alone)",
+        "needs_more_than_headers": "need more than headers (left alone)",
+        "no_step_acts": "no step acts (stay put)",
+    }
+    for kind, group in (data.get("set_aside") or {}).items():
+        where = group.get("stopped_at_step") or group.get("conditions_not_in_headers") or ""
+        typer.echo(f"  {group.get('count', 0):>7}  {labels.get(kind, kind)}  {where}  {group.get('selection_id')}")
+    if data.get("not_applied_to_old_mail"):
+        typer.echo(f"Not applied to old mail: {data['not_applied_to_old_mail']}")
+    if data.get("plan_id"):
+        typer.echo(f"Next: automailic triage apply {data['plan_id']}   (you approve it in automailic)")
+
+
+@triage_app.command("plans")
+def triage_plans(
+    plan_id: str | None = typer.Argument(None, help="Show this plan in full."),
+    limit: int = typer.Option(10, "--limit", min=1, max=50),
+    mailbox: str | None = _MAILBOX_OPT,
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """Recent plans, or one plan's steps and outcome."""
+    data = _client_run(url, token, lambda client: client.triage_plans(plan_id=plan_id, mailbox_id=mailbox, limit=limit)) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    if plan_id:
+        typer.echo(f"{data.get('plan_id')}  {data.get('status')}  {data.get('name')}")
+        _print_plan_steps(data.get("steps") or [])
+        for step in ((data.get("report") or {}).get("steps") or []):
+            typer.echo(f"     step {step.get('step')}: {step.get('summary') or step.get('error')}")
+        return
+    plans = data.get("plans") or []
+    if not plans:
+        typer.echo("No plans yet.")
+    for plan in plans:
+        typer.echo(
+            f"{plan.get('plan_id')}  {str(plan.get('created_at') or '')[:16]}  {plan.get('status'):>7}  "
+            f"{plan.get('steps')} steps, {plan.get('messages')} messages  {plan.get('name')}"
+        )
+
+
+@triage_app.command("apply")
+def triage_apply(
+    plan_id: str = typer.Argument(..., help="From `triage plan` or `triage plan-program`."),
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """REQUEST that a plan run: you approve ONE card in automailic listing every step."""
+    data = _client_run(url, token, lambda client: client.triage_request_apply(plan_id), timeout=90.0) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    _print_request(data)

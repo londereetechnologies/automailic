@@ -143,6 +143,16 @@ class DelayedActionStore:
             )
             return cursor.rowcount > 0
 
+    def cancel_matching(self, tenant_id: str, mailbox_id: str, provider_message_id: str, signature: str) -> int:
+        """Cancel the pending entry for this message and signature (a plan being undone)."""
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE delayed_actions SET status = 'cancelled' WHERE tenant_id = ? AND mailbox_id = ? "
+                "AND provider_message_id = ? AND signature = ? AND status = 'pending'",
+                (tenant_id, mailbox_id, provider_message_id, signature),
+            )
+            return cursor.rowcount
+
     def finish(self, entry: dict[str, Any], *, status: str, result: str, now: datetime) -> None:
         with self._lock, self._conn:
             self._conn.execute(

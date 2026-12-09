@@ -37,9 +37,14 @@ _UNTRUSTED_NOTE = (
 class MailStatsInput(CatalogFilter, ToolInput):
     group_by: GroupBy = Field(
         default="sender",
-        description="sender | domain | list (List-Id) | month | year | folder | read | unsubscribe.",
+        description=(
+            "sender | domain | list (List-Id) | subject (the subject's template: numbers and dates as #, "
+            "so recurring notifications group together) | month | year | folder | read | unsubscribe."
+        ),
     )
-    order_by: Literal["count", "unread", "newest"] = Field(default="count", description="How groups are ranked.")
+    order_by: Literal["count", "unread", "newest", "least_read"] = Field(
+        default="count", description="How groups are ranked; least_read puts groups you never open first."
+    )
     limit: int = Field(default=25, ge=1, le=200, description="Groups to return (largest first).")
 
 
@@ -134,7 +139,9 @@ _FILTER_HELP = (
     "Filters (all optional, combined with AND): folders (default the inbox), unread, senders "
     "('*@x.com' wildcards), domains (subdomains included), subject_contains, has_unsubscribe, "
     "list_id_contains, since / until (ISO date or '90d' / '6m' / '1y'), exclude_senders, "
-    "exclude_domains."
+    "exclude_domains, subject_patterns (templates from group_by=subject), within_selection, and "
+    "engagement: sender_min_messages / sender_max_read_share (e.g. 15 and 0 = senders of 15+ "
+    "messages you never opened)."
 )
 
 
@@ -164,8 +171,9 @@ async def register_catalog_tools(
                 description=(
                     "Count the WHOLE mailbox, not just ingested mail: totals (messages, unread, "
                     "with an unsubscribe header, senders) for the filter, and its messages grouped "
-                    "by sender, domain, list, month, year, folder, read state or unsubscribe "
-                    "(largest first; sender/domain/list groups show their newest subjects). Use it "
+                    "by sender, domain, list, subject template, month, year, folder, read state or "
+                    "unsubscribe (largest first; each group has read_share, the part you opened; "
+                    "sender/domain/list groups show their newest subjects). Use it "
                     "to see where mail comes from and what piles up before deciding what to do. "
                     + _FILTER_HELP
                     + " Read-only."

@@ -504,3 +504,35 @@ class BridgeClient:
 
     async def triage_request_undo(self, batch_id: str) -> dict[str, Any]:
         return await self._json("POST", "/api/bridge/triage/undo", json_body={"batch_id": batch_id}, timeout=60.0)
+
+    async def triage_combine(
+        self, *, name: str, op: str, selection_ids: list[str], mailbox_id: str | None = None, preview: int = 5
+    ) -> dict[str, Any]:
+        body = {"name": name, "op": op, "selection_ids": selection_ids, "preview": preview, "mailbox_id": mailbox_id}
+        return await self._json("POST", "/api/bridge/triage/combine", json_body=_drop_none(body))
+
+    async def triage_plan(
+        self, *, name: str, entries: list[dict[str, Any]], mailbox_id: str | None = None
+    ) -> dict[str, Any]:
+        body = {"name": name, "entries": entries, "mailbox_id": mailbox_id}
+        return await self._json("POST", "/api/bridge/triage/plan", json_body=_drop_none(body), timeout=120.0)
+
+    async def triage_plan_program(
+        self, selection_id: str, *, steps: list[str] | None = None, name: str | None = None, mailbox_id: str | None = None
+    ) -> dict[str, Any]:
+        body = {"selection_id": selection_id, "steps": steps or [], "name": name, "mailbox_id": mailbox_id}
+        return await self._json("POST", "/api/bridge/triage/plan-program", json_body=_drop_none(body), timeout=300.0)
+
+    async def triage_plans(
+        self, *, plan_id: str | None = None, mailbox_id: str | None = None, limit: int = 10
+    ) -> dict[str, Any]:
+        params = _drop_none({"plan_id": plan_id, "mailbox_id": mailbox_id, "limit": limit})
+        return await self._json("GET", "/api/bridge/triage/plans", params=params)
+
+    async def triage_request_apply(self, plan_id: str) -> dict[str, Any]:
+        """REQUEST that a plan run: automailic shows the owner ONE card listing every step."""
+        return await self._json("POST", "/api/bridge/triage/apply", json_body={"plan_id": plan_id}, timeout=60.0)
+
+
+def _drop_none(values: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in values.items() if value is not None}

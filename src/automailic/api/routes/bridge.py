@@ -116,6 +116,37 @@ class BridgeTriageUndoRequest(_BridgeModel):
     batch_id: str
 
 
+class BridgeTriageCombineRequest(_BridgeModel):
+    mailbox_id: str | None = None
+    name: str = Field(min_length=1, max_length=120)
+    op: Literal["union", "intersect", "minus"]
+    selection_ids: list[str] = Field(min_length=2, max_length=20)
+    preview: int = Field(default=5, ge=0, le=50)
+
+
+class BridgeTriagePlanEntry(_BridgeModel):
+    selection_id: str
+    action: BatchAction
+    folder: str | None = None
+
+
+class BridgeTriagePlanRequest(_BridgeModel):
+    mailbox_id: str | None = None
+    name: str = Field(min_length=1, max_length=120)
+    entries: list[BridgeTriagePlanEntry] = Field(min_length=1, max_length=60)
+
+
+class BridgeTriageProgramPlanRequest(_BridgeModel):
+    mailbox_id: str | None = None
+    selection_id: str
+    steps: list[str] = Field(default_factory=list)
+    name: str | None = Field(default=None, max_length=120)
+
+
+class BridgeTriageApplyRequest(_BridgeModel):
+    plan_id: str
+
+
 class AppRegisterRequest(_BridgeModel):
     name: str = "Claude Code"
     kind: AppKind = AppKind.CLAUDE_CODE
@@ -1326,19 +1357,132 @@ def register(app, deps):
         """REQUEST an undo of a batch; it runs once the owner approves it in automailic."""
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         service = _triage_service(request)
+        lookup = service.catalog.plan if payload.batch_id.startswith("plan_") else service.catalog.batch
         try:
-            record = await asyncio.to_thread(service.catalog.batch, resolved_tenant_id, payload.batch_id)
+            record = await asyncio.to_thread(lookup, resolved_tenant_id, payload.batch_id)
         except KeyError:
             record = None
         access = await visibility.access(request, resolved_tenant_id)  # Domain 14
         if record is None or not access.can_see_mailbox(record["mailbox_id"]):
             raise HTTPException(status_code=404, detail="no such batch")
         text = (
-            f"Requested: undo batch {payload.batch_id} ({record['action']}). It is shown for approval below; "
+            f"Requested: undo {'plan' if payload.batch_id.startswith('plan_') else 'batch'} {payload.batch_id} "
+            f"({record.get('action') or record.get('name')}). It is shown for approval below; "
             "once it is approved or denied, report the outcome in one or two sentences."
         )
         return await _request_tool(
             request, resolved_tenant_id, tool_name="mail.undo_batch", arguments={"batch_id": payload.batch_id}, text=text
+        )
+
+    # Plans: building one is read-only here (selections + a draft); applying one is a request
+    # that becomes ONE approval card in automailic (mail.apply_plan).
+
+    async def _plans(request: Request, resolved_tenant_id: str, mailbox_id: str | None) -> tuple[Any, str]:
+        from automailic.batch_tools import BatchService  # noqa: PLC0415
+        from automailic.plan_tools import PlanService  # noqa: PLC0415
+
+        service = _triage_service(request)
+        resolved_mailbox = await _triage_mailbox(request, resolved_tenant_id, mailbox_id)
+        live = deps.get_runtime(request)
+
+        class _Fixed:
+            async def resolve_mailbox(self, context: Any) -> Any:
+                return type("M", (), {"id": resolved_mailbox})()
+
+        batches = BatchService(service, live.driver_manager, _Fixed())
+        return PlanService(service, batches, live.rules_engine, _Fixed(), getattr(live, "delayed_action_service", None)), resolved_mailbox
+
+    def _context(resolved_tenant_id: str) -> Any:
+        return type("Ctx", (), {"tenant_id": resolved_tenant_id, "metadata": {}})()
+
+    async def _plan_call(coro: Any) -> dict[str, Any]:
+        try:
+            return await coro
+        except ToolValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/bridge/triage/combine")
+    async def bridge_triage_combine(
+        payload: BridgeTriageCombineRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """A new selection from existing ones: union, intersect, or minus. Changes no mail."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        plans, _ = await _plans(request, resolved_tenant_id, payload.mailbox_id)
+        result = await _plan_call(plans.combine(payload.model_dump(exclude={"mailbox_id"}), _context(resolved_tenant_id)))
+        return _labelled(result)
+
+    @app.post("/api/bridge/triage/plan")
+    async def bridge_triage_plan(
+        payload: BridgeTriagePlanRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """Build a plan (ordered batch steps over selections). Changes no mail; apply it with
+        /triage/apply, which the owner approves once."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        plans, _ = await _plans(request, resolved_tenant_id, payload.mailbox_id)
+        body = payload.model_dump(exclude={"mailbox_id"}, exclude_none=True)
+        return await _plan_call(plans.plan(body, _context(resolved_tenant_id)))
+
+    @app.post("/api/bridge/triage/plan-program")
+    async def bridge_triage_plan_program(
+        payload: BridgeTriageProgramPlanRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """Replay the automation program over a selection of old mail from headers alone (no
+        model calls) and build a plan from what its steps would do. Changes no mail."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        plans, _ = await _plans(request, resolved_tenant_id, payload.mailbox_id)
+        body = payload.model_dump(exclude={"mailbox_id"}, exclude_none=True)
+        result = await _plan_call(plans.plan_program(body, _context(resolved_tenant_id)))
+        for bucket in [*result.get("buckets", []), *(result.get("set_aside") or {}).values()]:
+            if "top_senders" in bucket:
+                bucket["top_senders_untrusted"] = bucket.pop("top_senders")
+        result["trust_notice"] = _TRIAGE_TRUST_NOTICE
+        return result
+
+    @app.get("/api/bridge/triage/plans")
+    async def bridge_triage_plans(
+        request: Request,
+        plan_id: str | None = Query(default=None),
+        mailbox_id: str | None = Query(default=None),
+        limit: int = Query(default=10, ge=1, le=50),
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """Recent plans, or one plan's steps and report."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        plans, _ = await _plans(request, resolved_tenant_id, mailbox_id)
+        return await _plan_call(plans.plans({"plan_id": plan_id, "limit": limit}, _context(resolved_tenant_id)))
+
+    @app.post("/api/bridge/triage/apply")
+    async def bridge_triage_apply(
+        payload: BridgeTriageApplyRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """REQUEST that a plan be carried out: automailic shows the owner ONE card listing every
+        step; nothing runs until they approve it."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        service = _triage_service(request)
+        try:
+            record = await asyncio.to_thread(service.catalog.plan, resolved_tenant_id, payload.plan_id)
+        except KeyError:
+            record = None
+        access = await visibility.access(request, resolved_tenant_id)  # Domain 14
+        if record is None or not access.can_see_mailbox(record["mailbox_id"]):
+            raise HTTPException(status_code=404, detail="no such plan")
+        if record["status"] != "draft":
+            raise HTTPException(status_code=409, detail=f"plan {payload.plan_id} is {record['status']}")
+        steps = len(record["plan"].get("entries", []))
+        text = (
+            f"Requested: apply plan {payload.plan_id} (“{record['name']}”, {steps} steps). It is shown for approval "
+            "below; once it is approved or denied, report the outcome in one or two sentences and do not repeat it."
+        )
+        return await _request_tool(
+            request, resolved_tenant_id, tool_name="mail.apply_plan", arguments={"plan_id": payload.plan_id}, text=text
         )
 
 

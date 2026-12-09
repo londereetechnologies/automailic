@@ -291,17 +291,46 @@ class AsyncPersistedMailboxDriverManager:
         self._manager._drivers[cache_key] = driver
         return self._with_fallback(tenant_id, ensure_async_email_driver(driver))
 
+    async def get_bulk_driver(self, tenant_id: str, mailbox_id: str) -> AsyncEmailDriver:
+        """A second connection to the mailbox for long bulk work (catalog scans, batch
+        moves), so it doesn't hold the connection the mail watcher, the agent's mail tools
+        and the inbox UI share. Only connection-bound drivers (IMAP) get one: an API driver
+        (Gmail API, Graph) has no single connection to hold, so the usual one is returned."""
+        primary = await self.get_driver(tenant_id, mailbox_id)
+        cached = self._bulk.get((tenant_id, mailbox_id))
+        if cached is not None and cached.is_connected():
+            return ensure_async_email_driver(cached)
+        driver, credentials = await asyncio.to_thread(
+            self._manager.build_unconnected_driver, tenant_id, mailbox_id
+        )
+        if not hasattr(driver, "serial_lock") or inspect.iscoroutinefunction(driver.connect):
+            return primary
+        await asyncio.to_thread(driver.connect, credentials)
+        self._bulk[(tenant_id, mailbox_id)] = driver
+        return ensure_async_email_driver(driver)
+
+    @property
+    def _bulk(self) -> dict[tuple[str, str], Any]:
+        bulk = getattr(self._manager, "_bulk_drivers", None)
+        if bulk is None:
+            bulk = {}
+            self._manager._bulk_drivers = bulk  # type: ignore[attr-defined]
+        return bulk
+
     async def close_mailbox(self, tenant_id: str, mailbox_id: str) -> None:
-        driver = self._manager._drivers.pop((tenant_id, mailbox_id), None)
-        if driver is None:
-            return
-        if inspect.iscoroutinefunction(driver.disconnect):
-            await driver.disconnect()
-        else:
-            await asyncio.to_thread(driver.disconnect)
+        for driver in (
+            self._manager._drivers.pop((tenant_id, mailbox_id), None),
+            self._bulk.pop((tenant_id, mailbox_id), None),
+        ):
+            if driver is None:
+                continue
+            if inspect.iscoroutinefunction(driver.disconnect):
+                await driver.disconnect()
+            else:
+                await asyncio.to_thread(driver.disconnect)
 
     async def close(self) -> None:
-        for tenant_id, mailbox_id in list(self._manager._drivers):
+        for tenant_id, mailbox_id in {*self._manager._drivers, *self._bulk}:
             await self.close_mailbox(tenant_id, mailbox_id)
 
     async def get_connection_config(self, tenant_id: str, mailbox_id: str) -> MailboxConnectionConfig:

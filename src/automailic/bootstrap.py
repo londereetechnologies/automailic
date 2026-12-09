@@ -677,10 +677,20 @@ async def bootstrap_tenant(runtime: RuntimeServices, tenant_id: str) -> None:
         )
         from automailic.batch_tools import BatchService, register_batch_tools  # noqa: PLC0415
 
-        await register_batch_tools(
+        batch_service = BatchService(runtime.mail_catalog_service, runtime.driver_manager, runtime.email_tool_service)
+        await register_batch_tools(runtime.tool_registry, tenant_id, batch_service, persist=False)
+        from automailic.plan_tools import PlanService, register_plan_tools  # noqa: PLC0415
+
+        await register_plan_tools(
             runtime.tool_registry,
             tenant_id,
-            BatchService(runtime.mail_catalog_service, runtime.driver_manager, runtime.email_tool_service),
+            PlanService(
+                runtime.mail_catalog_service,
+                batch_service,
+                runtime.rules_engine,
+                runtime.email_tool_service,
+                runtime.delayed_action_service,
+            ),
             persist=False,
         )
     if runtime.delayed_action_service is not None:

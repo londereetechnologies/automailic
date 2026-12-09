@@ -226,6 +226,11 @@ _APP_ROUTE_RULES: tuple[_RouteRule, ...] = (
     _rule("GET", r"^/api/bridge/triage/batches$", (SCOPE_MAIL_TRIAGE,), "plain"),
     _rule("POST", r"^/api/bridge/triage/batch$", (SCOPE_MAIL_TRIAGE,), "plain"),
     _rule("POST", r"^/api/bridge/triage/undo$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/combine$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/plan$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/plan-program$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("GET", r"^/api/bridge/triage/plans$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/apply$", (SCOPE_MAIL_TRIAGE,), "plain"),
     # A one-time link for the operator to type a pending secret into automailic (never via the app).
     _rule("POST", r"^/api/bridge/admin/secret-link$", (SCOPE_ADMIN_READ,), "plain"),
 )

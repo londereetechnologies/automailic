@@ -100,6 +100,18 @@ CREATE TABLE IF NOT EXISTS catalog_batch_items (
     prior_json TEXT,
     PRIMARY KEY (tenant_id, batch_id, provider_message_id)
 );
+CREATE TABLE IF NOT EXISTS catalog_plans (
+    tenant_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    report_json TEXT,
+    PRIMARY KEY (tenant_id, id)
+);
 CREATE TABLE IF NOT EXISTS catalog_folders (
     tenant_id TEXT NOT NULL,
     mailbox_id TEXT NOT NULL,
@@ -149,13 +161,34 @@ def _record(tenant_id: str, mailbox_id: str, folder: str, row: dict[str, Any]) -
     )
 
 
-GroupBy = Literal["sender", "domain", "list", "month", "year", "folder", "read", "unsubscribe"]
+GroupBy = Literal["sender", "domain", "list", "subject", "month", "year", "folder", "read", "unsubscribe"]
+
+_REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|sv)\s*:\s*)+", re.IGNORECASE)
+_NUMBER = re.compile(r"\d+")
+_MONTH = re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?(?=\s*#)")
+_WEEKDAY = re.compile(r"\b(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)[a-z]*\.?,?(?=\s*[#*])")
+_PLACEHOLDER_RUN = re.compile(r"[#*](?:[\s,:/.\-]*[#*])+")
+
+
+def subject_pattern(subject: str | None) -> str:
+    """A subject with its changing parts blanked, so one template's mail groups together:
+    reply prefixes dropped, numbers and dates become ``#``, case folded. "Notification:
+    Bus pickup @ Wed Dec 9, 2026 7:40am" and "... @ Thu Dec 10, 2026 7:40am" both give
+    "notification: bus pickup @ #am"."""
+    text = _REPLY_PREFIX.sub("", subject or "").lower()
+    text = _NUMBER.sub("#", text)
+    text = _MONTH.sub("*", text)
+    text = _WEEKDAY.sub("*", text)
+    text = _PLACEHOLDER_RUN.sub("#", text).replace("*", "#")
+    return " ".join(text.split())[:160]
+
 
 # SQL for each group_by: the grouping key, and an optional display label.
 _GROUP_KEYS: dict[str, tuple[str, str | None]] = {
     "sender": ("from_address", "MAX(from_name)"),
     "domain": ("from_domain", None),
     "list": ("COALESCE(list_id, '')", None),
+    "subject": ("subject_pattern(subject)", "MAX(subject)"),
     "month": ("COALESCE(substr(date, 1, 7), '')", None),
     "year": ("COALESCE(substr(date, 1, 4), '')", None),
     "folder": ("folder", None),
@@ -164,7 +197,13 @@ _GROUP_KEYS: dict[str, tuple[str, str | None]] = {
 }
 # Group keys whose groups are senders' mail, so a few newest subjects describe them.
 _SAMPLED_GROUPS = {"sender", "domain", "list"}
-_ORDERS = {"count": "count DESC", "unread": "unread DESC, count DESC", "newest": "newest DESC"}
+_ORDERS = {
+    "count": "count DESC",
+    "unread": "unread DESC, count DESC",
+    "newest": "newest DESC",
+    # Senders you never open first: the safest to unsubscribe from and clear out.
+    "least_read": "CAST(count - unread AS REAL) / count ASC, count DESC",
+}
 _RELATIVE_RE = re.compile(r"^\s*(\d+)\s*([dwmy])\s*$", re.IGNORECASE)
 
 
@@ -191,6 +230,22 @@ class CatalogFilter(BaseModel):
     until: str | None = Field(default=None, description="Before: ISO date, or relative like '1y' (older than a year).")
     exclude_senders: list[str] = Field(default_factory=list, description="Leave out these senders (wildcards allowed).")
     exclude_domains: list[str] = Field(default_factory=list, description="Leave out these domains (and subdomains).")
+    subject_patterns: list[str] = Field(
+        default_factory=list,
+        description="Subject templates as stats group_by=subject shows them (numbers and dates as #); any of them.",
+    )
+    within_selection: str | None = Field(
+        default=None, description="Only messages in this selection (e.g. what mail.plan_program set aside)."
+    )
+    sender_min_messages: int | None = Field(
+        default=None, ge=1, description="Only senders with at least this many messages matching the rest of the filter."
+    )
+    sender_max_read_share: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Only senders whose matching mail you opened at most this share of (0 = never opened one).",
+    )
 
     @field_validator("folders")
     @classmethod
@@ -261,6 +316,31 @@ def _where(tenant_id: str, mailbox_id: str, spec: CatalogFilter) -> tuple[str, l
         domain = domain.strip().lower().lstrip("@")
         clauses.append("NOT (from_domain = ? OR from_domain LIKE ? ESCAPE '\\')")
         params += [domain, "%." + _like(domain)]
+    if spec.subject_patterns:
+        clauses.append(f"subject_pattern(subject) IN ({', '.join('?' for _ in spec.subject_patterns)})")
+        params += [subject_pattern(p) for p in spec.subject_patterns]
+    if spec.within_selection:
+        clauses.append(
+            "provider_message_id IN (SELECT provider_message_id FROM catalog_selection_members "
+            "WHERE tenant_id = ? AND selection_id = ?)"
+        )
+        params += [tenant_id, spec.within_selection]
+    if spec.sender_min_messages is not None or spec.sender_max_read_share is not None:
+        # Engagement is judged over the same mail the rest of the filter covers.
+        having: list[str] = []
+        having_params: list[Any] = []
+        if spec.sender_min_messages is not None:
+            having.append("COUNT(*) >= ?")
+            having_params.append(spec.sender_min_messages)
+        if spec.sender_max_read_share is not None:
+            having.append("CAST(SUM(read) AS REAL) / COUNT(*) <= ?")
+            having_params.append(spec.sender_max_read_share)
+        base = " AND ".join(clauses)
+        clauses.append(
+            f"from_address IN (SELECT from_address FROM catalog_messages WHERE {base} "
+            f"GROUP BY from_address HAVING {' AND '.join(having)})"
+        )
+        params = [*params, *params, *having_params]
     return " AND ".join(clauses), params
 
 
@@ -298,6 +378,7 @@ class MailCatalog:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.create_function("subject_pattern", 1, subject_pattern, deterministic=True)
         with self._lock, self._conn:
             if self._path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
@@ -481,7 +562,10 @@ class MailCatalog:
                 [*params, limit],
             ):
                 group = {k: row[k] for k in ("key", "count", "unread", "with_unsubscribe", "oldest", "newest")}
-                if row["label"]:
+                group["read_share"] = round((row["count"] - row["unread"]) / row["count"], 2) if row["count"] else 0.0
+                if row["label"] and group_by == "subject":
+                    group["example"] = row["label"]
+                elif row["label"]:
                     group["name"] = row["label"]
                 groups.append(group)
             if group_by in _SAMPLED_GROUPS and samples > 0:
@@ -581,6 +665,137 @@ class MailCatalog:
                 (meta["mailbox_id"], tenant_id, selection_id),
             ).fetchall()
         return dict(meta), [dict(row) for row in rows]
+
+    def _selection_meta(self, tenant_id: str, selection_id: str) -> sqlite3.Row:
+        meta = self._conn.execute(
+            "SELECT * FROM catalog_selections WHERE tenant_id = ? AND id = ?", (tenant_id, selection_id)
+        ).fetchone()
+        if meta is None:
+            raise KeyError(selection_id)
+        return meta
+
+    def combine_selections(
+        self,
+        tenant_id: str,
+        mailbox_id: str,
+        *,
+        name: str,
+        op: Literal["union", "intersect", "minus"],
+        selection_ids: list[str],
+    ) -> dict[str, Any]:
+        """A new selection from existing ones: ``union`` (in any), ``intersect`` (in all) or
+        ``minus`` (in the first, in none of the others). Works on the snapshots' ids."""
+        ids = list(dict.fromkeys(selection_ids))
+        if len(ids) < 2:
+            raise ValueError("combine needs at least two selections")
+        selection_id = "sel_" + uuid.uuid4().hex[:12]
+        with self._lock, self._conn:
+            for sid in ids:
+                if self._selection_meta(tenant_id, sid)["mailbox_id"] != mailbox_id:
+                    raise KeyError(sid)
+            marks = ", ".join("?" for _ in ids)
+            if op == "union":
+                query = (
+                    f"SELECT DISTINCT provider_message_id FROM catalog_selection_members "
+                    f"WHERE tenant_id = ? AND selection_id IN ({marks})"
+                )
+                args: list[Any] = [tenant_id, *ids]
+            elif op == "intersect":
+                query = (
+                    f"SELECT provider_message_id FROM catalog_selection_members "
+                    f"WHERE tenant_id = ? AND selection_id IN ({marks}) "
+                    "GROUP BY provider_message_id HAVING COUNT(DISTINCT selection_id) = ?"
+                )
+                args = [tenant_id, *ids, len(ids)]
+            elif op == "minus":
+                rest = ", ".join("?" for _ in ids[1:])
+                query = (
+                    "SELECT provider_message_id FROM catalog_selection_members WHERE tenant_id = ? AND selection_id = ? "
+                    "EXCEPT SELECT provider_message_id FROM catalog_selection_members "
+                    f"WHERE tenant_id = ? AND selection_id IN ({rest})"
+                )
+                args = [tenant_id, ids[0], tenant_id, *ids[1:]]
+            else:
+                raise ValueError(f"unknown op {op!r}: use union, intersect or minus")
+            self._conn.execute(
+                "INSERT INTO catalog_selections VALUES (?, ?, ?, ?, ?, ?)",
+                (tenant_id, selection_id, mailbox_id, name, json.dumps({"combined": op, "of": ids}),
+                 datetime.now(timezone.utc).isoformat()),
+            )
+            self._conn.execute(
+                "INSERT INTO catalog_selection_members (tenant_id, selection_id, provider_message_id) "
+                f"SELECT ?, ?, provider_message_id FROM ({query})",
+                [tenant_id, selection_id, *args],
+            )
+        return self.selection(tenant_id, selection_id)
+
+    def selection_from_ids(
+        self, tenant_id: str, mailbox_id: str, provider_message_ids: list[str], *, name: str, origin: dict[str, Any]
+    ) -> str:
+        """A selection of exactly these messages (a plan's bucket); returns its id."""
+        selection_id = "sel_" + uuid.uuid4().hex[:12]
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO catalog_selections VALUES (?, ?, ?, ?, ?, ?)",
+                (tenant_id, selection_id, mailbox_id, name, json.dumps(origin), datetime.now(timezone.utc).isoformat()),
+            )
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO catalog_selection_members VALUES (?, ?, ?)",
+                [(tenant_id, selection_id, pid) for pid in provider_message_ids],
+            )
+        return selection_id
+
+    # --- plans: several batch steps behind one approval -----------------------------
+
+    def create_plan(self, tenant_id: str, mailbox_id: str, *, name: str, plan: dict[str, Any]) -> str:
+        plan_id = "plan_" + uuid.uuid4().hex[:12]
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO catalog_plans (tenant_id, id, mailbox_id, name, plan_json, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'draft', ?)",
+                (tenant_id, plan_id, mailbox_id, name, json.dumps(plan, default=str), datetime.now(timezone.utc).isoformat()),
+            )
+        return plan_id
+
+    def plan(self, tenant_id: str, plan_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM catalog_plans WHERE tenant_id = ? AND id = ?", (tenant_id, plan_id)
+            ).fetchone()
+        if row is None:
+            raise KeyError(plan_id)
+        record = dict(row)
+        record["plan"] = json.loads(record.pop("plan_json"))
+        record["report"] = json.loads(record.pop("report_json") or "null")
+        return record
+
+    def set_plan_status(
+        self, tenant_id: str, plan_id: str, *, status: str, report: dict[str, Any] | None = None
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE catalog_plans SET status = ?, finished_at = ?, report_json = COALESCE(?, report_json) "
+                "WHERE tenant_id = ? AND id = ?",
+                (status, datetime.now(timezone.utc).isoformat(),
+                 json.dumps(report, default=str) if report is not None else None, tenant_id, plan_id),
+            )
+
+    def list_plans(self, tenant_id: str, mailbox_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, name, status, created_at, finished_at, plan_json FROM catalog_plans "
+                "WHERE tenant_id = ? AND mailbox_id = ? ORDER BY created_at DESC LIMIT ?",
+                (tenant_id, mailbox_id, max(1, min(int(limit), 100))),
+            ).fetchall()
+        out = []
+        for row in rows:
+            plan = json.loads(row["plan_json"])
+            out.append({
+                "plan_id": row["id"], "name": row["name"], "status": row["status"],
+                "created_at": row["created_at"], "finished_at": row["finished_at"],
+                "steps": len(plan.get("entries", [])), "messages": plan.get("messages"),
+            })
+        return out
 
     def start_batch(
         self, tenant_id: str, mailbox_id: str, *, selection_id: str | None, action: str, target: str | None
@@ -699,7 +914,7 @@ class MailCatalogService:
         refresh per mailbox at a time; a second caller waits for the first and rescans."""
         lock = self._refresh_locks.setdefault((tenant_id, mailbox_id), asyncio.Lock())
         async with lock:
-            driver = await self._driver_manager.get_driver(tenant_id, mailbox_id)
+            driver = await bulk_driver(self._driver_manager, tenant_id, mailbox_id)
             scanned: list[dict[str, Any]] = []
             for folder in folders or ["INBOX"]:
                 started = datetime.now(timezone.utc)
@@ -783,6 +998,13 @@ class MailCatalogService:
     async def selection(self, tenant_id: str, selection_id: str, *, offset: int = 0, limit: int = 10) -> dict[str, Any]:
         return await asyncio.to_thread(self._catalog.selection, tenant_id, selection_id, offset=offset, limit=limit)
 
+    async def combine_selections(
+        self, tenant_id: str, mailbox_id: str, *, name: str, op: Any, selection_ids: list[str]
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._catalog.combine_selections, tenant_id, mailbox_id, name=name, op=op, selection_ids=selection_ids
+        )
+
     async def _refresh_incremental(
         self, tenant_id: str, mailbox_id: str, driver: Any, folder: str, started: datetime
     ) -> dict[str, Any]:
@@ -862,6 +1084,18 @@ class MailCatalogService:
             if not cursor or not items:
                 return rows[:FALLBACK_SCAN_LIMIT], True
         return rows[:FALLBACK_SCAN_LIMIT], False
+
+
+async def bulk_driver(driver_manager: Any, tenant_id: str, mailbox_id: str) -> Any:
+    """The mailbox's bulk-work connection when the manager has one (see
+    ``AsyncPersistedMailboxDriverManager.get_bulk_driver``), else its usual driver."""
+    get_bulk = getattr(driver_manager, "get_bulk_driver", None)
+    if get_bulk is not None:
+        try:
+            return await get_bulk(tenant_id, mailbox_id)
+        except Exception:  # noqa: BLE001 - a second connection is an optimisation
+            logger.warning("bulk connection for %s/%s failed; using the shared one", tenant_id, mailbox_id, exc_info=True)
+    return await driver_manager.get_driver(tenant_id, mailbox_id)
 
 
 async def _maybe_await(value: Any) -> Any:

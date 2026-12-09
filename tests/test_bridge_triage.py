@@ -81,6 +81,11 @@ def test_triage_scope_is_opt_in_and_route_gated() -> None:
         ("GET", "/api/bridge/triage/batches"),
         ("POST", "/api/bridge/triage/batch"),
         ("POST", "/api/bridge/triage/undo"),
+        ("POST", "/api/bridge/triage/combine"),
+        ("POST", "/api/bridge/triage/plan"),
+        ("POST", "/api/bridge/triage/plan-program"),
+        ("GET", "/api/bridge/triage/plans"),
+        ("POST", "/api/bridge/triage/apply"),
     ):
         assert app_route_denial(method, path, list(DEFAULT_SCOPES)) is not None, path
         assert app_route_denial(method, path, ["mail:search", "admin:read"]) is not None, path
@@ -88,7 +93,7 @@ def test_triage_scope_is_opt_in_and_route_gated() -> None:
 
 
 def test_only_server_made_allowlisted_requests_are_honoured() -> None:
-    assert BRIDGE_REQUESTABLE_TOOLS == {"mail.batch", "mail.undo_batch"}
+    assert BRIDGE_REQUESTABLE_TOOLS == {"mail.batch", "mail.undo_batch", "mail.apply_plan"}
 
     def event(metadata):
         return create_user_chat_event("c1", "u1", "hi", metadata=metadata)
@@ -235,6 +240,77 @@ def test_a_batch_request_becomes_an_approval_card_and_runs_only_once_approved(tm
         assert all(fake_driver.flags_by_id[f"INBOX:{uid}"]["read"] for uid in (1, 2, 3))
         batches = client.get("/api/bridge/triage/batches", headers=bearer(token)).json()["batches"]
         assert len(batches) == 1 and batches[0]["action"] == "mark_read" and batches[0]["status"] == "done"
+
+
+def test_plans_over_the_bridge_are_built_read_only_and_applied_on_one_card(tmp_path) -> None:
+    runner = RecordingRunner("Done: plan applied.")
+    runtime = _seed(tmp_path, model_runner=runner)
+    fake_driver = _FAKE_DRIVERS[id(runtime)]
+    for uid in (1, 2, 3, 4):
+        pid, flags = f"INBOX:{uid}", {"read": uid == 3, "starred": False}
+        fake_driver.messages[pid] = make_raw_message().model_copy(update={"provider_message_id": pid, "flags": flags})
+        fake_driver.flags_by_id[pid] = dict(flags)
+    _app, token = register_app(runtime, scopes=TRIAGE)
+    with _client(runtime) as client:
+        everything = client.post("/api/bridge/triage/select", json={"name": "all", "folders": ["INBOX"]},
+                                 headers=bearer(token)).json()
+        deals = client.post("/api/bridge/triage/select", json={"name": "deals", "domains": ["shop.example"]},
+                            headers=bearer(token)).json()
+        rest = client.post(
+            "/api/bridge/triage/combine",
+            json={"name": "not deals", "op": "minus", "selection_ids": [everything["selection_id"], deals["selection_id"]]},
+            headers=bearer(token),
+        ).json()
+        assert rest["count"] == 1 and all("subject_untrusted" in row for row in rest["rows"])
+
+        # Engagement and template filters reach the catalog.
+        ignored = client.post(
+            "/api/bridge/triage/stats",
+            json={"group_by": "subject", "sender_min_messages": 2, "sender_max_read_share": 0.5},
+            headers=bearer(token),
+        ).json()
+        assert ignored["count"] == 3 and "read_share" in ignored["groups"][0]
+
+        # No program steps: the replay acts on nothing and makes no model calls.
+        replay = client.post("/api/bridge/triage/plan-program", json={"selection_id": everything["selection_id"]},
+                             headers=bearer(token)).json()
+        assert replay["model_calls"] == 0 and replay["plan_id"] is None
+        assert replay["set_aside"]["no_step_acts"]["count"] == 4
+        assert "top_senders_untrusted" in replay["set_aside"]["no_step_acts"]
+
+        plan = client.post(
+            "/api/bridge/triage/plan",
+            json={"name": "read the deals", "entries": [{"selection_id": deals["selection_id"], "action": "mark_read"}]},
+            headers=bearer(token),
+        ).json()
+        assert plan["plan_id"].startswith("plan_") and plan["steps"][0].startswith("Mark 3 messages read")
+        listed = client.get("/api/bridge/triage/plans", headers=bearer(token)).json()["plans"]
+        assert listed[0]["status"] == "draft"
+
+        asked = client.post("/api/bridge/triage/apply", json={"plan_id": plan["plan_id"]}, headers=bearer(token)).json()
+        assert asked["status"] == "awaiting_approval", asked
+        assert [fake_driver.flags_by_id[f"INBOX:{uid}"]["read"] for uid in (1, 2, 3)] == [False, False, True]
+
+        async def approve() -> None:
+            await runtime.conversation_manager.append_event(
+                TENANT,
+                asked["conversation_id"],
+                create_event(
+                    asked["conversation_id"],
+                    EventType.APPROVAL_GRANTED,
+                    EventSource(kind="user", identity=USER),
+                    ApprovalGrantedPayload(request_id=asked["request_id"], granted_by=USER),
+                ),
+                dispatch_wake=True,
+            )
+
+        asyncio.run(approve())
+        assert all(fake_driver.flags_by_id[f"INBOX:{uid}"]["read"] for uid in (1, 2, 3))
+        shown = client.get("/api/bridge/triage/plans", params={"plan_id": plan["plan_id"]}, headers=bearer(token)).json()
+        assert shown["status"] == "done"
+        # A plan runs once.
+        again = client.post("/api/bridge/triage/apply", json={"plan_id": plan["plan_id"]}, headers=bearer(token))
+        assert again.status_code == 409
 
 
 TRIAGE_TOOLS = {"mail_stats", "select_mail", "get_selection", "request_batch", "request_undo", "list_batches"}

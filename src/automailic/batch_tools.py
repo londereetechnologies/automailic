@@ -1,13 +1,15 @@
 """``mail.batch`` / ``mail.undo_batch`` / ``mail.batches``: act on a whole selection at once.
 
-A selection (``mail.select``) is a snapshot of message ids. ``mail.batch`` moves, archives,
-spams, marks read/unread, stars/unstars, or unsubscribes from everything in one, in bulk
+A selection (``mail.select``) is a snapshot of message ids. ``mail.batch`` moves, copies,
+archives, trashes, spams, marks read/unread, stars/unstars, or unsubscribes from everything
+in one, in bulk
 IMAP commands (a few round trips for thousands of messages), behind ONE approval card that
 says exactly what will happen. Every batch is logged with each message's new id (moves)
 or prior flags, so ``mail.undo_batch`` can put things back. Unsubscribing cannot be undone
 and only uses RFC 8058 one-click links; senders without one are reported, never guessed at.
 
-The batch runs in chunks, each its own driver call, so the inbox stays usable meanwhile.
+The batch runs in chunks on the mailbox's bulk connection (a second IMAP connection where
+there is one), so the inbox and the mail watcher stay usable meanwhile.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from typing import Any, Literal
 
 from pydantic import Field
 
-from automailic.mail_catalog import MailCatalogService
+from automailic.mail_catalog import MailCatalogService, bulk_driver
 from automailic.tool_framework import (
     SKILL_GATED_TAG,
     ApprovalPreview,
@@ -35,8 +37,10 @@ from automailic.tool_schema import ToolInput
 
 logger = logging.getLogger(__name__)
 
-BatchAction = Literal["move", "archive", "spam", "mark_read", "mark_unread", "star", "unstar", "unsubscribe"]
-MOVE_ACTIONS = {"move", "archive", "spam"}
+BatchAction = Literal[
+    "move", "copy", "archive", "trash", "spam", "mark_read", "mark_unread", "star", "unstar", "unsubscribe"
+]
+MOVE_ACTIONS = {"move", "archive", "trash", "spam"}
 FLAG_ACTIONS = {
     "mark_read": {"read": True},
     "mark_unread": {"read": False},
@@ -55,15 +59,18 @@ class MailBatchInput(ToolInput):
     selection_id: str = Field(description="The selection to act on, from mail.select.")
     action: BatchAction = Field(
         description=(
-            "move (to `folder`) | archive (out of the inbox, kept) | spam | mark_read | mark_unread | "
-            "star | unstar | unsubscribe (RFC 8058 one-click, one request per sender; cannot be undone)."
+            "move (to `folder`) | copy (to `folder`; the messages also stay where they are) | "
+            "archive (out of the inbox, kept) | trash | spam | mark_read | mark_unread | star | unstar | "
+            "unsubscribe (RFC 8058 one-click, one request per sender; cannot be undone)."
         )
     )
-    folder: str | None = Field(default=None, description="Target folder for action=move (an existing folder name).")
+    folder: str | None = Field(default=None, description="Target folder for move or copy (an existing folder name).")
 
 
 class MailUndoInput(ToolInput):
-    batch_id: str = Field(description="A batch id from mail.batch or mail.batches.")
+    batch_id: str = Field(
+        description="A batch id from mail.batch or mail.batches, or a plan id (plan_...) to undo every batch of an applied plan."
+    )
 
 
 class MailBatchesInput(ToolInput):
@@ -95,6 +102,8 @@ class BatchService:
         self._catalog = catalog_service.catalog
         self._drivers = driver_manager
         self._resolver = mailbox_resolver
+        # Set when plan tools are registered (plan_tools.PlanService): undo takes plan ids too.
+        self.plans: Any = None
 
     # --- shared ---------------------------------------------------------------------
 
@@ -110,6 +119,9 @@ class BatchService:
             raise ToolValidationError(f"no selection {selection_id!r}; make one with mail.select")
         return meta, rows
 
+    async def driver(self, tenant_id: str, mailbox_id: str) -> Any:
+        return await bulk_driver(self._drivers, tenant_id, mailbox_id)
+
     async def _folders(self, tenant_id: str, mailbox_id: str, driver: Any) -> dict[str, str | None]:
         special = getattr(driver, "special_folders", None)
         if special is not None:
@@ -122,13 +134,14 @@ class BatchService:
         return {
             "archive": next((lowered[c] for c in ("archive", "[gmail]/all mail") if c in lowered), None),
             "spam": next((lowered[c] for c in ("[gmail]/spam", "junk", "junk email", "spam") if c in lowered), None),
+            "trash": next((lowered[c] for c in ("[gmail]/trash", "trash", "deleted items", "deleted messages") if c in lowered), None),
             "all_mail": None,
         }
 
     async def _target(self, tenant_id: str, mailbox_id: str, driver: Any, action: str, folder: str | None) -> str | None:
-        if action == "move":
+        if action in ("move", "copy"):
             if not folder or not folder.strip():
-                raise ToolValidationError("action=move needs a `folder`")
+                raise ToolValidationError(f"action={action} needs a `folder`")
             names = [str(n) for n in await driver.list_folders(mailbox_id)]
             match = next((n for n in names if n == folder.strip()), None) or next(
                 (n for n in names if n.lower() == folder.strip().lower()), None
@@ -136,7 +149,7 @@ class BatchService:
             if match is None:
                 raise ToolValidationError(f"no folder {folder!r}; existing folders: {', '.join(names[:40])}")
             return match
-        if action in ("archive", "spam"):
+        if action in ("archive", "spam", "trash"):
             target = (await self._folders(tenant_id, mailbox_id, driver)).get(action)
             if not target:
                 raise ToolValidationError(f"this mailbox has no {action} folder")
@@ -152,7 +165,7 @@ class BatchService:
         meta, rows = await self._members(tenant_id, mailbox_id, params.selection_id)
         if not rows:
             raise ToolValidationError(f"selection {meta['name']!r} has no messages left to act on")
-        driver = await self._drivers.get_driver(tenant_id, mailbox_id)
+        driver = await self.driver(tenant_id, mailbox_id)
         target = await self._target(tenant_id, mailbox_id, driver, params.action, params.folder)
         senders: dict[str, int] = {}
         for row in rows:
@@ -180,7 +193,9 @@ class BatchService:
         else:
             verb = {
                 "move": f"Move {count:,} messages to {target}",
+                "copy": f"Copy {count:,} messages to {target}",
                 "archive": f"Archive {count:,} messages",
+                "trash": f"Move {count:,} messages to Trash",
                 "spam": f"Move {count:,} messages to Spam",
                 "mark_read": f"Mark {count:,} messages read",
                 "mark_unread": f"Mark {count:,} messages unread",
@@ -193,11 +208,15 @@ class BatchService:
                 summary.insert(1, f"Archived mail leaves the inbox and stays in {target}.")
             if params.action == "spam":
                 summary.insert(1, "The provider may learn from this and treat these senders as spam later.")
+            if params.action == "trash":
+                summary.insert(1, f"They go to {target}; many providers (Gmail included) empty it after 30 days.")
+            if params.action == "copy":
+                summary.insert(1, f"The messages stay where they are and also appear in {target}.")
             if target:
                 details.append({"label": "To", "value": target})
         details.append({"label": "Top senders", "value": "; ".join(f"{s} ({n})" for s, n in top)})
         pinned = {"selection_id": params.selection_id, "action": params.action}
-        if params.action == "move":
+        if params.action in ("move", "copy"):
             pinned["folder"] = target
         return ApprovalPreview(
             preview={"kind": "summary", "title": title, "summary": summary, "details": details},
@@ -209,21 +228,28 @@ class BatchService:
 
     async def run(self, args: dict[str, Any], context: ToolExecutionContext) -> dict[str, Any]:
         params = MailBatchInput.model_validate(args)
-        tenant_id = context.tenant_id
         mailbox_id = await self._mailbox_id(context)
-        meta, rows = await self._members(tenant_id, mailbox_id, params.selection_id)
-        driver = await self._drivers.get_driver(tenant_id, mailbox_id)
-        target = await self._target(tenant_id, mailbox_id, driver, params.action, params.folder)
+        return await self.execute(context.tenant_id, mailbox_id, params.selection_id, params.action, params.folder)
+
+    async def execute(
+        self, tenant_id: str, mailbox_id: str, selection_id: str, action: str, folder: str | None = None
+    ) -> dict[str, Any]:
+        """Carry out one batch action (already approved) and log it for undo."""
+        meta, rows = await self._members(tenant_id, mailbox_id, selection_id)
+        driver = await self.driver(tenant_id, mailbox_id)
+        target = await self._target(tenant_id, mailbox_id, driver, action, folder)
         batch_id = await asyncio.to_thread(
             self._catalog.start_batch, tenant_id, mailbox_id,
-            selection_id=params.selection_id, action=params.action, target=target,
+            selection_id=selection_id, action=action, target=target,
         )
         started = time.monotonic()
         try:
-            if params.action in MOVE_ACTIONS:
+            if action in MOVE_ACTIONS:
                 report = await self._run_move(tenant_id, mailbox_id, driver, batch_id, rows, target or "")
-            elif params.action in FLAG_ACTIONS:
-                report = await self._run_flags(tenant_id, mailbox_id, driver, batch_id, rows, FLAG_ACTIONS[params.action])
+            elif action == "copy":
+                report = await self._run_copy(tenant_id, mailbox_id, driver, batch_id, rows, target or "")
+            elif action in FLAG_ACTIONS:
+                report = await self._run_flags(tenant_id, mailbox_id, driver, batch_id, rows, FLAG_ACTIONS[action])
             else:
                 report = await self._run_unsubscribe(tenant_id, batch_id, rows)
         except Exception as exc:
@@ -234,10 +260,10 @@ class BatchService:
             )
             raise
         report["seconds"] = round(time.monotonic() - started, 1)
-        report["summary"] = self._summary(params.action, target, report)
+        report["summary"] = self._summary(action, target, report)
         await asyncio.to_thread(self._catalog.finish_batch, tenant_id, batch_id, status="done", report=report)
-        return {"batch_id": batch_id, "selection": meta["name"], "action": params.action, "target": target, **report,
-                "undo": "mail.undo_batch" if params.action != "unsubscribe" else None}
+        return {"batch_id": batch_id, "selection": meta["name"], "action": action, "target": target, **report,
+                "undo": "mail.undo_batch" if action != "unsubscribe" else None}
 
     @staticmethod
     def _summary(action: str, target: str | None, report: dict[str, Any]) -> str:
@@ -245,6 +271,8 @@ class BatchService:
             return f"unsubscribed from {report['unsubscribed']} senders ({report['failed']} failed, {report['no_one_click']} without a one-click link)"
         if action in MOVE_ACTIONS:
             return f"{action}: moved {report['done']} messages to {target}"
+        if action == "copy":
+            return f"copy: copied {report['done']} messages to {target}"
         return f"{action}: {report['done']} messages"
 
     async def _run_move(self, tenant_id: str, mailbox_id: str, driver: Any, batch_id: str, rows: list[dict[str, Any]], target: str) -> dict[str, Any]:
@@ -264,6 +292,25 @@ class BatchService:
                 self._catalog.record_batch_items, tenant_id, batch_id, [(old, new, None) for old, new in mapping.items()]
             )
             await asyncio.to_thread(self._catalog.forget_messages, tenant_id, mailbox_id, list(mapping))
+            done += len(mapping)
+        await asyncio.to_thread(self._catalog.mark_stale, tenant_id, mailbox_id, [target])
+        return {"done": done, "skipped_already_there": len(rows) - len(ids)}
+
+    async def _run_copy(
+        self, tenant_id: str, mailbox_id: str, driver: Any, batch_id: str, rows: list[dict[str, Any]], target: str
+    ) -> dict[str, Any]:
+        ids = [r["provider_message_id"] for r in rows if r["folder"] != target]
+        bulk = getattr(driver, "copy_messages_mapped", None)
+        done = 0
+        for start in range(0, len(ids), CHUNK):
+            chunk = ids[start : start + CHUNK]
+            if bulk is not None:
+                mapping = await bulk(mailbox_id, chunk, target)
+            else:
+                mapping = {pid: await driver.copy_message(mailbox_id, pid, target) for pid in chunk}
+            await asyncio.to_thread(
+                self._catalog.record_batch_items, tenant_id, batch_id, [(old, new, None) for old, new in mapping.items()]
+            )
             done += len(mapping)
         await asyncio.to_thread(self._catalog.mark_stale, tenant_id, mailbox_id, [target])
         return {"done": done, "skipped_already_there": len(rows) - len(ids)}
@@ -340,11 +387,15 @@ class BatchService:
 
     async def undo_preview(self, args: dict[str, Any], context: ToolExecutionContext) -> ApprovalPreview:
         params = MailUndoInput.model_validate(args)
+        if params.batch_id.startswith("plan_") and self.plans is not None:
+            return await self.plans.undo_preview(params.batch_id, context)
         record = await self._batch(context, params.batch_id)
         items = await asyncio.to_thread(self._catalog.batch_items, context.tenant_id, params.batch_id)
         title = f"Undo {record['action']} of {len(items):,} messages"
         summary = [f"Reverses batch {params.batch_id}: {(record['report'] or {}).get('summary') or record['action']}."]
-        if record["action"] in MOVE_ACTIONS:
+        if record["action"] == "copy":
+            summary.append(f"Takes the {len(items):,} copies back out of {record['target']}; the originals stay.")
+        elif record["action"] in MOVE_ACTIONS:
             missing = sum(1 for i in items if not i["new_id"])
             summary.append(f"Puts {len(items) - missing:,} messages back where they were.")
             if missing:
@@ -370,14 +421,40 @@ class BatchService:
 
     async def undo(self, args: dict[str, Any], context: ToolExecutionContext) -> dict[str, Any]:
         params = MailUndoInput.model_validate(args)
-        tenant_id = context.tenant_id
-        mailbox_id = await self._mailbox_id(context)
+        if params.batch_id.startswith("plan_") and self.plans is not None:
+            return await self.plans.undo(params.batch_id, context)
         record = await self._batch(context, params.batch_id)
-        items = await asyncio.to_thread(self._catalog.batch_items, tenant_id, params.batch_id)
-        driver = await self._drivers.get_driver(tenant_id, mailbox_id)
+        return await self.undo_batch(context.tenant_id, await self._mailbox_id(context), record)
+
+    async def undo_batch(self, tenant_id: str, mailbox_id: str, record: dict[str, Any]) -> dict[str, Any]:
+        """Reverse one finished batch (already approved)."""
+        batch_id = record["id"]
+        items = await asyncio.to_thread(self._catalog.batch_items, tenant_id, batch_id)
+        driver = await self.driver(tenant_id, mailbox_id)
         restored = 0
         missing = 0
-        if record["action"] in MOVE_ACTIONS:
+        if record["action"] == "copy":
+            # A copy is taken back out of the folder: on Gmail by dropping the label (moving
+            # the copy to All Mail), elsewhere by moving the copy to Trash.
+            folders = await self._folders(tenant_id, mailbox_id, driver)
+            gmail = await _is_gmail(driver, mailbox_id)
+            away = folders.get("all_mail") if gmail else folders.get("trash")
+            copies = [item["new_id"] for item in items if item["new_id"]]
+            missing = len(items) - len(copies)
+            mapped = getattr(driver, "move_messages_mapped", None)
+            if away and copies:
+                for start in range(0, len(copies), CHUNK):
+                    chunk = copies[start : start + CHUNK]
+                    if mapped is not None:
+                        restored += len(await mapped(mailbox_id, chunk, away))
+                    else:
+                        for pid in chunk:
+                            await driver.move_message(mailbox_id, pid, away)
+                            restored += 1
+            else:
+                missing = len(items)
+            await asyncio.to_thread(self._catalog.mark_stale, tenant_id, mailbox_id, [record["target"]])
+        elif record["action"] in MOVE_ACTIONS:
             back: dict[str, list[str]] = {}
             for item in items:
                 if not item["new_id"]:
@@ -415,14 +492,24 @@ class BatchService:
             restored = len(items)
         report = dict(record["report"] or {})
         report["undone"] = {"restored": restored, "missing": missing}
-        await asyncio.to_thread(self._catalog.finish_batch, tenant_id, params.batch_id, status="undone", report=report)
-        return {"batch_id": params.batch_id, "restored": restored, "not_located": missing}
+        await asyncio.to_thread(self._catalog.finish_batch, tenant_id, batch_id, status="undone", report=report)
+        return {"batch_id": batch_id, "restored": restored, "not_located": missing}
 
     async def batches(self, args: dict[str, Any], context: ToolExecutionContext) -> dict[str, Any]:
         params = MailBatchesInput.model_validate(args)
         mailbox_id = await self._mailbox_id(context)
         rows = await asyncio.to_thread(self._catalog.list_batches, context.tenant_id, mailbox_id, limit=params.limit)
         return {"batches": rows}
+
+
+async def _is_gmail(driver: Any, mailbox_id: str) -> bool:
+    check = getattr(driver, "is_gmail", None)
+    if check is None:
+        return False
+    try:
+        return bool(await check(mailbox_id))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 async def register_batch_tools(
@@ -450,8 +537,8 @@ async def register_batch_tools(
                 id="builtin_mail_batch",
                 name="mail.batch",
                 description=(
-                    "Act on EVERY message in a selection (from mail.select) at once: move to a folder, "
-                    "archive, spam, mark_read, mark_unread, star, unstar, or unsubscribe (one RFC 8058 "
+                    "Act on EVERY message in a selection (from mail.select) at once: move or copy to a "
+                    "folder, archive, trash, spam, mark_read, mark_unread, star, unstar, or unsubscribe (one RFC 8058 "
                     "one-click request per sender; senders without one are reported, not guessed at). "
                     "The user approves one card showing the count, senders and destination. Returns a "
                     "batch_id; moves and flag changes can be reversed with mail.undo_batch, unsubscribes "
@@ -468,8 +555,9 @@ async def register_batch_tools(
                 id="builtin_mail_undo_batch",
                 name="mail.undo_batch",
                 description=(
-                    "Reverse a mail.batch: moved messages go back to the folder they came from, flags "
-                    "return to what they were. Not for unsubscribes. The user approves one card."
+                    "Reverse a mail.batch (moved messages go back to the folder they came from, copies "
+                    "are taken back out, flags return to what they were), or every batch of an applied "
+                    "plan given its plan_ id. Not for unsubscribes. The user approves one card."
                 ),
                 approval_preview=service.undo_preview,
                 **writes,

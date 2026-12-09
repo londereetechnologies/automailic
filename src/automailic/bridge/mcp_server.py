@@ -93,7 +93,13 @@ def server_instructions(url: str, scopes: set[str] | None = None) -> str:
             "select_mail saves a filter's matches as a selection; check its sample, then request_batch asks "
             "automailic to archive/move/spam/mark/unsubscribe them. A request is not an action: the operator "
             "approves or denies it in automailic, so say where (the chat it names) and confirm the outcome "
-            "with list_batches. Spam is for real junk only, never mail that is merely promotional."
+            "with list_batches. Spam is for real junk only, never mail that is merely promotional. "
+            "Never send old mail through a model: decide by sender, subject template (group_by subject), "
+            "date and read_share. combine_selections does union/intersect/minus. To file old mail the way "
+            "the automation program files new mail, plan_program replays the program from headers (zero "
+            "model calls) and sets aside what would need a model; build_plan lines up several batch steps. "
+            "request_apply_plan asks the operator to approve a whole plan on ONE card; request_undo with the "
+            "plan id reverses it."
         )
     return text
 
@@ -114,6 +120,17 @@ _FilterSince = Annotated[str | None, Field(description="On or after: ISO date, o
 _FilterUntil = Annotated[str | None, Field(description="Before: ISO date, or '1y' (older than a year).")]
 _FilterExSenders = Annotated[list[str] | None, Field(description="Leave out these senders (wildcards allowed).")]
 _FilterExDomains = Annotated[list[str] | None, Field(description="Leave out these domains.")]
+_FilterPatterns = Annotated[
+    list[str] | None, Field(description="Subject templates from group_by='subject' (numbers and dates as #).")
+]
+_FilterWithin = Annotated[str | None, Field(description="Only messages in this selection.")]
+_FilterMinMsgs = Annotated[
+    int | None, Field(ge=1, description="Only senders with at least this many messages matching the filter.")
+]
+_FilterMaxRead = Annotated[
+    float | None,
+    Field(ge=0.0, le=1.0, description="Only senders whose matching mail was opened at most this share (0 = never)."),
+]
 
 
 def neutralize(text: Any) -> str:
@@ -914,10 +931,13 @@ def build_server(
 
     async def mail_stats(
         group_by: Annotated[
-            Literal["sender", "domain", "list", "month", "year", "folder", "read", "unsubscribe"],
-            Field(description="How to group the counts."),
+            Literal["sender", "domain", "list", "subject", "month", "year", "folder", "read", "unsubscribe"],
+            Field(description="How to group the counts; subject groups by template (numbers and dates blanked)."),
         ] = "sender",
-        order_by: Annotated[Literal["count", "unread", "newest"], Field(description="Sort the groups by.")] = "count",
+        order_by: Annotated[
+            Literal["count", "unread", "newest", "least_read"],
+            Field(description="Sort the groups by; least_read puts groups the operator never opens first."),
+        ] = "count",
         limit: Annotated[int, Field(ge=1, le=200, description="How many groups to return.")] = 25,
         folders: _FilterFolders = None,
         unread: _FilterUnread = None,
@@ -930,10 +950,15 @@ def build_server(
         until: _FilterUntil = None,
         exclude_senders: _FilterExSenders = None,
         exclude_domains: _FilterExDomains = None,
+        subject_patterns: _FilterPatterns = None,
+        within_selection: _FilterWithin = None,
+        sender_min_messages: _FilterMinMsgs = None,
+        sender_max_read_share: _FilterMaxRead = None,
         mailbox_id: Annotated[str | None, Field(description="Default: your connected mailbox.")] = None,
     ) -> dict[str, Any]:
         """Count the operator's WHOLE mailbox (every message on the server, not only what automailic
-        ingested), grouped by sender, domain, list, month, year, folder, read state or unsubscribe header.
+        ingested), grouped by sender, domain, list, subject template, month, year, folder, read state or
+        unsubscribe header. Each group has read_share (the part the operator opened).
         Start here: totals, then the biggest groups. Report only numbers this returns. Read-only.
         status 'building' means the first scan of a folder is still running: ask again in a minute."""
         return await call(
@@ -943,6 +968,8 @@ def build_server(
                     folders=folders, unread=unread, senders=senders, domains=domains, subject_contains=subject_contains,
                     has_unsubscribe=has_unsubscribe, list_id_contains=list_id_contains, since=since, until=until,
                     exclude_senders=exclude_senders, exclude_domains=exclude_domains,
+                    subject_patterns=subject_patterns, within_selection=within_selection,
+                    sender_min_messages=sender_min_messages, sender_max_read_share=sender_max_read_share,
                 ),
             )
         ) or {}
@@ -960,6 +987,10 @@ def build_server(
         until: _FilterUntil = None,
         exclude_senders: _FilterExSenders = None,
         exclude_domains: _FilterExDomains = None,
+        subject_patterns: _FilterPatterns = None,
+        within_selection: _FilterWithin = None,
+        sender_min_messages: _FilterMinMsgs = None,
+        sender_max_read_share: _FilterMaxRead = None,
         preview: Annotated[int, Field(ge=0, le=50, description="How many of its messages to show.")] = 10,
         mailbox_id: Annotated[str | None, Field(description="Default: your connected mailbox.")] = None,
     ) -> dict[str, Any]:
@@ -973,6 +1004,8 @@ def build_server(
                     folders=folders, unread=unread, senders=senders, domains=domains, subject_contains=subject_contains,
                     has_unsubscribe=has_unsubscribe, list_id_contains=list_id_contains, since=since, until=until,
                     exclude_senders=exclude_senders, exclude_domains=exclude_domains,
+                    subject_patterns=subject_patterns, within_selection=within_selection,
+                    sender_min_messages=sender_min_messages, sender_max_read_share=sender_max_read_share,
                 ),
             )
         ) or {}
@@ -988,10 +1021,12 @@ def build_server(
     async def request_batch(
         selection_id: Annotated[str, Field(description="From select_mail.")],
         action: Annotated[
-            Literal["archive", "move", "spam", "mark_read", "mark_unread", "star", "unstar", "unsubscribe"],
+            Literal[
+                "archive", "move", "copy", "trash", "spam", "mark_read", "mark_unread", "star", "unstar", "unsubscribe"
+            ],
             Field(description="What to do to every message in the selection."),
         ],
-        folder: Annotated[str | None, Field(description="Target folder; required for move.")] = None,
+        folder: Annotated[str | None, Field(description="Target folder; required for move and copy.")] = None,
     ) -> dict[str, Any]:
         """ASK automailic to run a batch action on a selection. Nothing changes yet: automailic shows the
         operator an approval card (in the chat it names) and runs the batch only if they approve it
@@ -1001,11 +1036,69 @@ def build_server(
         return await call(client.triage_request_batch(selection_id, action, folder=folder)) or {}
 
     async def request_undo(
-        batch_id: Annotated[str, Field(description="From list_batches.")],
+        batch_id: Annotated[str, Field(description="A batch id from list_batches, or a plan id (plan_...).")],
     ) -> dict[str, Any]:
-        """ASK automailic to undo a finished batch (moves messages back or restores flags). Like
-        request_batch, it runs only after the operator approves it in automailic."""
+        """ASK automailic to undo a finished batch (moves messages back, takes copies out, restores
+        flags) or every batch of an applied plan. Like request_batch, it runs only after the operator
+        approves it in automailic."""
         return await call(client.triage_request_undo(batch_id)) or {}
+
+    async def combine_selections(
+        name: Annotated[str, Field(description="A short label for the new selection.")],
+        op: Annotated[
+            Literal["union", "intersect", "minus"],
+            Field(description="union: in any; intersect: in all; minus: in the first and none of the others."),
+        ],
+        selection_ids: Annotated[list[str], Field(min_length=2, description="Selections to combine.")],
+        mailbox_id: Annotated[str | None, Field(description="Default: your connected mailbox.")] = None,
+    ) -> dict[str, Any]:
+        """A new selection from existing ones, e.g. old mail minus family senders. Changes no mail."""
+        return await call(
+            client.triage_combine(name=name, op=op, selection_ids=selection_ids, mailbox_id=mailbox_id)
+        ) or {}
+
+    async def build_plan(
+        name: Annotated[str, Field(description="A short label for the plan.")],
+        entries: Annotated[
+            list[dict[str, Any]],
+            Field(description="Batch steps in order: {selection_id, action, folder?} (actions as in request_batch)."),
+        ],
+        mailbox_id: Annotated[str | None, Field(description="Default: your connected mailbox.")] = None,
+    ) -> dict[str, Any]:
+        """Line up several batch steps (e.g. copy A to Receipts, archive A, unsubscribe B) that the
+        operator approves ONCE via request_apply_plan. Checks selections and folders now. Changes no mail."""
+        return await call(client.triage_plan(name=name, entries=entries, mailbox_id=mailbox_id)) or {}
+
+    async def plan_program(
+        selection_id: Annotated[str, Field(description="The old mail to run the program over (from select_mail).")],
+        steps: Annotated[
+            list[str] | None, Field(description="Only these program steps, by name (default: all).")
+        ] = None,
+        name: Annotated[str | None, Field(description="A name for the plan.")] = None,
+        mailbox_id: Annotated[str | None, Field(description="Default: your connected mailbox.")] = None,
+    ) -> dict[str, Any]:
+        """Replay automailic's automation program over OLD mail from headers alone (zero model calls)
+        and plan what its steps would do (move, copy, later). Messages that would reach a classify step
+        or need more than sender/subject/date/folder are set aside as selections and left alone; study
+        them with mail_stats(within_selection=...). Returns buckets and a plan_id. Changes no mail."""
+        return await call(
+            client.triage_plan_program(selection_id, steps=steps, name=name, mailbox_id=mailbox_id)
+        ) or {}
+
+    async def list_plans(
+        plan_id: Annotated[str | None, Field(description="Show this plan in full.")] = None,
+        limit: Annotated[int, Field(ge=1, le=50)] = 10,
+        mailbox_id: Annotated[str | None, Field(description="Default: your connected mailbox.")] = None,
+    ) -> dict[str, Any]:
+        """Recent plans (draft, running, done, failed, undone), or one plan's steps and outcome. Read-only."""
+        return await call(client.triage_plans(plan_id=plan_id, mailbox_id=mailbox_id, limit=limit)) or {}
+
+    async def request_apply_plan(
+        plan_id: Annotated[str, Field(description="From build_plan or plan_program.")],
+    ) -> dict[str, Any]:
+        """ASK automailic to carry out a plan. The operator approves ONE card listing every step (in the
+        chat it names); nothing runs until then. Check list_plans for the outcome."""
+        return await call(client.triage_request_apply(plan_id)) or {}
 
     async def list_batches(
         limit: Annotated[int, Field(ge=1, le=50)] = 10,
@@ -1055,8 +1148,13 @@ def build_server(
             (select_mail, additive, "Select mail for a batch"),
             (get_selection, read_only, "Page through a selection"),
             (request_batch, additive, "Request a batch action (owner approves)"),
-            (request_undo, additive, "Request undo of a batch (owner approves)"),
+            (request_undo, additive, "Request undo of a batch or plan (owner approves)"),
             (list_batches, read_only, "List batches"),
+            (combine_selections, additive, "Combine selections"),
+            (build_plan, additive, "Build a plan of batch steps"),
+            (plan_program, additive, "Plan the automation program over old mail"),
+            (list_plans, read_only, "List plans"),
+            (request_apply_plan, additive, "Request a plan run (owner approves once)"),
         ]
     for fn, annotations, title in tools:
         server.add_tool(fn, name=fn.__name__, title=title, annotations=annotations, structured_output=False)
