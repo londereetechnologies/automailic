@@ -511,6 +511,14 @@ class BridgeClient:
         body = {"name": name, "op": op, "selection_ids": selection_ids, "preview": preview, "mailbox_id": mailbox_id}
         return await self._json("POST", "/api/bridge/triage/combine", json_body=_drop_none(body))
 
+    async def triage_folders(self, *, mailbox_id: str | None = None) -> dict[str, Any]:
+        return await self._json("GET", "/api/bridge/triage/folders", params=_drop_none({"mailbox_id": mailbox_id}))
+
+    async def triage_create_folder(self, name: str, *, mailbox_id: str | None = None) -> dict[str, Any]:
+        """Create an empty folder (no approval: it moves no mail)."""
+        body = _drop_none({"name": name, "mailbox_id": mailbox_id})
+        return await self._json("POST", "/api/bridge/triage/folders", json_body=body, timeout=60.0)
+
     async def triage_plan(
         self, *, name: str, entries: list[dict[str, Any]], mailbox_id: str | None = None
     ) -> dict[str, Any]:

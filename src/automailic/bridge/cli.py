@@ -971,6 +971,27 @@ def triage_combine(
     _print_rows(data.get("rows") or [])
 
 
+@triage_app.command("folders")
+def triage_folders(
+    create: str | None = typer.Option(None, "--create", help="Create this folder first (moves no mail, needs no approval)."),
+    mailbox: str | None = _MAILBOX_OPT,
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """List the mailbox's folders, or create one with --create."""
+    if create:
+        made = _client_run(url, token, lambda client: client.triage_create_folder(create, mailbox_id=mailbox)) or {}
+        if not as_json:
+            typer.echo(f"{'Created' if made.get('created') else 'Already there'}: {made.get('name')}")
+    data = _client_run(url, token, lambda client: client.triage_folders(mailbox_id=mailbox)) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    for folder in data.get("folders") or []:
+        typer.echo(f"  {folder}")
+
+
 def _parse_step(text: str) -> dict[str, Any]:
     parts = text.split(":", 2)
     if len(parts) < 2:

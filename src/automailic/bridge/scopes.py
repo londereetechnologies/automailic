@@ -227,6 +227,9 @@ _APP_ROUTE_RULES: tuple[_RouteRule, ...] = (
     _rule("POST", r"^/api/bridge/triage/batch$", (SCOPE_MAIL_TRIAGE,), "plain"),
     _rule("POST", r"^/api/bridge/triage/undo$", (SCOPE_MAIL_TRIAGE,), "plain"),
     _rule("POST", r"^/api/bridge/triage/combine$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    # Folders: listing reads; creating one adds an empty folder (no approval, as in the app).
+    _rule("GET", r"^/api/bridge/triage/folders$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/folders$", (SCOPE_MAIL_TRIAGE,), "plain"),
     _rule("POST", r"^/api/bridge/triage/plan$", (SCOPE_MAIL_TRIAGE,), "plain"),
     _rule("POST", r"^/api/bridge/triage/plan-program$", (SCOPE_MAIL_TRIAGE,), "plain"),
     _rule("GET", r"^/api/bridge/triage/plans$", (SCOPE_MAIL_TRIAGE,), "plain"),

@@ -1057,6 +1057,20 @@ def build_server(
             client.triage_combine(name=name, op=op, selection_ids=selection_ids, mailbox_id=mailbox_id)
         ) or {}
 
+    async def mail_folders(
+        create: Annotated[
+            str | None, Field(description="Create this folder first. Moves no mail and needs no approval.")
+        ] = None,
+        mailbox_id: Annotated[str | None, Field(description="Default: your connected mailbox.")] = None,
+    ) -> dict[str, Any]:
+        """List the mailbox's folders (the names batches, plans and program steps use), or create an
+        empty one with `create` so a plan or program step can file mail into it."""
+        made = None
+        if create:
+            made = await call(client.triage_create_folder(create, mailbox_id=mailbox_id)) or {}
+        listing = await call(client.triage_folders(mailbox_id=mailbox_id)) or {}
+        return {**listing, **({"created": made} if made is not None else {})}
+
     async def build_plan(
         name: Annotated[str, Field(description="A short label for the plan.")],
         entries: Annotated[
@@ -1151,6 +1165,7 @@ def build_server(
             (request_undo, additive, "Request undo of a batch or plan (owner approves)"),
             (list_batches, read_only, "List batches"),
             (combine_selections, additive, "Combine selections"),
+            (mail_folders, additive, "List or create mail folders"),
             (build_plan, additive, "Build a plan of batch steps"),
             (plan_program, additive, "Plan the automation program over old mail"),
             (list_plans, read_only, "List plans"),

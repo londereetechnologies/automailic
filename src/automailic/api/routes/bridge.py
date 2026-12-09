@@ -124,6 +124,11 @@ class BridgeTriageCombineRequest(_BridgeModel):
     preview: int = Field(default=5, ge=0, le=50)
 
 
+class BridgeTriageFolderRequest(_BridgeModel):
+    mailbox_id: str | None = None
+    name: str = Field(min_length=1, max_length=200)
+
+
 class BridgeTriagePlanEntry(_BridgeModel):
     selection_id: str
     action: BatchAction
@@ -1400,6 +1405,41 @@ def register(app, deps):
             return await coro
         except ToolValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    async def _triage_driver(request: Request, resolved_tenant_id: str, mailbox_id: str | None) -> tuple[Any, str]:
+        from automailic.mail_catalog import bulk_driver  # noqa: PLC0415
+
+        resolved_mailbox = await _triage_mailbox(request, resolved_tenant_id, mailbox_id)
+        driver = await bulk_driver(deps.get_runtime(request).driver_manager, resolved_tenant_id, resolved_mailbox)
+        return driver, resolved_mailbox
+
+    @app.get("/api/bridge/triage/folders")
+    async def bridge_triage_folders(
+        request: Request,
+        mailbox_id: str | None = None,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """The mailbox's folders, as batches and program steps name them."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        driver, resolved_mailbox = await _triage_driver(request, resolved_tenant_id, mailbox_id)
+        return {"mailbox_id": resolved_mailbox, "folders": list(await driver.list_folders(resolved_mailbox))}
+
+    @app.post("/api/bridge/triage/folders")
+    async def bridge_triage_create_folder(
+        payload: BridgeTriageFolderRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """Create an empty folder, so a batch, plan or program step can move mail into it.
+        Like the app's email.create_folder, this needs no approval: it moves no mail."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        driver, resolved_mailbox = await _triage_driver(request, resolved_tenant_id, payload.mailbox_id)
+        name = payload.name.strip()
+        existing = list(await driver.list_folders(resolved_mailbox))
+        if name in existing:
+            return {"mailbox_id": resolved_mailbox, "name": name, "created": False}
+        folder_id = await driver.create_folder(resolved_mailbox, name, None)
+        return {"mailbox_id": resolved_mailbox, "name": name, "folder_id": folder_id, "created": True}
 
     @app.post("/api/bridge/triage/combine")
     async def bridge_triage_combine(

@@ -82,6 +82,8 @@ def test_triage_scope_is_opt_in_and_route_gated() -> None:
         ("POST", "/api/bridge/triage/batch"),
         ("POST", "/api/bridge/triage/undo"),
         ("POST", "/api/bridge/triage/combine"),
+        ("GET", "/api/bridge/triage/folders"),
+        ("POST", "/api/bridge/triage/folders"),
         ("POST", "/api/bridge/triage/plan"),
         ("POST", "/api/bridge/triage/plan-program"),
         ("GET", "/api/bridge/triage/plans"),
@@ -240,6 +242,21 @@ def test_a_batch_request_becomes_an_approval_card_and_runs_only_once_approved(tm
         assert all(fake_driver.flags_by_id[f"INBOX:{uid}"]["read"] for uid in (1, 2, 3))
         batches = client.get("/api/bridge/triage/batches", headers=bearer(token)).json()["batches"]
         assert len(batches) == 1 and batches[0]["action"] == "mark_read" and batches[0]["status"] == "done"
+
+
+def test_folders_are_listed_and_created_over_the_bridge_without_a_card(tmp_path) -> None:
+    runtime = _seed(tmp_path, model_runner=RecordingRunner("unused"))
+    fake_driver = _FAKE_DRIVERS[id(runtime)]
+    _app, token = register_app(runtime, scopes=TRIAGE)
+    with _client(runtime) as client:
+        listed = client.get("/api/bridge/triage/folders", headers=bearer(token)).json()
+        assert "INBOX" in listed["folders"] and "Job Search" not in listed["folders"]
+        made = client.post("/api/bridge/triage/folders", json={"name": "Job Search"}, headers=bearer(token)).json()
+        assert made["created"] is True and fake_driver.created_folders == ["Job Search"]
+        again = client.post("/api/bridge/triage/folders", json={"name": "Job Search"}, headers=bearer(token)).json()
+        assert again["created"] is False and fake_driver.created_folders == ["Job Search"]
+        _app2, plain = register_app(runtime, scopes=["mail:search"])
+        assert client.post("/api/bridge/triage/folders", json={"name": "X"}, headers=bearer(plain)).status_code == 403
 
 
 def test_plans_over_the_bridge_are_built_read_only_and_applied_on_one_card(tmp_path) -> None:
