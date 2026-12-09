@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import asyncio
 import logging
 
@@ -14,7 +16,8 @@ from collections.abc import Awaitable, Callable
 from automailic.conversation_manager.models import WakeTrigger
 
 # (tenant_id, mailbox_id, provider_message_id, folder) -> None; raises on failure.
-RouteFn = Callable[[str, str, str, str], Awaitable[None]]
+# (tenant_id, mailbox_id, provider_message_id, folder) -> the message's new id, when known.
+RouteFn = Callable[[str, str, str, str], Awaitable["str | None"]]
 # (tenant_id, prompt) -> MessageDigest; see message_digest.py.
 SummarizeFn = Callable[[str, str], Awaitable[MessageDigest]]
 # Model calls for summaries in flight at once, across every mailbox.
@@ -45,6 +48,10 @@ class ConversationManagerBase:
         # bootstrap (it needs the mailbox drivers); None leaves the move to the next
         # agent run, as before.
         self._route: "RouteFn | None" = None
+        # A program's `copy:` (same shape as RouteFn: copies, leaves the original) and
+        # `later:` (automailic.delayed_actions.DelayedActionService). Set at bootstrap.
+        self._copy: "RouteFn | None" = None
+        self._delayed_actions: Any = None
         # Writes a message's summary + brief with a model after ingest ("smart"
         # ingestion, message_digest.py). None leaves only the snippet ("dumb" ingestion).
         self._summarize: "SummarizeFn | None" = None
@@ -60,6 +67,12 @@ class ConversationManagerBase:
 
     def set_router(self, route: "RouteFn | None") -> None:
         self._route = route
+
+    def set_copier(self, copy: "RouteFn | None") -> None:
+        self._copy = copy
+
+    def set_delayed_actions(self, service: Any) -> None:
+        self._delayed_actions = service
 
     def set_summarizer(self, summarize: "SummarizeFn | None") -> None:
         self._summarize = summarize

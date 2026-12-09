@@ -534,6 +534,11 @@ class RuleEffects(RulesModel):
     classify: list[ClassifySpec] = Field(default_factory=list)
     force_tool: dict[str, Any] | None = None
     route: RoutingPolicy | None = None
+    # Put a copy of the message in these folders as it arrives; it stays where it is too.
+    copy_to: list[str] = Field(default_factory=list)
+    # Mail actions to carry out on this message after a wait: [{after: seconds, do: [...]}].
+    # The program language's `later:`; see automailic/delayed_actions.py.
+    later: list[dict[str, Any]] = Field(default_factory=list)
     notify: list[dict[str, Any]] = Field(default_factory=list)
     set_label: list[str] = Field(default_factory=list)
     set_priority: str | None = None
@@ -586,6 +591,8 @@ class RuleEffects(RulesModel):
 
 
 LIST_EFFECT_FIELDS: tuple[str, ...] = (
+    "copy_to",
+    "later",
     "enable_tools",
     "disable_tools",
     "auto_approve_tools",

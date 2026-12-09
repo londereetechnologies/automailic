@@ -32,6 +32,16 @@ CONDITIONS  (a list means "any of"; text ignores case; /.../ is a regex; * is a 
 ACTIONS  (carried out as the message arrives, in order, except where noted)
   - move: <folder>       a real name from email.list_folders, nested ones by path (Inbox/IP);
                          later steps see the new folder
+  - copy: <folder>       put a copy in this folder too; the message also stays where it is
+  - later: {after: 4h, do: [actions]}
+                         wait (30m, 4h, 2d; up to 90d), then do these to the message, in order:
+                         copy: <folder>, mark_read, mark_unread, and last at most one of
+                         move: <folder> | archive | delete (to Trash, every copy on Gmail) |
+                         remove (take it out of the folder it is in; copies elsewhere stay).
+                         Skipped if the message has already left that folder (the user moved it).
+                         e.g. keep alerts in the Inbox for 4h and in Alerts for good:
+                           - copy: Alerts
+                           - later: {after: 4h, do: [remove]}
   - label: [a, b]        later steps see the labels
   - classify: {name, classes: {tag: what it means}}
                          ONE model call per message that reaches it; tags visible to steps BELOW.

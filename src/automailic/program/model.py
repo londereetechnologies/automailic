@@ -8,6 +8,8 @@ activation) render as readable steps.
 
 from __future__ import annotations
 
+import re
+
 import difflib
 from typing import Any
 
@@ -31,6 +33,8 @@ FILE_FORMAT_VERSION = 3
 # The verbs a step may use, in the order the renderer writes them.
 ACTION_KEYS: tuple[str, ...] = (
     "move",
+    "copy",
+    "later",
     "forward",
     "label",
     "classify",
@@ -307,6 +311,84 @@ def _classify_spec(value: Any, *, line: int | None) -> dict[str, Any]:
         raise ProgramError(friendly_validation_error(exc, prefix="classify."), line=line) from exc
 
 
+_DURATION_RE = re.compile(r"^\s*(\d+)\s*(s|sec|m|min|h|hr|hours?|d|days?)?\s*$", re.IGNORECASE)
+_DURATION_UNITS = {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600, "hr": 3600, "hour": 3600, "hours": 3600, "d": 86400, "day": 86400, "days": 86400}
+
+
+def parse_duration(value: Any) -> int | None:
+    """'30m', '4h', '2d', '90s' or a bare number of minutes -> seconds (None if unreadable)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value * 60
+    match = _DURATION_RE.match(str(value))
+    if match is None:
+        return None
+    unit = (match.group(2) or "m").lower()
+    return int(match.group(1)) * _DURATION_UNITS[unit]
+
+
+def format_duration(seconds: int) -> str:
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+#: What a `later:` may do to the message once the wait is over. The last four take it out of
+#: the folder it is in, so at most one of them, and it comes last.
+LATER_ACTIONS: tuple[str, ...] = ("copy", "mark_read", "mark_unread", "move", "archive", "remove", "delete")
+_LATER_TERMINAL = frozenset({"move", "archive", "remove", "delete"})
+MAX_LATER_SECONDS = 90 * 24 * 3600
+
+
+def _later_spec(value: Any, *, line: int | None) -> dict[str, Any]:
+    """``{after: 4h, do: [remove]}`` -> ``{"after": 14400, "do": ["remove"]}``."""
+    hint = "later needs {after: <wait>, do: [actions]}, e.g. '- later: {after: 4h, do: [remove]}'"
+    if not isinstance(value, dict):
+        raise ProgramError(hint, line=line)
+    unknown = set(value) - {"after", "do"}
+    if unknown:
+        raise ProgramError(f"later takes only 'after' and 'do' (got {sorted(unknown)}). {hint}", line=line)
+    seconds = parse_duration(value.get("after"))
+    if seconds is None:
+        raise ProgramError(f"later.after must be a wait like 30m, 4h or 2d. {hint}", line=line)
+    if not 60 <= seconds <= MAX_LATER_SECONDS:
+        raise ProgramError("later.after must be between 1m and 90d", line=line)
+    raw = value.get("do")
+    if isinstance(raw, (str, dict)):
+        raw = [raw]
+    if not isinstance(raw, list) or not raw:
+        raise ProgramError(f"later.do must list at least one action. {hint}", line=line)
+    steps: list[Any] = []
+    for index, item in enumerate(raw):
+        if isinstance(item, str):
+            verb, arg = item.strip().lower(), None
+        elif isinstance(item, dict) and len(item) == 1:
+            verb, arg = next(iter(item.items()))
+            verb = str(verb).strip().lower()
+        else:
+            raise ProgramError(f"each later.do action is one verb (got {item!r})", line=line)
+        if verb not in LATER_ACTIONS:
+            raise ProgramError(
+                f"later can't '{verb}'.{_did_you_mean(verb, list(LATER_ACTIONS))} It can: {', '.join(LATER_ACTIONS)}",
+                line=line,
+            )
+        if verb in ("move", "copy"):
+            if not isinstance(arg, str) or not arg.strip():
+                raise ProgramError(f"later {verb} needs a folder, e.g. '{verb}: Archive'", line=line)
+            steps.append({verb: arg.strip()})
+        else:
+            if arg not in (None, True):
+                raise ProgramError(f"later '{verb}' takes no value; write '- {verb}'", line=line)
+            steps.append(verb)
+        if verb in _LATER_TERMINAL and index != len(raw) - 1:
+            raise ProgramError(
+                f"'{verb}' takes the message out of its folder, so it must be the last later action", line=line
+            )
+    return {"after": seconds, "do": steps}
+
+
 def actions_to_effects(actions: Any, *, line: int | None = None, strict: bool = True) -> RuleEffects:
     """Compile a ``do:`` list into one ``RuleEffects``.
 
@@ -347,6 +429,13 @@ def actions_to_effects(actions: Any, *, line: int | None = None, strict: bool = 
             if data.get("route") is not None:
                 raise ProgramError("a step may move or forward once", line=line)
             data["route"] = RoutingPolicy(action=RoutingAction.MOVE_TO_FOLDER, folder=value.strip())
+        elif verb == "copy":
+            folders = _as_list(value) if value is not True else []
+            if not folders or not all(isinstance(f, str) and f.strip() for f in folders):
+                raise ProgramError("copy needs a folder name, e.g. '- copy: Alerts'", line=line)
+            data["copy_to"] = [*data.get("copy_to", []), *(f.strip() for f in folders)]
+        elif verb == "later":
+            data["later"] = [*data.get("later", []), _later_spec(value, line=line)]
         elif verb == "forward":
             targets = _as_list(value)
             if not targets or value is True:
@@ -412,6 +501,8 @@ def actions_to_effects(actions: Any, *, line: int | None = None, strict: bool = 
 def _verb_for(effect: str) -> str:
     return {
         "route": "move / forward",
+        "copy_to": "copy",
+        "later": "later",
         "set_label": "label",
         "classify": "classify",
         "force_tool": "run",
@@ -486,6 +577,10 @@ def effects_to_actions(effects: RuleEffects) -> list[Any]:
             actions.append({"forward": list(route.targets) if len(route.targets) > 1 else route.targets[0]})
         elif route.action in (RoutingAction.APPLY_LABEL, RoutingAction.TAG):
             actions.append({"label": list(route.labels)})
+    if effects.copy_to:
+        actions.append({"copy": effects.copy_to[0] if len(effects.copy_to) == 1 else list(effects.copy_to)})
+    for entry in effects.later:
+        actions.append({"later": {"after": format_duration(int(entry["after"])), "do": list(entry["do"])}})
     if effects.set_label:
         actions.append({"label": list(effects.set_label)})
     for spec in effects.classify:

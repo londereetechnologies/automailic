@@ -101,6 +101,7 @@ class RuntimeServices:
     # Whole-mailbox header catalog (mail_catalog.py): every message's sender, subject, date,
     # read state and list headers, for questions the ingested store can't answer.
     mail_catalog_service: Any | None = None
+    delayed_action_service: Any | None = None
     # The AgentRuntimeConfig the runtime was built with, kept so refresh_agent_runtime
     # rebuilds the agent with the same limits instead of silently reverting to defaults.
     agent_runtime_config: AgentRuntimeConfig | None = None
@@ -142,6 +143,13 @@ def build_runtime_services(
     active_driver_manager.set_message_ref_recovery(MessageRefRecovery(async_persistence))
     # A program's `move:` happens as the message arrives, through the mailbox's driver.
     conversation_manager.set_router(_program_router(active_driver_manager))
+    conversation_manager.set_copier(_program_copier(active_driver_manager))
+    from automailic.delayed_actions import DelayedActionService, DelayedActionStore, delayed_actions_path_for
+
+    delayed_action_service = DelayedActionService(
+        DelayedActionStore(delayed_actions_path_for(persistence)), active_driver_manager
+    )
+    conversation_manager.set_delayed_actions(delayed_action_service)
     tool_registry.set_readiness_provider(
         build_tool_readiness(async_persistence, active_driver_manager)
     )
@@ -243,6 +251,7 @@ def build_runtime_services(
         agent_runtime_config=agent_runtime_config,
         decision_breaker=decision_breaker,
         mail_catalog_service=_build_mail_catalog_service(persistence, active_driver_manager),
+        delayed_action_service=delayed_action_service,
     )
 
 
@@ -549,13 +558,33 @@ def _program_router(driver_manager: Any) -> Any:
     """Adapt the driver manager to the conversation manager's router: move one message
     to a folder (by name; drivers resolve names) at the provider."""
 
-    async def route(tenant_id: str, mailbox_id: str, provider_message_id: str, folder: str) -> None:
+    async def route(tenant_id: str, mailbox_id: str, provider_message_id: str, folder: str) -> str | None:
         driver = await driver_manager.get_driver(tenant_id, mailbox_id)
+        mapped = getattr(driver, "move_messages_mapped", None)
+        if mapped is not None:  # says where the message went, so a `later:` can follow it
+            result = mapped(mailbox_id, [provider_message_id], folder)
+            mapping = await result if inspect.isawaitable(result) else result
+            return (mapping or {}).get(provider_message_id)
         result = driver.move_message(mailbox_id, provider_message_id, folder)
         if inspect.isawaitable(result):
             await result
+        return None
 
     return route
+
+
+def _program_copier(driver_manager: Any) -> Any:
+    """A program's `copy:`: put a copy of one message in a folder at the provider."""
+
+    async def copy(tenant_id: str, mailbox_id: str, provider_message_id: str, folder: str) -> str | None:
+        driver = await driver_manager.get_driver(tenant_id, mailbox_id)
+        method = getattr(driver, "copy_message", None)
+        if method is None:
+            raise RuntimeError("this mailbox can't copy messages")
+        result = method(mailbox_id, provider_message_id, folder)
+        return await result if inspect.isawaitable(result) else result
+
+    return copy
 
 
 def _program_classifier(model_runner: Any, persistence: Any, breaker: Any = None) -> "ClassifyFn":
@@ -653,6 +682,12 @@ async def bootstrap_tenant(runtime: RuntimeServices, tenant_id: str) -> None:
             tenant_id,
             BatchService(runtime.mail_catalog_service, runtime.driver_manager, runtime.email_tool_service),
             persist=False,
+        )
+    if runtime.delayed_action_service is not None:
+        from automailic.delayed_actions import register_delayed_action_tools  # noqa: PLC0415
+
+        await register_delayed_action_tools(
+            runtime.tool_registry, tenant_id, runtime.delayed_action_service, runtime.email_tool_service, persist=False
         )
     if runtime.backup_coordinator is not None:
         await register_backup_tools(runtime.tool_registry, tenant_id, runtime.backup_coordinator, persist=False)

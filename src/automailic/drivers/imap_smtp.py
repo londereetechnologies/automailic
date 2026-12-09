@@ -502,6 +502,70 @@ class ImapSmtpDriver(EmailDriver):
         typ, data = self._imap_client.expunge()
         self._ensure_imap_ok(typ, data)
 
+    def copy_message(self, mailbox_id: str, provider_message_id: str, target_folder: str) -> str | None:
+        """Put a copy of the message in ``target_folder`` and leave the original where it is.
+        On Gmail that adds the folder's label to the same message. Returns the copy's id when
+        the server says it (COPYUID), else None."""
+        self._ensure_mailbox(mailbox_id)
+        folder_name, uid = self._parse_provider_message_id(provider_message_id)
+        if folder_name == target_folder:
+            return provider_message_id
+        self._select_folder(folder_name)
+        self._drain_response("COPYUID")
+        typ, data = self._imap_client.uid("COPY", uid, _mailbox_arg(target_folder))
+        self._ensure_imap_ok(typ, data)
+        new_uid = _copyuid_mapping([*_bytes_items(data), *self._drain_response("COPYUID")]).get(int(uid))
+        return self._provider_message_id(target_folder, str(new_uid)) if new_uid is not None else None
+
+    def has_message(self, mailbox_id: str, provider_message_id: str) -> bool:
+        """Whether the message is still at this id (in this folder)."""
+        try:
+            return provider_message_id in self.get_flags_bulk(mailbox_id, [provider_message_id])
+        except EmailNotFoundError:
+            return False
+
+    def remove_from_folder(self, mailbox_id: str, provider_message_id: str) -> str:
+        """Take the message out of the folder it is in and keep it everywhere else.
+
+        Gmail: the message moves to All Mail, which removes only this folder's label (Inbox
+        or any other); its other labels stay. Moving it to Trash would remove all of them.
+        Elsewhere every folder holds its own copy: when another folder holds a copy of it
+        (same Message-ID), this one goes to Trash; when none does, it is archived instead,
+        so ``remove`` never makes a message disappear. Returns ``archived`` or ``deleted``.
+        """
+        self._ensure_mailbox(mailbox_id)
+        if self._is_gmail():
+            target = self.special_folders(mailbox_id).get("all_mail") or self._config.archive_folder
+            self.move_message(mailbox_id, provider_message_id, target)
+            return "archived"
+        if self._copied_elsewhere(mailbox_id, provider_message_id):
+            self.delete_message(mailbox_id, provider_message_id)
+            return "deleted"
+        self.archive_message(mailbox_id, provider_message_id)
+        return "archived"
+
+    def _copied_elsewhere(self, mailbox_id: str, provider_message_id: str) -> bool:
+        folder_name, uid = self._parse_provider_message_id(provider_message_id)
+        self._select_folder(folder_name)
+        typ, data = self._imap_client.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+        self._ensure_imap_ok(typ, data)
+        raw = b"".join(part[1] for part in data or [] if isinstance(part, tuple) and len(part) > 1)
+        value = (BytesHeaderParser().parsebytes(raw).get("Message-ID") or "").strip()
+        if not value:
+            return False
+        value = " ".join(value.split()).strip("<>")
+        skip = {folder_name, self._config.trash_folder, *(v for v in self.special_folders(mailbox_id).values() if v)}
+        for name in self.list_folders(mailbox_id):
+            if not name or name in skip:
+                continue
+            try:
+                self._select_folder(name)
+                if self._search_uids(f"HEADER Message-ID {_imap_quote(f'<{value}>')}"):
+                    return True
+            except EmailDriverError:  # e.g. a \Noselect folder holds no copy
+                continue
+        return False
+
     def folder_uid_state(self, mailbox_id: str, folder: str | None = None) -> dict[str, Any]:
         """The folder's UIDVALIDITY and every message's ``[uid, read]``: the cheap pass of an
         incremental catalog refresh (flags only, no headers), so a refresh fetches headers
