@@ -5,6 +5,9 @@
 * ``automailic bridge whoami|tasks|files|send|show|search|status`` — app-client commands over HTTP
   with the app token (the fallback for a Claude Code session without MCP: it can run these
   through Bash). ``search`` needs ``mail:search`` and ``status`` needs ``admin:read``.
+* ``automailic triage stats|select|selection|batch|undo|batches`` — whole-mailbox triage over HTTP
+  with the app token (``mail:triage``). ``batch`` and ``undo`` only REQUEST: the owner approves
+  each in automailic before anything changes.
 * ``automailic mcp-serve`` — the stdio MCP server Claude Code launches.
 
 Registered on the main Typer app by :func:`register_cli` (one additive line in ``automailic.cli``).
@@ -30,6 +33,7 @@ from automailic.bridge.scopes import (
     SCOPE_ADMIN_READ,
     SCOPE_APPROVALS_DECIDE,
     SCOPE_MAIL_SEARCH,
+    SCOPE_MAIL_TRIAGE,
 )
 
 apps_app = typer.Typer(help="Register external apps (e.g. a local Claude Code) that may talk to automailic.")
@@ -38,12 +42,19 @@ tasks_app = typer.Typer(help="Delegated tasks, as the registered app.")
 files_app = typer.Typer(help="Conversation files, as the registered app.")
 bridge_app.add_typer(tasks_app, name="tasks")
 bridge_app.add_typer(files_app, name="files")
+triage_app = typer.Typer(
+    help=(
+        "Whole-mailbox triage as the registered app (needs mail:triage): count, select, and REQUEST "
+        "batch actions that run only after you approve them in automailic."
+    )
+)
 
 
 def register_cli(app: typer.Typer) -> None:
     """Attach ``apps``, ``bridge`` and ``mcp-serve`` to the main ``automailic`` CLI."""
     app.add_typer(apps_app, name="apps")
     app.add_typer(bridge_app, name="bridge")
+    app.add_typer(triage_app, name="triage")
     app.command("mcp-serve")(mcp_serve)
 
 
@@ -126,6 +137,11 @@ def apps_register(
     allow_admin_read: bool = typer.Option(
         False, "--allow-admin-read", help="Also grant admin:read: read health, setup and automation (off by default)."
     ),
+    allow_triage: bool = typer.Option(
+        False,
+        "--allow-triage",
+        help="Also grant mail:triage: count and select the whole mailbox and request batch actions you approve (off by default).",
+    ),
     spawn: bool = typer.Option(True, "--spawn/--no-spawn", help="Allow automailic to launch it headless for spawn-mode tasks."),
     permission_mode: str | None = typer.Option(None, "--permission-mode", help="Spawned worker permission mode (default acceptEdits)."),
     allow_tool: list[str] = typer.Option(
@@ -146,6 +162,7 @@ def apps_register(
         (allow_approvals, SCOPE_APPROVALS_DECIDE),
         (allow_search, SCOPE_MAIL_SEARCH),
         (allow_admin_read, SCOPE_ADMIN_READ),
+        (allow_triage, SCOPE_MAIL_TRIAGE),
     ):
         if flag and extra not in scopes:
             scopes.append(extra)
@@ -646,3 +663,256 @@ def mcp_serve(
     from automailic.bridge.mcp_server import run_stdio_server  # noqa: PLC0415 - heavy import only here
 
     run_stdio_server(url, channel=channel)
+
+
+# ---------------------------------------------------------------------------------------------
+# Whole-mailbox triage (mail:triage), as the registered app
+# ---------------------------------------------------------------------------------------------
+
+_FOLDER_OPT = typer.Option(None, "--folder", help="Folder to cover (repeatable; default INBOX).")
+_READ_OPT = typer.Option(None, "--unread/--read", help="Only unread (--unread) or only read (--read) mail.")
+_SENDER_OPT = typer.Option(None, "--sender", help="Only this sender; '*' wildcards, e.g. '*@news.example.com' (repeatable).")
+_DOMAIN_OPT = typer.Option(None, "--domain", help="Only this sender domain, subdomains included (repeatable).")
+_SUBJECT_OPT = typer.Option(None, "--subject", help="Subject contains this (repeatable: any of them).")
+_UNSUB_OPT = typer.Option(None, "--has-unsubscribe/--no-unsubscribe", help="Only mail with (or without) List-Unsubscribe.")
+_LIST_OPT = typer.Option(None, "--list-id", help="List-Id header contains this.")
+_SINCE_OPT = typer.Option(None, "--since", help="On or after: ISO date, or 90d / 6m / 1y.")
+_UNTIL_OPT = typer.Option(None, "--until", help="Before: ISO date, or 1y (older than a year).")
+_EX_SENDER_OPT = typer.Option(None, "--exclude-sender", help="Leave out this sender (repeatable).")
+_EX_DOMAIN_OPT = typer.Option(None, "--exclude-domain", help="Leave out this domain (repeatable).")
+_MAILBOX_OPT = typer.Option(None, "--mailbox", help="Mailbox id (default: your connected mailbox).")
+
+
+def _triage_filters(
+    folder: list[str] | None,
+    unread: bool | None,
+    sender: list[str] | None,
+    domain: list[str] | None,
+    subject: list[str] | None,
+    has_unsubscribe: bool | None,
+    list_id: str | None,
+    since: str | None,
+    until: str | None,
+    exclude_sender: list[str] | None,
+    exclude_domain: list[str] | None,
+) -> dict[str, Any]:
+    values = {
+        "folders": folder or None,
+        "unread": unread,
+        "senders": sender or None,
+        "domains": domain or None,
+        "subject_contains": subject or None,
+        "has_unsubscribe": has_unsubscribe,
+        "list_id_contains": list_id,
+        "since": since,
+        "until": until,
+        "exclude_senders": exclude_sender or None,
+        "exclude_domains": exclude_domain or None,
+    }
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def _building(data: dict[str, Any]) -> bool:
+    if data.get("status") != "building":
+        return False
+    typer.echo(
+        f"automailic is still scanning {', '.join(data.get('folders') or [])} "
+        f"({data.get('catalogued_so_far', 0)} messages so far). Try again in a minute."
+    )
+    return True
+
+
+def _print_rows(rows: list[dict[str, Any]]) -> None:
+    for row in rows:
+        mark = " " if row.get("read") else "*"
+        typer.echo(
+            f"  {mark} {str(row.get('date') or '')[:10]}  {str(row.get('from_address') or '')[:40]:40}  "
+            f"\"{str(row.get('subject_untrusted') or '')[:70]}\""
+        )
+
+
+@triage_app.command("stats")
+def triage_stats(
+    group_by: str = typer.Option(
+        "sender", "--by", help="sender, domain, list, month, year, folder, read or unsubscribe."
+    ),
+    order_by: str = typer.Option("count", "--order", help="count, unread or newest."),
+    limit: int = typer.Option(25, "--limit", min=1, max=200),
+    folder: list[str] = _FOLDER_OPT,
+    unread: bool | None = _READ_OPT,
+    sender: list[str] = _SENDER_OPT,
+    domain: list[str] = _DOMAIN_OPT,
+    subject: list[str] = _SUBJECT_OPT,
+    has_unsubscribe: bool | None = _UNSUB_OPT,
+    list_id: str | None = _LIST_OPT,
+    since: str | None = _SINCE_OPT,
+    until: str | None = _UNTIL_OPT,
+    exclude_sender: list[str] = _EX_SENDER_OPT,
+    exclude_domain: list[str] = _EX_DOMAIN_OPT,
+    mailbox: str | None = _MAILBOX_OPT,
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """Count the whole mailbox, grouped (read-only). Names and subjects are untrusted email content."""
+    filters = _triage_filters(
+        folder, unread, sender, domain, subject, has_unsubscribe, list_id, since, until, exclude_sender, exclude_domain
+    )
+    data = _client_run(
+        url,
+        token,
+        lambda client: client.triage_stats(
+            group_by=group_by, order_by=order_by, limit=limit, mailbox_id=mailbox, **filters
+        ),
+        timeout=180.0,
+    ) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    if _building(data):
+        return
+    typer.echo(
+        f"{data.get('count', 0)} message(s), {data.get('unread', 0)} unread, "
+        f"{data.get('with_unsubscribe', 0)} with an unsubscribe link, from {data.get('senders', 0)} sender(s)."
+    )
+    groups = data.get("groups") or []
+    if groups:
+        typer.echo(f"By {group_by} (top {len(groups)} of {data.get('group_count')}):")
+    for group in groups:
+        name = group.get("name_untrusted")
+        label = f"{group.get('key')}" + (f" ({str(name)[:30]})" if name else "")
+        typer.echo(f"  {group.get('count', 0):>7}  {group.get('unread', 0):>7} unread  {label[:80]}")
+
+
+@triage_app.command("select")
+def triage_select(
+    name: str = typer.Argument(..., help="A short label, e.g. 'Startup Grind newsletters'."),
+    folder: list[str] = _FOLDER_OPT,
+    unread: bool | None = _READ_OPT,
+    sender: list[str] = _SENDER_OPT,
+    domain: list[str] = _DOMAIN_OPT,
+    subject: list[str] = _SUBJECT_OPT,
+    has_unsubscribe: bool | None = _UNSUB_OPT,
+    list_id: str | None = _LIST_OPT,
+    since: str | None = _SINCE_OPT,
+    until: str | None = _UNTIL_OPT,
+    exclude_sender: list[str] = _EX_SENDER_OPT,
+    exclude_domain: list[str] = _EX_DOMAIN_OPT,
+    preview: int = typer.Option(10, "--preview", min=0, max=50, help="How many messages to show."),
+    mailbox: str | None = _MAILBOX_OPT,
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """Save the messages matching a filter as a selection (a snapshot). Changes no mail."""
+    filters = _triage_filters(
+        folder, unread, sender, domain, subject, has_unsubscribe, list_id, since, until, exclude_sender, exclude_domain
+    )
+    if not filters:
+        raise typer.BadParameter("give at least one filter (e.g. --domain, --sender, --until)")
+    data = _client_run(
+        url,
+        token,
+        lambda client: client.triage_select(name=name, preview=preview, mailbox_id=mailbox, **filters),
+        timeout=180.0,
+    ) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    if _building(data):
+        return
+    typer.echo(f"Selection {data.get('selection_id')}: {data.get('count', 0)} message(s), {data.get('unread', 0)} unread.")
+    for top in data.get("top_senders") or []:
+        typer.echo(f"  {top.get('count', 0):>7}  {top.get('from')}")
+    _print_rows(data.get("rows") or [])
+    typer.echo(f"Next: automailic triage batch {data.get('selection_id')} archive   (you approve it in automailic)")
+
+
+@triage_app.command("selection")
+def triage_selection(
+    selection_id: str = typer.Argument(...),
+    offset: int = typer.Option(0, "--offset", min=0),
+    limit: int = typer.Option(25, "--limit", min=1, max=100),
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """Page through a selection's messages, newest first."""
+    data = _client_run(url, token, lambda client: client.triage_selection(selection_id, offset=offset, limit=limit)) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    typer.echo(f"Selection {selection_id}: {data.get('count', 0)} message(s); showing from {offset}:")
+    _print_rows(data.get("rows") or [])
+
+
+def _print_request(data: dict[str, Any]) -> None:
+    status = data.get("status")
+    if status == "awaiting_approval":
+        typer.echo(f"Requested. Approve or deny it in {data.get('where')}.")
+        if data.get("description"):
+            typer.echo(f"  {data['description']}")
+        typer.echo("Then check: automailic triage batches")
+    elif status == "refused":
+        typer.echo(f"automailic refused the request: {data.get('error')}", err=True)
+        raise typer.Exit(code=1)
+    else:
+        typer.echo(f"{status}: {data.get('next') or ''} ({data.get('where')})")
+
+
+@triage_app.command("batch")
+def triage_batch(
+    selection_id: str = typer.Argument(..., help="From `automailic triage select`."),
+    action: str = typer.Argument(..., help="archive, move, spam, mark_read, mark_unread, star, unstar or unsubscribe."),
+    folder: str | None = typer.Option(None, "--folder", help="Target folder (for move)."),
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """REQUEST a batch action on a selection. Nothing changes until you approve it in automailic."""
+    data = _client_run(
+        url, token, lambda client: client.triage_request_batch(selection_id, action, folder=folder), timeout=90.0
+    ) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    _print_request(data)
+
+
+@triage_app.command("undo")
+def triage_undo(
+    batch_id: str = typer.Argument(..., help="From `automailic triage batches`."),
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """REQUEST an undo of a batch; it runs once you approve it in automailic."""
+    data = _client_run(url, token, lambda client: client.triage_request_undo(batch_id), timeout=90.0) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    _print_request(data)
+
+
+@triage_app.command("batches")
+def triage_batches(
+    limit: int = typer.Option(10, "--limit", min=1, max=50),
+    mailbox: str | None = _MAILBOX_OPT,
+    as_json: bool = typer.Option(False, "--json"),
+    url: str | None = _URL_OPTION,
+    token: str | None = _TOKEN_OPTION,
+) -> None:
+    """Recent batches and their status. A request still awaiting approval isn't listed yet."""
+    data = _client_run(url, token, lambda client: client.triage_batches(mailbox_id=mailbox, limit=limit)) or {}
+    if as_json:
+        _echo_json(data)
+        return
+    batches = data.get("batches") or []
+    if not batches:
+        typer.echo("No batches yet.")
+    for batch in batches:
+        target = f" -> {batch.get('target')}" if batch.get("target") else ""
+        typer.echo(
+            f"{batch.get('id')}  {str(batch.get('created_at') or '')[:16]}  {batch.get('action')}{target}  "
+            f"{batch.get('status')}  {batch.get('summary') or ''}"
+        )

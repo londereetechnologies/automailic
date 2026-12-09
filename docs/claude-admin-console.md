@@ -181,6 +181,50 @@ The link's rules:
 - Pages are `no-store`, `no-referrer`, can't be framed and load nothing (CSP `default-src 'none'`).
   The value is never logged or echoed.
 
+## 4a. Whole-mailbox triage (`mail:triage`, built)
+
+A third opt-in scope, **off by default**, lets Claude Code count and sort the *whole* mailbox (every
+message on the mail server, from the mail catalog, not only what automailic ingested) and ask for
+batch actions on it.
+
+| Route | MCP tool | CLI |
+| --- | --- | --- |
+| `POST /api/bridge/triage/stats` | `mail_stats` | `automailic triage stats --by sender\|domain\|list\|month\|year\|folder\|read\|unsubscribe` |
+| `POST /api/bridge/triage/select` | `select_mail` | `automailic triage select "<name>" --domain … --until 1y` |
+| `GET /api/bridge/triage/selections/{id}` | `get_selection` | `automailic triage selection <id>` |
+| `GET /api/bridge/triage/batches` | `list_batches` | `automailic triage batches` |
+| `POST /api/bridge/triage/batch` | `request_batch` | `automailic triage batch <selection> archive\|move\|spam\|mark_read\|…` |
+| `POST /api/bridge/triage/undo` | `request_undo` | `automailic triage undo <batch>` |
+
+Grant it with `automailic apps register --allow-triage` (or `apps update <id> --add-scope mail:triage`).
+Like the other console scopes it can't carry a conversation or task qualifier.
+
+**Reads go straight to the catalog.** Stats, selections and the batch list call
+`MailCatalogService` directly, with no agent turn. The mailbox defaults to the app owner's connected
+mailbox; naming one the owner can't see is a 403, and another user's selection or batch is a 404.
+Sender names, subjects and selection names come back as `*_untrusted` fields with a trust notice. A
+folder whose first scan is still running answers `status: building`.
+
+**Writes are only requests (owner decision 1).** A batch or an undo never runs on the app's say-so:
+- The route builds a chat message itself, in a per-app chat on the system mailbox called
+  "<app name> triage requests" (created on first use and reused), and attaches
+  `requested_tool = {tool_name, arguments}` to the event's metadata.
+- At run start, `agent_runtime.rules.bridge_tool_request` honours that marker only when the event
+  is a `USER_CHAT` with `via: claude_code_bridge` and the tool is on `BRIDGE_REQUESTABLE_TOOLS`
+  (`mail.batch`, `mail.undo_batch`). Both tools are approval-gated, so the run calls the tool before
+  any model turn and parks on its approval card, exactly like a program step's forced tool.
+- No route copies client-supplied metadata into a chat event, so only these two routes can set the
+  marker, and the most it can do is put a card in front of the owner.
+- The route waits up to 30 s for the card and returns `status: awaiting_approval` with the
+  `request_id`, the card's description and where to find it. The owner approves or denies it in
+  automailic; on approval the parked call runs and the agent reports the outcome in that chat.
+  Claude Code checks the result with `list_batches`. Without `approvals:decide` the app can't
+  approve its own request.
+
+Tests: `tests/test_bridge_triage.py` (scope gating; only server-made, allowlisted requests honoured;
+untrusted labels; no cross-user reach; request → card → nothing changed → approve → batch done; MCP
+tool gating; the CLI).
+
 ## 5. Security model
 
 | Threat | Mitigation |
@@ -192,6 +236,7 @@ The link's rules:
 | The app token lands in a transcript | `--no-show-token` saves it to the `0600` client config and prints nothing; the skill always uses it. |
 | Explain used as a message oracle | Conversation visibility is checked first; a `message_id` is pinned to that conversation; a described message's mailbox is checked. |
 | Claude (or an injected instruction) uses the secret link to plant its own value | The page refuses app tokens; in server mode it needs a signed-in person with authority over that secret; the link is single use and lasts 15 minutes. On the trusted local host any local process can already call the API, so the link adds no new reach there. |
+| Claude (or an injected instruction) mass-archives, spams or unsubscribes mail | `mail:triage` is opt-in; a batch or undo is only a request that becomes an approval card in automailic; only `mail.batch`/`mail.undo_batch` can be requested; the card pins the exact selection and target. |
 | A secret leaks through the link flow | The value goes browser → automailic only; responses, pages and logs never contain it (tested); pages are `no-store`/`no-referrer`. |
 
 ## 6. Next phases
