@@ -38,6 +38,8 @@ from automailic.rag.index import SqliteVectorIndex, VectorIndex
 from automailic.rag.indexer import RagIndexer
 from automailic.program.migrate import migrate_rule_rows
 from automailic.rules import ClassifyFn, RulesEngine
+from automailic.conversation_manager.base import SummarizeFn
+from automailic.message_digest import MessageDigest
 from automailic.security import (
     AsyncEncryptingPersistenceDriver,
     EncryptingPersistenceDriver,
@@ -209,6 +211,7 @@ def build_runtime_services(
 
     decision_breaker = DecisionBreaker()
     conversation_manager.set_classifier(_program_classifier(active_model_runner, async_persistence, decision_breaker))
+    conversation_manager.set_summarizer(_message_summarizer(active_model_runner))
     tool_registry.set_policy_check_runner(policy_check_runner(async_persistence, breaker=decision_breaker))
     return RuntimeServices(
         persistence=async_persistence,
@@ -555,6 +558,19 @@ def _program_classifier(model_runner: Any, persistence: Any, breaker: Any = None
     return ProgramClassifier(persistence, getattr(model_runner, "classify", None), breaker=breaker)
 
 
+def _message_summarizer(model_runner: Any) -> "SummarizeFn | None":
+    """The conversation manager's ``(tenant_id, prompt)`` summarize function for "smart"
+    ingestion (message_digest.py), or None when no model runner can write one."""
+    summarize = getattr(model_runner, "summarize_message", None)
+    if summarize is None:
+        return None
+
+    async def run(tenant_id: str, prompt: str) -> "MessageDigest":
+        return await summarize(tenant_id=tenant_id, prompt=prompt)
+
+    return run
+
+
 async def refresh_agent_runtime(runtime: RuntimeServices) -> None:
     active_model_runner: AgentModelRunner | None = None
     for tenant in await runtime.persistence.list_tenants():
@@ -578,6 +594,7 @@ async def refresh_agent_runtime(runtime: RuntimeServices) -> None:
         runtime.conversation_manager.set_classifier(
             _program_classifier(None, runtime.persistence, runtime.decision_breaker)
         )
+        runtime.conversation_manager.set_summarizer(None)
         return
 
     runtime.agent_runtime = AgentRuntime(
@@ -594,6 +611,7 @@ async def refresh_agent_runtime(runtime: RuntimeServices) -> None:
     runtime.conversation_manager.set_classifier(
         _program_classifier(active_model_runner, runtime.persistence, runtime.decision_breaker)
     )
+    runtime.conversation_manager.set_summarizer(_message_summarizer(active_model_runner))
 
 
 async def bootstrap_tenant(runtime: RuntimeServices, tenant_id: str) -> None:

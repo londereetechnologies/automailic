@@ -694,6 +694,8 @@ def create_app(
             "important": mail_fields.important if mail_fields is not None else False,
             "primary_participant": mail_fields.primary_participant if mail_fields is not None else None,
             "snippet": mail_fields.snippet if mail_fields is not None else None,
+            "summary": mail_fields.summary if mail_fields is not None else None,
+            "brief": mail_fields.brief if mail_fields is not None else None,
             "cursor": encode_cursor(conversation.last_activity_at, conversation.id),
             "admin_mode": conversation.metadata.get("admin_mode"),
             "conversation_type": conversation.metadata.get("conversation_type"),
@@ -1024,12 +1026,21 @@ def create_app(
         return conversation
 
     async def summarize_message_list_item(tenant_id: str, mailbox_id: str, item) -> dict[str, object]:
-        conversation = await find_message_conversation(
-            tenant_id,
-            mailbox_id,
-            item.provider_message_id,
+        # The folder listing comes from the provider; the stored copy (when ingested)
+        # carries the conversation and the model-written summary/brief.
+        mailbox = await async_persistence.get_mailbox(tenant_id, mailbox_id)
+        record = await runtime.conversation_manager.get_message_by_provider_id(
+            tenant_id, mailbox.provider, item.provider_message_id
         )
+        conversation = None
+        if record is not None:
+            try:
+                conversation = await async_persistence.get_conversation(tenant_id, record.conversation_id)
+            except PersistenceNotFoundError:
+                conversation = None
         payload = item.model_dump(mode="json")
+        payload["summary"] = record.summary if record is not None else None
+        payload["brief"] = record.brief if record is not None else None
         payload["conversation"] = await summarize_conversation(conversation) if conversation is not None else None
         return payload
 

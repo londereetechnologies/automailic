@@ -12,6 +12,7 @@ import { apiRequest } from "@/lib/api";
 import { EmailBodyFrame } from "@/features/mail/EmailBodyFrame";
 import { useSlowAfter } from "@/lib/useAsync";
 import { formatDateTime, senderAvatar, senderDisplay } from "@/lib/format";
+import { previewText } from "@/lib/preview";
 import type { MessageDetailPayload, ThreadMessage } from "@/lib/types";
 import type { DraftState } from "@/timeline";
 
@@ -322,7 +323,9 @@ export function EmailCard({
           {message.from_name && message.from_address ? (
             <span className="block truncate text-xs text-stone-400">{message.from_address}</span>
           ) : null}
-          {!open && message.snippet ? <span className="block truncate text-xs text-stone-400">{message.snippet}</span> : null}
+          {!open && previewText(message, "turn") ? (
+            <span className="block truncate text-xs text-stone-400">{previewText(message, "turn")}</span>
+          ) : null}
         </span>
       </button>
       {open ? (

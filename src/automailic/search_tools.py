@@ -493,6 +493,8 @@ class SearchService:
             "provider_message_id": item.provider_message_id,
             "subject": item.subject,
             "snippet": item.snippet,
+            "summary": None,
+            "brief": None,
             "from": item.from_address,
             "from_name": item.from_name,
             "date": item.date.isoformat(),
@@ -566,7 +568,10 @@ class SearchService:
         """
         score = 0.0
         haystack = " ".join(
-            part for part in (message.subject, message.unique_body, message.snippet, message.from_address)
+            part
+            for part in (
+                message.subject, message.unique_body, message.snippet, message.summary, message.brief, message.from_address
+            )
             if part
         ).lower()
         subject = (message.subject or "").lower()
@@ -600,6 +605,8 @@ class SearchService:
             "mailbox_id": message.mailbox_id,
             "subject": message.subject,
             "snippet": message.snippet or (message.unique_body or "")[:200],
+            "summary": message.summary,
+            "brief": message.brief,
             "from": message.from_address,
             "from_name": parse_from_header(message.headers.get("From"))[1],
             "date": message.date.isoformat(),
@@ -824,7 +831,8 @@ async def register_search_tools(
                     "folders/since browses the mailbox like a person would ('everything from acme.com "
                     "this month'). Read-only. Each "
                     "row carries agent_message_id, conversation_id, mailbox_id, "
-                    "provider_message_id, subject, snippet, from, date, tags, source, and score."
+                    "provider_message_id, subject, snippet, summary and brief (model-written "
+                    "previews, null until written), from, date, tags, source, and score."
                 ),
                 source=ToolSource.BUILTIN,
                 category=ToolCategory.MEDIA_READING,

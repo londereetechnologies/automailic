@@ -14,6 +14,7 @@ import remarkGfm from "remark-gfm";
 
 import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/format";
+import { previewText } from "@/lib/preview";
 import type { AgentPhase } from "@/lib/useAgentLiveness";
 import { useSlowAfter } from "@/lib/useAsync";
 import { PaperPlaneIcon, PencilIcon, TerminalIcon } from "@/components/icons";
@@ -288,7 +289,7 @@ function EmailReceivedCard({ item }: { item: Extract<TimelineItem, { kind: "emai
           {hasAttachments ? <PaperclipIcon width={11} height={11} className="ml-1" /> : null}
         </div>
         {item.subject ? <p className="mt-1 text-sm font-medium text-stone-800">{item.subject}</p> : null}
-        {item.snippet ? <p className="mt-0.5 text-sm text-stone-600">{item.snippet}</p> : null}
+        {previewText(item, "turn") ? <p className="mt-0.5 text-sm text-stone-600">{previewText(item, "turn")}</p> : null}
         {item.ts ? <p className="mt-1 text-[10px] text-stone-400">{formatDateTime(item.ts)}</p> : null}
       </div>
     </div>

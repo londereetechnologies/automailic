@@ -65,6 +65,7 @@ class RagIndexer:
                 doc_id=message.message_id,
                 subject=message.subject,
                 body=message.unique_body or message.snippet,
+                summary=message.summary,
             )
             if not chunks:
                 return False

@@ -40,6 +40,7 @@ from automailic.persistence.base import (
     PersistenceDriver,
     PersistenceNotFoundError,
     message_matches_search_filters,
+    message_search_body,
 )
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -345,7 +346,9 @@ class SQLitePersistenceDriver(PersistenceDriver):
                     SELECT
                         m.subject,
                         COALESCE(json_extract(m.model_json, '$.unique_body'),
-                                 json_extract(m.model_json, '$.snippet'), ''),
+                                 json_extract(m.model_json, '$.snippet'), '') || ' ' ||
+                            COALESCE(json_extract(m.model_json, '$.summary'), '') || ' ' ||
+                            COALESCE(json_extract(m.model_json, '$.brief'), ''),
                         COALESCE(json_extract(m.model_json, '$.from_address'), '') || ' ' ||
                             COALESCE(json_extract(m.model_json, '$.headers.From'), ''),
                         m.tenant_id,
@@ -447,7 +450,7 @@ class SQLitePersistenceDriver(PersistenceDriver):
             "VALUES (?, ?, ?, ?, ?)",
             (
                 message.subject or "",
-                message.unique_body or message.snippet or "",
+                message_search_body(message),
                 sender,
                 message.tenant_id,
                 message.message_id,

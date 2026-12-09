@@ -367,7 +367,9 @@ function QueueItem({
   const meta = [conversation?.subject, row?.mailbox?.address ?? (conversation && !conversation.is_mail ? "Chat" : null)]
     .filter(Boolean)
     .join(" · ");
-  const snippet = conversation?.is_mail ? conversation.snippet?.trim() : null;
+  // Their latest message, out of context: its summary, else its opening words (quoted).
+  const theirSummary = conversation?.is_mail ? conversation.summary?.trim() : null;
+  const snippet = conversation?.is_mail && !theirSummary ? conversation.snippet?.trim() : null;
   const customer = conversation?.primary_participant;
 
   return (
@@ -420,7 +422,11 @@ function QueueItem({
             </span>
             {row?.tool_name ? <span className="font-mono text-stone-400">{row.tool_name}</span> : null}
           </div>
-          {snippet ? (
+          {theirSummary ? (
+            <p className="px-3 pt-1 text-xs text-stone-500">
+              <span className="text-stone-400">{customer ? `${customer}'s message` : "Their message"}:</span> {theirSummary}
+            </p>
+          ) : snippet ? (
             <p className="px-3 pt-1 text-xs text-stone-500">
               <span className="text-stone-400">{customer ? `${customer} wrote` : "Their message"}:</span> “{snippet}”
             </p>

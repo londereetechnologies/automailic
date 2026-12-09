@@ -6,11 +6,13 @@ import asyncio
 
 import logging
 import os
+from typing import Any
 from collections.abc import Awaitable, Callable
 
 from automailic.domain import utc_now, ConversationRecord
 from automailic.events import ApprovalExpiredPayload, ApprovalRequestedPayload, AutomationStartRequestedPayload, ConversationViewedPayload, EmailReceivedPayload, Event, EventSource, EventType, create_event, get_event_bus
 from datetime import datetime
+from automailic.persistence.base import PersistenceNotFoundError
 from automailic.conversation_manager.models import MailSummaryFields
 
 logger = logging.getLogger(__name__)
@@ -313,6 +315,14 @@ class EventsMixin:
         folder = self._thread_folder(events)
         flags = latest_payload.flags if latest_payload is not None else {}
         snippet = latest_payload.snippet if latest_payload is not None else None
+        # Event payloads are immutable, so the summary written after ingest lives on the
+        # stored message, not the email.received event.
+        latest_record = None
+        if latest_payload is not None:
+            try:
+                latest_record = await self._persistence.get_message(tenant_id, latest_payload.message_id)
+            except PersistenceNotFoundError:
+                latest_record = None
         primary_participant = (
             latest_payload.from_name or latest_payload.from_address if latest_payload is not None else None
         )
@@ -325,8 +335,28 @@ class EventsMixin:
             important=bool(flags.get("important", False)),
             primary_participant=primary_participant,
             snippet=snippet,
+            summary=latest_record.summary if latest_record is not None else None,
+            brief=latest_record.brief if latest_record is not None else None,
             last_turn=last_turn,
         )
+
+    async def attach_message_previews(self, tenant_id: str, events: list[dict[str, Any]]) -> None:
+        """Add the stored message's model-written ``summary``/``brief`` to each dumped
+        ``email.received`` event. The event is immutable and predates them (they are
+        written after ingest, see message_digest.py), so they are joined in on read."""
+        for event in events:
+            if event.get("type") != EventType.EMAIL_RECEIVED.value:
+                continue
+            payload = event.get("payload")
+            message_id = payload.get("message_id") if isinstance(payload, dict) else None
+            if not message_id:
+                continue
+            try:
+                record = await self._persistence.get_message(tenant_id, message_id)
+            except PersistenceNotFoundError:
+                continue
+            payload["summary"] = record.summary
+            payload["brief"] = record.brief
 
     def _payload_of(self, event: Event) -> EmailReceivedPayload:
         return EmailReceivedPayload.model_validate(event.payload.model_dump(mode="json"))

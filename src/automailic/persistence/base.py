@@ -76,12 +76,19 @@ def message_folders(message: MessageRecord) -> list[str]:
     return []
 
 
+def message_search_body(message: MessageRecord) -> str:
+    """The body text a message is found by: its best available text (rendered unique
+    body, then snippet) plus the model-written summary and brief when ingest wrote them."""
+    parts = [message.unique_body or message.snippet or "", message.summary or "", message.brief or ""]
+    return "\n".join(part for part in parts if part)
+
+
 def message_search_haystack(message: MessageRecord) -> str:
     """The lower-cased text a substring/boolean ``text`` query is matched against.
 
-    Subject + the best available body text (rendered unique body, then snippet).
+    Subject + the best available body text, snippet, summary and brief.
     """
-    parts = [message.subject or "", message.unique_body or "", message.snippet or ""]
+    parts = [message.subject or "", message_search_body(message), message.snippet or ""]
     return "\n".join(parts).lower()
 
 

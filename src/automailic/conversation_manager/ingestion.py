@@ -142,6 +142,8 @@ class IngestionMixin:
                 dispatch_wake=not backfill and not background_wake,
                 tenant_id=mailbox.tenant_id,
             )
+            if not backfill:
+                self._schedule_message_digest(message_record)
             # Wire orchestration mode: promote based on the message class.
             conversation = await self._promote_orchestration_mode(
                 mailbox.tenant_id, conversation, message_class
@@ -175,6 +177,8 @@ class IngestionMixin:
             state_changed = True
         await self._persistence.upsert_message(message_record)
         await self._run_message_index_hook(message_record)
+        if not backfill:
+            self._schedule_message_digest(message_record)
         # A reply threading into an existing conversation may arrive in a mailbox that
         # has no view yet (e.g. someone newly on the thread) — ensure one exists.
         await self._ensure_mailbox_view(mailbox.tenant_id, conversation.id, mailbox.id)

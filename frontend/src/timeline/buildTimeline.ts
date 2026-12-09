@@ -313,6 +313,8 @@ export function buildTimeline(events: EventRecord[]): TimelineItem[] {
         fromName: payload.from_name ? String(payload.from_name) : undefined,
         subject: payload.subject ? String(payload.subject) : undefined,
         snippet: payload.snippet ? String(payload.snippet) : undefined,
+        summary: payload.summary ? String(payload.summary) : undefined,
+        brief: payload.brief ? String(payload.brief) : undefined,
         attachments: Array.isArray(payload.attachments) ? (payload.attachments as string[]) : undefined,
         flags: payload.flags && typeof payload.flags === "object"
           ? (payload.flags as Record<string, boolean>)

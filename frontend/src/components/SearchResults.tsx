@@ -6,6 +6,7 @@ import { EmailBodyFrame } from "@/features/mail/EmailBodyFrame";
 import { apiRequest } from "@/lib/api";
 import { useAsync } from "@/lib/useAsync";
 import { formatListDate, senderAvatar, senderDisplay } from "@/lib/format";
+import { previewText } from "@/lib/preview";
 import type { MessageDetailPayload, SearchResult, ThreadMessage } from "@/lib/types";
 
 // The search results list — rendered in the conversation-list area in place of the
@@ -111,7 +112,9 @@ function SearchResultRow({
             <span className="shrink-0 text-[11px] text-stone-400">{formatListDate(result.date)}</span>
           </div>
           <div className="truncate text-sm text-stone-900">{result.subject || "(no subject)"}</div>
-          {result.snippet ? <div className="truncate text-xs text-stone-400">{result.snippet}</div> : null}
+          {previewText(result, "search") ? (
+            <div className="truncate text-xs text-stone-400">{previewText(result, "search")}</div>
+          ) : null}
           {result.tags.length || result.pendingTool ? (
             <div className="mt-1.5 flex flex-wrap items-center gap-1">
               {result.pendingTool ? (
