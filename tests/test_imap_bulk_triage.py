@@ -28,10 +28,12 @@ class BulkFakeImap(FakeImapClient):
     """Adds the multi-UID FETCH (UID FLAGS BODY.PEEK[HEADER.FIELDS ...]) and UID MOVE that
     Gmail answers, with the item order Gmail uses."""
 
-    def __init__(self, mailboxes, *, move: bool = True) -> None:
+    def __init__(self, mailboxes, *, move: bool = True, gmail: bool = False) -> None:
         super().__init__(mailboxes)
-        self.capabilities = ("IMAP4REV1", "UIDPLUS", *(("MOVE",) if move else ()))
+        self.capabilities = ("IMAP4REV1", "UIDPLUS", *(("MOVE",) if move else ()), *(("X-GM-EXT-1",) if gmail else ()))
         self.commands: list[tuple[str, str]] = []
+        self.searches: list[tuple[tuple[str, ...], bytes | None]] = []
+        self.literal: bytes | None = None
 
     def _uids(self, uid_set: str) -> list[str]:
         out: list[str] = []
@@ -44,15 +46,14 @@ class BulkFakeImap(FakeImapClient):
     def uid(self, command, *args):
         command = command.upper()
         self.commands.append((command, str(args[0]) if args else ""))
-        if command == "FETCH" and "HEADER.FIELDS" in str(args[1]) and ("," in str(args[0]) or ":" in str(args[0])):
-            data: list[object] = []
-            for seq, uid in enumerate(self._uids(str(args[0])), 1):
-                entry = self._find_entry(uid)
-                head = entry["raw"].split(b"\r\n\r\n")[0] + b"\r\n\r\n"
-                flags = " ".join(entry["flags"])
-                data.append((f"{seq} (UID {uid} FLAGS ({flags}) BODY[HEADER.FIELDS (FROM)] {{{len(head)}}}".encode(), head))
-                data.append(b")")
-            return "OK", data
+        if command == "SEARCH" and args and args[0] is not None:
+            literal, self.literal = self.literal, None
+            self.searches.append((tuple(str(a) for a in args), literal))
+            needle = (literal.decode() if literal else str(args[-1]).strip('"')).lower()
+            if args[0] in {"ALL", "UNSEEN", "FLAGGED"}:
+                return super().uid(command, None, args[0])
+            hits = [e["uid"] for e in self.mailboxes[self.selected_folder] if needle in e["raw"].decode(errors="ignore").lower()]
+            return "OK", [" ".join(hits).encode()]
         if command == "MOVE":
             target = _wire_mailbox(str(args[1]))
             for uid in self._uids(str(args[0])):
@@ -142,3 +143,45 @@ def test_move_messages_without_move_expunges_only_the_moved_uids() -> None:
     assert driver.move_messages("primary", ["INBOX:1", "INBOX:2"], "Promotions") == 2
     assert [e["uid"] for e in client.mailboxes["INBOX"]] == ["3", "4", "5", "6"]
     assert len(client.mailboxes["Promotions"]) == 2
+
+
+def test_search_on_gmail_uses_gmail_syntax_as_one_quoted_string() -> None:
+    client = BulkFakeImap(_inbox(9), gmail=True)
+    driver = _driver(client)
+    driver.search_messages("primary", 'from:deals is:unread "x" \r\nA1 DELETE INBOX')
+    (args, literal), = client.searches
+    assert args == ("X-GM-RAW", '"from:deals is:unread \\"x\\" A1 DELETE INBOX"') and literal is None
+
+
+def test_search_sends_non_ascii_text_as_a_utf8_literal() -> None:
+    client = BulkFakeImap(_inbox(3))
+    _driver(client).search_messages("primary", "café")
+    (args, literal), = client.searches
+    assert args == ("CHARSET", "UTF-8", "TEXT") and literal == "café".encode()
+
+
+def test_search_prefixes_on_plain_imap() -> None:
+    client = BulkFakeImap(_inbox(3))
+    driver = _driver(client)
+    driver.search_messages("primary", "from:ann@friend.example")
+    driver.search_messages("primary", "subject:Message 2")
+    assert [a for a, _ in client.searches] == [("FROM", '"ann@friend.example"'), ("SUBJECT", '"Message 2"')]
+
+
+def test_search_returns_the_newest_hundred_in_a_few_bulk_fetches() -> None:
+    client = BulkFakeImap(_inbox(450))
+    results = _driver(client).search_messages("primary", "deals@shop.example")
+    assert len(results) == 100
+    assert results[0].provider_message_id == "INBOX:449"  # 450 is from ann: newest Deals hit first
+    assert all(r.from_address == "deals@shop.example" for r in results)
+    assert all(r.snippet for r in results)  # small messages are read for a snippet
+    fetches = [c for c in client.commands if c[0] == "FETCH"]
+    assert len(fetches) == 1 + 4  # headers for all 100, bodies 25 at a time
+
+
+def test_listing_the_inbox_is_bulk_not_one_round_trip_per_message() -> None:
+    client = BulkFakeImap(_inbox(120))
+    rows = _driver(client).list_messages("primary", "INBOX", page_size=50)
+    assert [r.provider_message_id for r in rows[:2]] == ["INBOX:120", "INBOX:119"]
+    assert len([c for c in client.commands if c[0] == "FETCH"]) == 1 + 2
+    assert all(r"\Seen" not in e["flags"] for e in client.mailboxes["INBOX"] if int(e["uid"]) % 2 == 0)

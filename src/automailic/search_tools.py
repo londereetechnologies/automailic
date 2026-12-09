@@ -18,7 +18,9 @@ conversations).
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -61,6 +63,12 @@ SEARCH_TOOL_TAG = SKILL_GATED_TAG
 # Read-only search is part of holding the mailbox: available on every mail surface without
 # a skill (a rule/scope override can still disable it). Only search.reveal stays gated.
 SEARCH_READ_TAGS: list[str] = []
+
+logger = logging.getLogger(__name__)
+
+# How long a mail-server content search may take before search.query falls back to the
+# local index. Well under the 60 s tool timeout so the fallback has time to answer.
+_PROVIDER_SEARCH_TIMEOUT_SECONDS = 20.0
 
 _RELATIVE_DAYS_RE = re.compile(r"^(\d+)\s*d$", re.IGNORECASE)
 
@@ -408,7 +416,7 @@ class SearchService:
         else:
             target_ids = params.mailbox_ids
         folder = params.folders[0] if params.folders else None
-        any_capable = False
+        answered = False
         candidates: list[_Candidate] = []
         for mailbox_id in target_ids:
             try:
@@ -418,10 +426,19 @@ class SearchService:
                     capabilities = await capabilities
                 if getattr(capabilities, "search", "none") == "none":
                     continue
-                any_capable = True
-                items = await driver.search_messages(mailbox_id, params.text or "", folder=folder)
-            except Exception:
+                # Bounded: a slow mail server must leave time for the local-index fallback
+                # rather than run the whole tool call into its timeout and return nothing.
+                items = await asyncio.wait_for(
+                    driver.search_messages(mailbox_id, params.text or "", folder=folder),
+                    timeout=_PROVIDER_SEARCH_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:  # noqa: BLE001 - incl. TimeoutError: fall back below
+                logger.warning(
+                    "mail-server search failed for %s/%s (%s: %s); answering from the local index",
+                    tenant_id, mailbox_id, type(exc).__name__, exc,
+                )
                 continue
+            answered = True
             by_provider = await self._local_index_for(tenant_id, mailbox_id)
             count = len(items)
             for rank, item in enumerate(items):
@@ -442,7 +459,9 @@ class SearchService:
                         source="mailserver",
                     )
                 )
-        return candidates if any_capable else None
+        # No mail server answered (none can search, or every search failed): None sends the
+        # caller to the local index, which is better than an empty result.
+        return candidates if answered else None
 
     async def _local_index_for(self, tenant_id: str, mailbox_id: str) -> dict[str, MessageRecord]:
         """Map provider_message_id → our record, to enrich provider hits we've ingested."""

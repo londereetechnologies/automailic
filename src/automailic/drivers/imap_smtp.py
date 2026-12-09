@@ -51,6 +51,14 @@ FETCH_UID_RE = re.compile(r"\bUID\s+(?P<uid>\d+)")
 # UIDs per FETCH/MOVE command in bulk operations: keeps each command line well under
 # server limits while turning thousands of messages into a handful of round trips.
 _BULK_UID_CHUNK = 500
+# UIDs per flags-only FETCH (one short line per message).
+_FLAGS_UID_CHUNK = 5000
+# Search returns at most this many matches (the newest): a common word can match thousands.
+_SEARCH_MAX_RESULTS = 100
+# List rows read whole messages (for a snippet) only up to this size, this many per FETCH.
+_LIST_BODY_MAX_BYTES = 256 * 1024
+_LIST_BODY_CHUNK = 25
+FETCH_SIZE_RE = re.compile(r"RFC822\.SIZE\s+(?P<size>\d+)")
 
 # Poll interval for IDLE check loop (seconds).  A short interval keeps
 # idle_wait responsive while still yielding the GIL often enough for tests.
@@ -179,17 +187,7 @@ class ImapSmtpDriver(EmailDriver):
         uids = self._search_uids(self._imap_search_for_query(None))
         filtered = [uid for uid in uids if page_cursor is None or int(uid) < int(page_cursor)]
         ordered = sorted(filtered, key=int, reverse=sort == "date_desc")
-        items = []
-        for uid in ordered[:page_size]:
-            raw_bytes, flags = self._fetch_message(folder_name, uid)
-            items.append(
-                build_message_list_item(
-                    self._provider_message_id(folder_name, uid),
-                    raw_bytes,
-                    flags=self._normalize_flags(flags),
-                )
-            )
-        return items
+        return self._list_items(folder_name, ordered[:page_size])
 
     def get_message(self, mailbox_id: str, provider_message_id: str):
         self._ensure_mailbox(mailbox_id)
@@ -227,19 +225,98 @@ class ImapSmtpDriver(EmailDriver):
         folder: str | None = None,
         page_cursor: str | None = None,
     ) -> list[Any]:
+        """The newest ``_SEARCH_MAX_RESULTS`` matches, newest first. On Gmail (X-GM-EXT-1)
+        the query is Gmail search syntax (``from:x is:unread older_than:1y``) answered by
+        Gmail's own index; elsewhere ``from:`` / ``subject:`` prefixes or a full-text
+        search. Results are fetched in bulk, never one message per round trip."""
         self._ensure_mailbox(mailbox_id)
         folder_name = folder or self._config.inbox_folder
         self._select_folder(folder_name)
-        uids = self._search_uids(self._imap_search_for_query(query))
+        uids = self._search_query_uids(query)
         filtered = [uid for uid in uids if page_cursor is None or int(uid) < int(page_cursor)]
-        return [
-            build_message_list_item(
-                self._provider_message_id(folder_name, uid),
-                self._fetch_message(folder_name, uid)[0],
-                flags=self._normalize_flags(self._fetch_message(folder_name, uid)[1]),
+        newest = sorted(filtered, key=int, reverse=True)[:_SEARCH_MAX_RESULTS]
+        return self._list_items(folder_name, newest)
+
+    def _search_query_uids(self, query: str | None) -> list[str]:
+        criteria, literal = self._search_criteria(query)
+        if literal is not None:
+            # imaplib sends ``self.literal`` as a {n} literal after the arguments: the only
+            # way to search for non-ASCII text.
+            self._imap_client.literal = literal
+        typ, data = self._imap_client.uid("SEARCH", *criteria)
+        self._ensure_imap_ok(typ, data)
+        payload = data[0] if data else b""
+        if isinstance(payload, bytes):
+            payload = payload.decode("ascii", errors="ignore")
+        return [token for token in str(payload or "").split() if token.isdigit()]
+
+    def _search_criteria(self, query: str | None) -> tuple[list[str], bytes | None]:
+        """``(criteria, literal)`` for UID SEARCH. The query text is always one quoted IMAP
+        string (or a literal), never spliced in raw: a quote can't end it and a line break
+        can't start a second command."""
+        text = " ".join(str(query or "").split())  # also drops CR/LF
+        if not text:
+            return ["ALL"], None
+        lowered = text.lower()
+        if lowered == "unseen":
+            return ["UNSEEN"], None
+        if lowered == "flagged":
+            return ["FLAGGED"], None
+        if self._is_gmail():
+            key, value = "X-GM-RAW", text
+        elif lowered.startswith("from:"):
+            key, value = "FROM", text.split(":", 1)[1].strip()
+        elif lowered.startswith("subject:"):
+            key, value = "SUBJECT", text.split(":", 1)[1].strip()
+        else:
+            key, value = "TEXT", text
+        if not value:
+            return ["ALL"], None
+        if value.isascii():
+            return [key, _imap_quote(value)], None
+        return ["CHARSET", "UTF-8", key], value.encode("utf-8")
+
+    def _is_gmail(self) -> bool:
+        capabilities = {str(c).upper() for c in getattr(self._imap_client, "capabilities", ()) or ()}
+        return "X-GM-EXT-1" in capabilities
+
+    def _list_items(self, folder_name: str, uids: list[str]) -> list[Any]:
+        """List rows for ``uids`` (kept in that order) in two bulk fetches: headers, flags
+        and size for all of them, then whole messages for the ones small enough to read
+        for a snippet and attachment count. A large message still lists, from its headers."""
+        if not uids:
+            return []
+        fields = " ".join(("FROM", "SUBJECT", "DATE"))
+        heads: dict[str, tuple[bytes, list[str], int]] = {}
+        for start in range(0, len(uids), _BULK_UID_CHUNK):
+            chunk = uids[start : start + _BULK_UID_CHUNK]
+            typ, data = self._imap_client.uid(
+                "FETCH", _uid_set(chunk), f"(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({fields})])"
             )
-            for uid in sorted(filtered, key=int, reverse=True)
-        ]
+            self._ensure_imap_ok(typ, data)
+            for uid, header, flags, size in _parse_bulk_fetch(data):
+                heads[uid] = (header, flags, size)
+        small = [uid for uid in uids if uid in heads and 0 <= heads[uid][2] <= _LIST_BODY_MAX_BYTES]
+        bodies: dict[str, bytes] = {}
+        for start in range(0, len(small), _LIST_BODY_CHUNK):
+            chunk = small[start : start + _LIST_BODY_CHUNK]
+            typ, data = self._imap_client.uid("FETCH", _uid_set(chunk), "(UID BODY.PEEK[])")
+            self._ensure_imap_ok(typ, data)
+            for uid, raw, _flags, _size in _parse_bulk_fetch(data):
+                bodies[uid] = raw
+        items = []
+        for uid in uids:
+            if uid not in heads:
+                continue  # expunged since the search
+            header, flags, _size = heads[uid]
+            items.append(
+                build_message_list_item(
+                    self._provider_message_id(folder_name, uid),
+                    bodies.get(uid, header),
+                    flags=self._normalize_flags(flags),
+                )
+            )
+        return items
 
     def list_attachments(
         self, mailbox_id: str, provider_message_id: str
@@ -347,7 +424,7 @@ class ImapSmtpDriver(EmailDriver):
         so a moved message has to be found again by its header, which never changes.
         """
         self._ensure_mailbox(mailbox_id)
-        value = (message_id or "").strip().strip("<>").replace("\\", "\\\\").replace('"', '\\"')
+        value = " ".join((message_id or "").split()).strip("<>")
         if not value:
             return None
         inbox = self._config.inbox_folder
@@ -355,7 +432,7 @@ class ImapSmtpDriver(EmailDriver):
         for folder in folders:
             try:
                 self._select_folder(folder)
-                uids = self._search_uids(f'HEADER Message-ID "<{value}>"')
+                uids = self._search_uids(f"HEADER Message-ID {_imap_quote(f'<{value}>')}")
             except EmailDriverError:  # e.g. a \Noselect folder: skip it
                 continue
             if uids:
@@ -425,15 +502,54 @@ class ImapSmtpDriver(EmailDriver):
         typ, data = self._imap_client.expunge()
         self._ensure_imap_ok(typ, data)
 
-    def scan_folder_headers(self, mailbox_id: str, folder: str | None = None) -> list[dict[str, Any]]:
-        """Every message in ``folder`` as a triage row (sender, subject, date, read state,
-        unsubscribe headers), newest first. Headers only, fetched in bulk with BODY.PEEK so
-        nothing is marked read: a few round trips for thousands of messages, where listing
-        downloads each whole message."""
+    def folder_uid_state(self, mailbox_id: str, folder: str | None = None) -> dict[str, Any]:
+        """The folder's UIDVALIDITY and every message's ``[uid, read]``: the cheap pass of an
+        incremental catalog refresh (flags only, no headers), so a refresh fetches headers
+        just for new UIDs and knows which messages left and which were read."""
         self._ensure_mailbox(mailbox_id)
         folder_name = folder or self._config.inbox_folder
         self._select_folder(folder_name)
-        uids = sorted(self._search_uids("ALL"), key=int, reverse=True)
+        uidvalidity = None
+        response = getattr(self._imap_client, "response", None)
+        if callable(response):
+            try:
+                _typ, values = response("UIDVALIDITY")
+                if values and values[0] is not None:
+                    raw = values[0]
+                    uidvalidity = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
+            except Exception:  # noqa: BLE001 - unknown validity just means a full rescan
+                uidvalidity = None
+        uids = sorted(self._search_uids("ALL"), key=int)
+        state: list[list[Any]] = []
+        for start in range(0, len(uids), _FLAGS_UID_CHUNK):
+            chunk = uids[start : start + _FLAGS_UID_CHUNK]
+            typ, data = self._imap_client.uid("FETCH", _uid_set(chunk), "(UID FLAGS)")
+            self._ensure_imap_ok(typ, data)
+            for item in data or []:
+                line = item[0] if isinstance(item, tuple) else item
+                text = line.decode("utf-8", errors="ignore") if isinstance(line, bytes) else str(line or "")
+                uid_match = FETCH_UID_RE.search(text)
+                if uid_match is None:
+                    continue
+                flags_match = FETCH_FLAGS_RE.search(text)
+                flags = {flag.lower() for flag in (flags_match.group("flags").split() if flags_match else [])}
+                state.append([int(uid_match.group("uid")), "\\seen" in flags])
+        return {"folder": folder_name, "uidvalidity": uidvalidity, "messages": state}
+
+    def scan_folder_headers(
+        self, mailbox_id: str, folder: str | None = None, uids: list[Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Every message in ``folder`` (or just ``uids``) as a triage row (sender, subject,
+        date, read state, unsubscribe headers), newest first. Headers only, fetched in bulk
+        with BODY.PEEK so nothing is marked read: a few round trips for thousands of
+        messages, where listing downloads each whole message."""
+        self._ensure_mailbox(mailbox_id)
+        folder_name = folder or self._config.inbox_folder
+        self._select_folder(folder_name)
+        if uids is not None:
+            uids = sorted({str(uid) for uid in uids}, key=int, reverse=True)
+        else:
+            uids = sorted(self._search_uids("ALL"), key=int, reverse=True)
         fields = " ".join(TRIAGE_HEADER_FIELDS)
         rows: list[dict[str, Any]] = []
         for start in range(0, len(uids), _BULK_UID_CHUNK):
@@ -1131,12 +1247,18 @@ def _uid_set(uids: list[str]) -> str:
 
 
 def _parse_bulk_header_fetch(data: Any) -> list[tuple[str, bytes, list[str]]]:
-    """``(uid, header_bytes, flags)`` per message from a multi-message UID FETCH.
+    """``(uid, header_bytes, flags)`` per message from a multi-message UID FETCH."""
+    return [(uid, payload, flags) for uid, payload, flags, _size in _parse_bulk_fetch(data)]
+
+
+def _parse_bulk_fetch(data: Any) -> list[tuple[str, bytes, list[str], int]]:
+    """``(uid, literal_bytes, flags, rfc822_size or -1)`` per message from a multi-message
+    UID FETCH.
 
     imaplib returns each message as ``(b'<seq> (UID n FLAGS (...) BODY[...] {len}', b'<headers>')``
     followed by ``b')'`` — or by ``b' UID n FLAGS (...))'`` when the server sends those
     items after the literal, so both parts are searched for UID and FLAGS."""
-    rows: list[tuple[str, bytes, list[str]]] = []
+    rows: list[tuple[str, bytes, list[str], int]] = []
     items = list(data or [])
     for index, item in enumerate(items):
         if not (isinstance(item, tuple) and len(item) >= 2):
@@ -1150,7 +1272,14 @@ def _parse_bulk_header_fetch(data: Any) -> list[tuple[str, bytes, list[str]]]:
             continue
         flags_match = FETCH_FLAGS_RE.search(meta)
         flags = [flag for flag in flags_match.group("flags").split() if flag] if flags_match else []
-        header = item[1] if isinstance(item[1], bytes) else str(item[1]).encode("utf-8")
-        rows.append((uid_match.group("uid"), header, flags))
+        size_match = FETCH_SIZE_RE.search(meta)
+        payload = item[1] if isinstance(item[1], bytes) else str(item[1]).encode("utf-8")
+        rows.append((uid_match.group("uid"), payload, flags, int(size_match.group("size")) if size_match else -1))
     return rows
+
+
+def _imap_quote(value: str) -> str:
+    """An IMAP quoted string (RFC 3501): backslash and double quote escaped. ASCII only,
+    no CR/LF; callers send anything else as a literal."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
