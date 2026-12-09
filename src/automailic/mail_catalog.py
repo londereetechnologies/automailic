@@ -79,6 +79,27 @@ CREATE TABLE IF NOT EXISTS catalog_selection_members (
     provider_message_id TEXT NOT NULL,
     PRIMARY KEY (tenant_id, selection_id, provider_message_id)
 );
+CREATE TABLE IF NOT EXISTS catalog_batches (
+    tenant_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL,
+    selection_id TEXT,
+    action TEXT NOT NULL,
+    target TEXT,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    report_json TEXT,
+    PRIMARY KEY (tenant_id, id)
+);
+CREATE TABLE IF NOT EXISTS catalog_batch_items (
+    tenant_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    provider_message_id TEXT NOT NULL,
+    new_provider_message_id TEXT,
+    prior_json TEXT,
+    PRIMARY KEY (tenant_id, batch_id, provider_message_id)
+);
 CREATE TABLE IF NOT EXISTS catalog_folders (
     tenant_id TEXT NOT NULL,
     mailbox_id TEXT NOT NULL,
@@ -543,6 +564,115 @@ class MailCatalog:
             "offset": max(0, int(offset)),
             "rows": rows,
         }
+
+    def selection_members(self, tenant_id: str, selection_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """A selection's record and its members still in the catalog, newest first, as raw
+        catalog rows (ids, folder, sender, read state, unsubscribe headers)."""
+        with self._lock:
+            meta = self._conn.execute(
+                "SELECT * FROM catalog_selections WHERE tenant_id = ? AND id = ?", (tenant_id, selection_id)
+            ).fetchone()
+            if meta is None:
+                raise KeyError(selection_id)
+            rows = self._conn.execute(
+                "SELECT m.* FROM catalog_selection_members s JOIN catalog_messages m "
+                "ON m.tenant_id = s.tenant_id AND m.mailbox_id = ? AND m.provider_message_id = s.provider_message_id "
+                "WHERE s.tenant_id = ? AND s.selection_id = ? ORDER BY m.date DESC",
+                (meta["mailbox_id"], tenant_id, selection_id),
+            ).fetchall()
+        return dict(meta), [dict(row) for row in rows]
+
+    def start_batch(
+        self, tenant_id: str, mailbox_id: str, *, selection_id: str | None, action: str, target: str | None
+    ) -> str:
+        batch_id = "batch_" + uuid.uuid4().hex[:12]
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO catalog_batches (tenant_id, id, mailbox_id, selection_id, action, target, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'running', ?)",
+                (tenant_id, batch_id, mailbox_id, selection_id, action, target, datetime.now(timezone.utc).isoformat()),
+            )
+        return batch_id
+
+    def record_batch_items(
+        self, tenant_id: str, batch_id: str, items: list[tuple[str, str | None, dict[str, Any] | None]]
+    ) -> None:
+        """``(provider_message_id, new id after a move or None, prior state or None)`` per item."""
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO catalog_batch_items VALUES (?, ?, ?, ?, ?)",
+                [
+                    (tenant_id, batch_id, old, new, json.dumps(prior) if prior is not None else None)
+                    for old, new, prior in items
+                ],
+            )
+
+    def finish_batch(self, tenant_id: str, batch_id: str, *, status: str, report: dict[str, Any]) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE catalog_batches SET status = ?, finished_at = ?, report_json = ? WHERE tenant_id = ? AND id = ?",
+                (status, datetime.now(timezone.utc).isoformat(), json.dumps(report, default=str), tenant_id, batch_id),
+            )
+
+    def batch(self, tenant_id: str, batch_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM catalog_batches WHERE tenant_id = ? AND id = ?", (tenant_id, batch_id)
+            ).fetchone()
+        if row is None:
+            raise KeyError(batch_id)
+        record = dict(row)
+        record["report"] = json.loads(record.pop("report_json") or "null")
+        return record
+
+    def batch_items(self, tenant_id: str, batch_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT provider_message_id, new_provider_message_id, prior_json FROM catalog_batch_items "
+                "WHERE tenant_id = ? AND batch_id = ?",
+                (tenant_id, batch_id),
+            ).fetchall()
+        return [
+            {"id": r[0], "new_id": r[1], "prior": json.loads(r[2]) if r[2] else None} for r in rows
+        ]
+
+    def list_batches(self, tenant_id: str, mailbox_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM catalog_batches WHERE tenant_id = ? AND mailbox_id = ? ORDER BY created_at DESC LIMIT ?",
+                (tenant_id, mailbox_id, max(1, min(int(limit), 100))),
+            ).fetchall()
+        out = []
+        for row in rows:
+            record = dict(row)
+            report = json.loads(record.pop("report_json") or "null") or {}
+            record["summary"] = report.get("summary")
+            out.append(record)
+        return out
+
+    def forget_messages(self, tenant_id: str, mailbox_id: str, provider_message_ids: list[str]) -> None:
+        """Drop moved-away messages from the catalog (their old ids no longer exist)."""
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "DELETE FROM catalog_messages WHERE tenant_id = ? AND mailbox_id = ? AND provider_message_id = ?",
+                [(tenant_id, mailbox_id, pid) for pid in provider_message_ids],
+            )
+
+    def set_read(self, tenant_id: str, mailbox_id: str, provider_message_ids: list[str], read: bool) -> None:
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "UPDATE catalog_messages SET read = ? WHERE tenant_id = ? AND mailbox_id = ? AND provider_message_id = ?",
+                [(1 if read else 0, tenant_id, mailbox_id, pid) for pid in provider_message_ids],
+            )
+
+    def mark_stale(self, tenant_id: str, mailbox_id: str, folders: list[str]) -> None:
+        """Make the next stats/select call refresh these folders (incrementally)."""
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "UPDATE catalog_folders SET scanned_at = '1970-01-01T00:00:00+00:00' "
+                "WHERE tenant_id = ? AND mailbox_id = ? AND folder = ?",
+                [(tenant_id, mailbox_id, folder) for folder in folders],
+            )
 
     def close(self) -> None:
         with self._lock:

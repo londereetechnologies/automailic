@@ -575,16 +575,28 @@ class ImapSmtpDriver(EmailDriver):
     def move_messages(
         self, mailbox_id: str, provider_message_ids: list[str], target_folder: str
     ) -> int:
-        """Move many messages in as few commands as the server allows: UID MOVE on a UID
-        set when the server has MOVE (Gmail does), else COPY + \\Deleted + expunge per
-        chunk. Returns how many were moved."""
+        """Move many messages in as few commands as the server allows (see
+        :meth:`move_messages_mapped`). Returns how many were moved."""
+        return len(self.move_messages_mapped(mailbox_id, provider_message_ids, target_folder))
+
+    def move_messages_mapped(
+        self, mailbox_id: str, provider_message_ids: list[str], target_folder: str
+    ) -> dict[str, str | None]:
+        """Move many messages: UID MOVE on a UID set when the server has MOVE (Gmail does),
+        else COPY + \\Deleted + expunge per chunk. Returns ``{old id: new id}`` for every
+        moved message; the new id comes from the server's COPYUID answer (UIDPLUS) and is
+        None when the server gives none. A move is undone by moving the new ids back."""
         self._ensure_mailbox(mailbox_id)
         by_folder: dict[str, list[str]] = {}
         for provider_message_id in provider_message_ids:
             folder_name, uid = self._parse_provider_message_id(provider_message_id)
             by_folder.setdefault(folder_name, []).append(uid)
         capabilities = {str(c).upper() for c in getattr(self._imap_client, "capabilities", ()) or ()}
-        moved = 0
+        # On Gmail a folder is a label, and every message is in All Mail: taking one OUT of
+        # All Mail (expunge, which MOVE does) deletes it. "Moving" from there means adding
+        # the target label, i.e. a COPY that leaves All Mail alone.
+        all_mail = self.special_folders(mailbox_id).get("all_mail") if self._is_gmail() else None
+        moved: dict[str, str | None] = {}
         for folder_name, uids in by_folder.items():
             if folder_name == target_folder:
                 continue
@@ -592,12 +604,19 @@ class ImapSmtpDriver(EmailDriver):
             for start in range(0, len(uids), _BULK_UID_CHUNK):
                 chunk = uids[start : start + _BULK_UID_CHUNK]
                 uid_set = _uid_set(chunk)
-                if "MOVE" in capabilities:
+                self._drain_response("COPYUID")
+                if all_mail is not None and folder_name == all_mail:
+                    typ, data = self._imap_client.uid("COPY", uid_set, _mailbox_arg(target_folder))
+                    self._ensure_imap_ok(typ, data)
+                    answers = [*_bytes_items(data), *self._drain_response("COPYUID")]
+                elif "MOVE" in capabilities:
                     typ, data = self._imap_client.uid("MOVE", uid_set, _mailbox_arg(target_folder))
                     self._ensure_imap_ok(typ, data)
+                    answers = [*self._drain_response("COPYUID"), *_bytes_items(data)]
                 else:
                     typ, data = self._imap_client.uid("COPY", uid_set, _mailbox_arg(target_folder))
                     self._ensure_imap_ok(typ, data)
+                    answers = [*_bytes_items(data), *self._drain_response("COPYUID")]
                     typ, data = self._imap_client.uid("STORE", uid_set, "+FLAGS", r"(\Deleted)")
                     self._ensure_imap_ok(typ, data)
                     if "UIDPLUS" in capabilities:
@@ -606,8 +625,105 @@ class ImapSmtpDriver(EmailDriver):
                     else:
                         typ, data = self._imap_client.expunge()
                     self._ensure_imap_ok(typ, data)
-                moved += len(chunk)
+                mapping = _copyuid_mapping(answers)
+                for uid in chunk:
+                    new_uid = mapping.get(int(uid))
+                    moved[self._provider_message_id(folder_name, uid)] = (
+                        self._provider_message_id(target_folder, str(new_uid)) if new_uid is not None else None
+                    )
         return moved
+
+    def set_flags_bulk(self, mailbox_id: str, provider_message_ids: list[str], flags: dict[str, bool]) -> int:
+        """Set or clear ``flags`` (read, starred, ...) on many messages with one UID STORE
+        per folder chunk. Returns how many messages it was applied to."""
+        self._ensure_mailbox(mailbox_id)
+        by_folder: dict[str, list[str]] = {}
+        for provider_message_id in provider_message_ids:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            by_folder.setdefault(folder_name, []).append(uid)
+        changes = [
+            ("+FLAGS.SILENT" if enabled else "-FLAGS.SILENT", server_flag)
+            for name, enabled in flags.items()
+            if (server_flag := _normalize_to_server_flag(name)) is not None
+        ]
+        done = 0
+        for folder_name, uids in by_folder.items():
+            self._select_folder(folder_name)
+            for start in range(0, len(uids), _FLAGS_UID_CHUNK):
+                chunk = uids[start : start + _FLAGS_UID_CHUNK]
+                for command, server_flag in changes:
+                    typ, data = self._imap_client.uid("STORE", _uid_set(chunk), command, f"({server_flag})")
+                    self._ensure_imap_ok(typ, data)
+                done += len(chunk)
+        return done
+
+    def get_flags_bulk(self, mailbox_id: str, provider_message_ids: list[str]) -> dict[str, dict[str, bool]]:
+        """``{id: {read, starred, draft, answered}}`` for many messages, one UID FETCH FLAGS
+        per folder chunk. Messages no longer there are left out."""
+        self._ensure_mailbox(mailbox_id)
+        by_folder: dict[str, list[str]] = {}
+        for provider_message_id in provider_message_ids:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            by_folder.setdefault(folder_name, []).append(uid)
+        result: dict[str, dict[str, bool]] = {}
+        for folder_name, uids in by_folder.items():
+            self._select_folder(folder_name)
+            for start in range(0, len(uids), _FLAGS_UID_CHUNK):
+                typ, data = self._imap_client.uid("FETCH", _uid_set(uids[start : start + _FLAGS_UID_CHUNK]), "(UID FLAGS)")
+                self._ensure_imap_ok(typ, data)
+                for item in data or []:
+                    line = item[0] if isinstance(item, tuple) else item
+                    text = line.decode("utf-8", errors="ignore") if isinstance(line, bytes) else str(line or "")
+                    uid_match = FETCH_UID_RE.search(text)
+                    if uid_match is None:
+                        continue
+                    flags_match = FETCH_FLAGS_RE.search(text)
+                    flags = flags_match.group("flags").split() if flags_match else []
+                    result[self._provider_message_id(folder_name, uid_match.group("uid"))] = self._normalize_flags(flags)
+        return result
+
+    def special_folders(self, mailbox_id: str) -> dict[str, str | None]:
+        """Where archive, trash, spam and "all mail" live: the configured archive/trash
+        names, and the server's special-use flags (RFC 6154: \\Junk, \\All) for the rest,
+        falling back to common names."""
+        self._ensure_mailbox(mailbox_id)
+        typ, data = self._imap_client.list()
+        self._ensure_imap_ok(typ, data)
+        by_use: dict[str, str] = {}
+        names: list[str] = []
+        for item in data or []:
+            name = _parse_list_mailbox_name(item)
+            names.append(name)
+            head = item[0] if isinstance(item, tuple) else item
+            text = head.decode("utf-8", errors="ignore") if isinstance(head, bytes) else str(head or "")
+            flags_match = re.match(r"\s*\((?P<flags>[^)]*)\)", text)
+            for flag in (flags_match.group("flags").split() if flags_match else []):
+                by_use.setdefault(flag.lower(), name)
+        lowered = {name.lower(): name for name in names}
+        spam = by_use.get("\\junk") or next(
+            (lowered[c] for c in ("[gmail]/spam", "[google mail]/spam", "junk", "junk email", "junk e-mail", "spam", "inbox.junk", "inbox.spam") if c in lowered),
+            None,
+        )
+        return {
+            "archive": self._config.archive_folder,
+            "trash": self._config.trash_folder,
+            "spam": spam,
+            "all_mail": by_use.get("\\all"),
+        }
+
+    def _drain_response(self, code: str) -> list[bytes]:
+        """Take (and clear) the untagged ``[code ...]`` answers imaplib has collected."""
+        response = getattr(self._imap_client, "response", None)
+        if not callable(response):
+            return []
+        try:
+            _typ, values = response(code)
+        except Exception:  # noqa: BLE001 - a client without response codes just gives no mapping
+            return []
+        # imaplib files "* OK [COPYUID 7 1:2 9:10]" under COPYUID with the keyword stripped
+        # ("7 1:2 9:10"); put it back so one parser reads both these and tagged answers.
+        prefix = code.encode("ascii") + b" "
+        return [item if item.upper().startswith(prefix) else prefix + item for item in _bytes_items(values)]
 
     def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
         self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
@@ -1230,6 +1346,45 @@ def _normalize_to_server_flag(flag_name: str) -> str | None:
         "answered": r"\Answered",
     }
     return mapping.get(flag_name)
+
+
+_COPYUID_RE = re.compile(r"COPYUID\s+\d+\s+(?P<src>[\d:,]+)\s+(?P<dst>[\d:,]+)", re.IGNORECASE)
+
+
+def _bytes_items(values: Any) -> list[bytes]:
+    items = []
+    for value in values or []:
+        if isinstance(value, tuple):
+            value = value[0]
+        if isinstance(value, bytes):
+            items.append(value)
+        elif isinstance(value, str):
+            items.append(value.encode("utf-8", errors="ignore"))
+    return items
+
+
+def _expand_uid_set(text: str) -> list[int]:
+    numbers: list[int] = []
+    for part in text.split(","):
+        if ":" in part:
+            low, high = (int(x) for x in part.split(":", 1))
+            step = 1 if high >= low else -1
+            numbers.extend(range(low, high + step, step))
+        elif part:
+            numbers.append(int(part))
+    return numbers
+
+
+def _copyuid_mapping(answers: list[bytes]) -> dict[int, int]:
+    """``{source uid: destination uid}`` from COPYUID answers (RFC 4315): the two sets
+    list corresponding UIDs in the same order."""
+    mapping: dict[int, int] = {}
+    for answer in answers:
+        for match in _COPYUID_RE.finditer(answer.decode("ascii", errors="ignore")):
+            sources, targets = _expand_uid_set(match.group("src")), _expand_uid_set(match.group("dst"))
+            if len(sources) == len(targets):
+                mapping.update(zip(sources, targets))
+    return mapping
 
 
 def _uid_set(uids: list[str]) -> str:

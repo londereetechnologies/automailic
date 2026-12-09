@@ -646,6 +646,14 @@ async def bootstrap_tenant(runtime: RuntimeServices, tenant_id: str) -> None:
             CatalogToolService(runtime.mail_catalog_service, runtime.email_tool_service),
             persist=False,
         )
+        from automailic.batch_tools import BatchService, register_batch_tools  # noqa: PLC0415
+
+        await register_batch_tools(
+            runtime.tool_registry,
+            tenant_id,
+            BatchService(runtime.mail_catalog_service, runtime.driver_manager, runtime.email_tool_service),
+            persist=False,
+        )
     if runtime.backup_coordinator is not None:
         await register_backup_tools(runtime.tool_registry, tenant_id, runtime.backup_coordinator, persist=False)
     if runtime.secret_vault is not None:
