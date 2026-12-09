@@ -86,7 +86,34 @@ def server_instructions(url: str, scopes: set[str] | None = None) -> str:
             "admin_status attention.secrets_needed, request_secret_entry gives a one-time link where the user "
             "types it into automailic directly."
         )
+    if "mail:triage" in granted:
+        text += (
+            "\n\nTRIAGE (whole mailbox): mail_stats counts every message on the mail server, grouped; start "
+            "with totals, then the biggest senders, domains or years, and report only numbers it returns. "
+            "select_mail saves a filter's matches as a selection; check its sample, then request_batch asks "
+            "automailic to archive/move/spam/mark/unsubscribe them. A request is not an action: the operator "
+            "approves or denies it in automailic, so say where (the chat it names) and confirm the outcome "
+            "with list_batches. Spam is for real junk only, never mail that is merely promotional."
+        )
     return text
+
+
+# Whole-mailbox triage filters (mail_catalog.CatalogFilter), shared by mail_stats and select_mail.
+_FilterFolders = Annotated[
+    list[str] | None, Field(description="Folders to cover (default ['INBOX']), e.g. ['INBOX', '[Gmail]/All Mail'].")
+]
+_FilterUnread = Annotated[bool | None, Field(description="true: only unread; false: only read.")]
+_FilterSenders = Annotated[
+    list[str] | None, Field(description="Only these sender addresses; '*' wildcards, e.g. '*@news.example.com'.")
+]
+_FilterDomains = Annotated[list[str] | None, Field(description="Only these sender domains (subdomains included).")]
+_FilterSubject = Annotated[list[str] | None, Field(description="Subject contains any of these (case-insensitive).")]
+_FilterUnsub = Annotated[bool | None, Field(description="true: only mail with a List-Unsubscribe header.")]
+_FilterList = Annotated[str | None, Field(description="List-Id header contains this.")]
+_FilterSince = Annotated[str | None, Field(description="On or after: ISO date, or '90d', '6m', '1y'.")]
+_FilterUntil = Annotated[str | None, Field(description="Before: ISO date, or '1y' (older than a year).")]
+_FilterExSenders = Annotated[list[str] | None, Field(description="Leave out these senders (wildcards allowed).")]
+_FilterExDomains = Annotated[list[str] | None, Field(description="Leave out these domains.")]
 
 
 def neutralize(text: Any) -> str:
@@ -880,6 +907,114 @@ def build_server(
             ),
         }
 
+    # ------------------------------------------------------------------ whole-mailbox triage (mail:triage)
+
+    def _filters(**values: Any) -> dict[str, Any]:
+        return {key: value for key, value in values.items() if value not in (None, [])}
+
+    async def mail_stats(
+        group_by: Annotated[
+            Literal["sender", "domain", "list", "month", "year", "folder", "read", "unsubscribe"],
+            Field(description="How to group the counts."),
+        ] = "sender",
+        order_by: Annotated[Literal["count", "unread", "newest"], Field(description="Sort the groups by.")] = "count",
+        limit: Annotated[int, Field(ge=1, le=200, description="How many groups to return.")] = 25,
+        folders: _FilterFolders = None,
+        unread: _FilterUnread = None,
+        senders: _FilterSenders = None,
+        domains: _FilterDomains = None,
+        subject_contains: _FilterSubject = None,
+        has_unsubscribe: _FilterUnsub = None,
+        list_id_contains: _FilterList = None,
+        since: _FilterSince = None,
+        until: _FilterUntil = None,
+        exclude_senders: _FilterExSenders = None,
+        exclude_domains: _FilterExDomains = None,
+        mailbox_id: Annotated[str | None, Field(description="Default: your connected mailbox.")] = None,
+    ) -> dict[str, Any]:
+        """Count the operator's WHOLE mailbox (every message on the server, not only what automailic
+        ingested), grouped by sender, domain, list, month, year, folder, read state or unsubscribe header.
+        Start here: totals, then the biggest groups. Report only numbers this returns. Read-only.
+        status 'building' means the first scan of a folder is still running: ask again in a minute."""
+        return await call(
+            client.triage_stats(
+                group_by=group_by, order_by=order_by, limit=limit, mailbox_id=mailbox_id,
+                **_filters(
+                    folders=folders, unread=unread, senders=senders, domains=domains, subject_contains=subject_contains,
+                    has_unsubscribe=has_unsubscribe, list_id_contains=list_id_contains, since=since, until=until,
+                    exclude_senders=exclude_senders, exclude_domains=exclude_domains,
+                ),
+            )
+        ) or {}
+
+    async def select_mail(
+        name: Annotated[str, Field(description="A short label, e.g. 'Startup Grind newsletters'.")],
+        folders: _FilterFolders = None,
+        unread: _FilterUnread = None,
+        senders: _FilterSenders = None,
+        domains: _FilterDomains = None,
+        subject_contains: _FilterSubject = None,
+        has_unsubscribe: _FilterUnsub = None,
+        list_id_contains: _FilterList = None,
+        since: _FilterSince = None,
+        until: _FilterUntil = None,
+        exclude_senders: _FilterExSenders = None,
+        exclude_domains: _FilterExDomains = None,
+        preview: Annotated[int, Field(ge=0, le=50, description="How many of its messages to show.")] = 10,
+        mailbox_id: Annotated[str | None, Field(description="Default: your connected mailbox.")] = None,
+    ) -> dict[str, Any]:
+        """Save the messages matching a filter as a selection (a fixed snapshot) and show its counts, top
+        senders and a sample. A batch acts on a selection. Changes no mail. Check the sample before
+        requesting a batch: if it caught mail it shouldn't, select again with exclude_senders/domains."""
+        return await call(
+            client.triage_select(
+                name=name, preview=preview, mailbox_id=mailbox_id,
+                **_filters(
+                    folders=folders, unread=unread, senders=senders, domains=domains, subject_contains=subject_contains,
+                    has_unsubscribe=has_unsubscribe, list_id_contains=list_id_contains, since=since, until=until,
+                    exclude_senders=exclude_senders, exclude_domains=exclude_domains,
+                ),
+            )
+        ) or {}
+
+    async def get_selection(
+        selection_id: Annotated[str, Field(description="From select_mail.")],
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=100)] = 25,
+    ) -> dict[str, Any]:
+        """Page through a selection's messages (newest first) with its counts and top senders. Read-only."""
+        return await call(client.triage_selection(selection_id, offset=offset, limit=limit)) or {}
+
+    async def request_batch(
+        selection_id: Annotated[str, Field(description="From select_mail.")],
+        action: Annotated[
+            Literal["archive", "move", "spam", "mark_read", "mark_unread", "star", "unstar", "unsubscribe"],
+            Field(description="What to do to every message in the selection."),
+        ],
+        folder: Annotated[str | None, Field(description="Target folder; required for move.")] = None,
+    ) -> dict[str, Any]:
+        """ASK automailic to run a batch action on a selection. Nothing changes yet: automailic shows the
+        operator an approval card (in the chat it names) and runs the batch only if they approve it
+        there. Tell the user where to approve it, then check list_batches for the result. Archive, move,
+        spam and marks can be undone (request_undo); unsubscribe can't. Never request spam for mail
+        that is merely promotional."""
+        return await call(client.triage_request_batch(selection_id, action, folder=folder)) or {}
+
+    async def request_undo(
+        batch_id: Annotated[str, Field(description="From list_batches.")],
+    ) -> dict[str, Any]:
+        """ASK automailic to undo a finished batch (moves messages back or restores flags). Like
+        request_batch, it runs only after the operator approves it in automailic."""
+        return await call(client.triage_request_undo(batch_id)) or {}
+
+    async def list_batches(
+        limit: Annotated[int, Field(ge=1, le=50)] = 10,
+        mailbox_id: Annotated[str | None, Field(description="Default: your connected mailbox.")] = None,
+    ) -> dict[str, Any]:
+        """Recent batches and their status (running, done, failed, undone) with a summary. A request
+        still waiting for approval doesn't appear until it is approved. Read-only."""
+        return await call(client.triage_batches(mailbox_id=mailbox_id, limit=limit)) or {}
+
     tools: list[tuple[Callable[..., Any], ToolAnnotations, str]] = [
         (whoami, read_only, "Who am I in automailic"),
         (list_conversations, read_only, "List conversations"),
@@ -913,6 +1048,15 @@ def build_server(
             (get_program, read_only, "Read an automation program"),
             (explain_message, read_only, "Explain how a message was handled"),
             (request_secret_entry, additive, "Link for entering a secret"),
+        ]
+    if scopes is not None and "mail:triage" in scopes:
+        tools += [
+            (mail_stats, read_only, "Count the whole mailbox"),
+            (select_mail, additive, "Select mail for a batch"),
+            (get_selection, read_only, "Page through a selection"),
+            (request_batch, additive, "Request a batch action (owner approves)"),
+            (request_undo, additive, "Request undo of a batch (owner approves)"),
+            (list_batches, read_only, "List batches"),
         ]
     for fn, annotations, title in tools:
         server.add_tool(fn, name=fn.__name__, title=title, annotations=annotations, structured_output=False)

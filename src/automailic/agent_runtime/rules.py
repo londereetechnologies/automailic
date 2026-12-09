@@ -60,6 +60,9 @@ class RuntimeRulesMixin:
         *,
         latest_message_id: str | None,
     ) -> tuple[ConversationRecord, AgentRunRecord, AgentExecutionResult | None]:
+        requested = bridge_tool_request(trigger_event)
+        if requested is not None:
+            return await self._apply_bridge_tool_request(tenant_id, conversation, run, trigger_event, turns, requested)
         if rule_evaluation is None or rule_evaluation.merged_effects.force_tool is None:
             return conversation, run, None
 
@@ -119,6 +122,38 @@ class RuntimeRulesMixin:
         capture_as = force_tool.get("capture_as")
         if isinstance(capture_as, str) and capture_as and outcome.status == ToolInvocationStatus.COMPLETED:
             conversation = await self._capture_entity(conversation, capture_as, outcome)
+        return conversation, updated_run, None
+
+    async def _apply_bridge_tool_request(
+        self,
+        tenant_id: str,
+        conversation: ConversationRecord,
+        run: AgentRunRecord,
+        trigger_event: Event,
+        turns: int,
+        requested: dict[str, Any],
+    ) -> tuple[ConversationRecord, AgentRunRecord, AgentExecutionResult | None]:
+        """Make the one call a connected app asked for (see :func:`bridge_tool_request`), once,
+        before any model turn. It is approval-gated, so the run parks on the owner's card;
+        approving resumes it the usual way."""
+        signature = f"bridge:{trigger_event.id}"
+        applied = list(conversation.metadata.get("applied_force_tool_rules", []))
+        if signature in applied:
+            return conversation, run, None
+        conversation = await self._persistence.upsert_conversation(
+            conversation.model_copy(update={"metadata": {**conversation.metadata, "applied_force_tool_rules": [*applied, signature]}})
+        )
+        conversation = await self._ensure_forced_tool_reachable(tenant_id, conversation, requested["tool_name"])
+        outcome = await self._tool_registry.invoke_tool(
+            conversation.id,
+            run.id,
+            requested["tool_name"],
+            requested["arguments"],
+            reason=f"requested by {requested.get('app_name') or 'a connected app'}",
+        )
+        updated_run = await self._update_run_after_tool(run, outcome)
+        if outcome.status == ToolInvocationStatus.PENDING_APPROVAL:
+            return conversation, updated_run, await self._pause_for_approval(conversation, updated_run, outcome, turns)
         return conversation, updated_run, None
 
     async def _ensure_forced_tool_reachable(
@@ -292,3 +327,30 @@ class RuntimeRulesMixin:
         metadata = dict(fresh.metadata)
         metadata["entities"] = entities
         return await self._persistence.upsert_conversation(fresh.model_copy(update={"metadata": metadata}))
+
+
+#: Tools a connected app (the Claude Code bridge) may ask automailic to call. Each is
+#: approval-gated: the request becomes an approval card, never an action by itself.
+BRIDGE_REQUESTABLE_TOOLS = frozenset({"mail.batch", "mail.undo_batch"})
+
+
+def bridge_tool_request(event: Event) -> dict[str, Any] | None:
+    """The tool call a bridge route attached to a chat message, if any.
+
+    Only server code sets this: the bridge's triage routes build the event themselves, and
+    no route copies client-supplied metadata into a chat event. The tool must be on the
+    allowlist above, so the most a request can do is put an approval card in front of the owner.
+    """
+    if event.type != EventType.USER_CHAT:
+        return None
+    metadata = event.metadata or {}
+    if metadata.get("via") != "claude_code_bridge":
+        return None
+    request = metadata.get("requested_tool")
+    if not isinstance(request, dict):
+        return None
+    tool_name = request.get("tool_name")
+    arguments = request.get("arguments")
+    if tool_name not in BRIDGE_REQUESTABLE_TOOLS or not isinstance(arguments, dict):
+        return None
+    return {"tool_name": tool_name, "arguments": dict(arguments), "app_name": metadata.get("app_name")}
