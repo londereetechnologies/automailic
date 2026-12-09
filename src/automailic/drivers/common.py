@@ -249,3 +249,38 @@ def _split_mime_type(mime_type: str) -> tuple[str, str]:
 
 def _html_to_text_fallback(html: str) -> str:
     return " ".join(html.replace("<", " ").replace(">", " ").split())
+
+
+# Headers a whole-folder triage scan reads per message (``header_row``): enough to group by
+# sender, show what the mail is about and offer unsubscribe, without downloading bodies.
+TRIAGE_HEADER_FIELDS = ("FROM", "SUBJECT", "DATE", "LIST-UNSUBSCRIBE", "LIST-UNSUBSCRIBE-POST", "LIST-ID")
+
+
+def header_row(provider_message_id: str, header_bytes: bytes, *, read: bool) -> dict[str, Any]:
+    """One triage-scan row from a message's raw header block (see TRIAGE_HEADER_FIELDS)."""
+    message = BytesParser(policy=policy.default).parsebytes(header_bytes, headersonly=True)
+
+    def text(name: str) -> str:
+        try:
+            value = message.get(name)
+        except Exception:  # noqa: BLE001 - a malformed header must not sink the scan
+            return ""
+        return " ".join(str(value or "").split())
+
+    from_address, from_name = parse_from_header(text("From"))
+    try:
+        date = parse_message_date(text("Date") or None).isoformat()
+    except Exception:  # noqa: BLE001 - unparseable Date: sort it last rather than fail
+        date = None
+    return {
+        "provider_message_id": provider_message_id,
+        "from_address": from_address.lower(),
+        "from_name": from_name,
+        "subject": text("Subject"),
+        "date": date,
+        "read": read,
+        "list_unsubscribe": text("List-Unsubscribe") or None,
+        "list_unsubscribe_post": "one-click" in text("List-Unsubscribe-Post").lower(),
+        "list_id": text("List-Id") or None,
+    }
+

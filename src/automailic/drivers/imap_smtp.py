@@ -20,7 +20,9 @@ from automailic.drivers.common import (
     build_message_list_item,
     build_mime_message,
     collect_recipient_addresses,
+    TRIAGE_HEADER_FIELDS,
     get_attachment_bytes,
+    header_row,
     parse_rfc822_message,
     serialize_message,
 )
@@ -45,6 +47,10 @@ from automailic.email import EmailModel
 
 FETCH_FLAGS_RE = re.compile(r"FLAGS\s+\((?P<flags>[^)]*)\)")
 APPEND_UID_RE = re.compile(r"APPENDUID\s+\d+\s+(?P<uid>\d+)")
+FETCH_UID_RE = re.compile(r"\bUID\s+(?P<uid>\d+)")
+# UIDs per FETCH/MOVE command in bulk operations: keeps each command line well under
+# server limits while turning thousands of messages into a handful of round trips.
+_BULK_UID_CHUNK = 500
 
 # Poll interval for IDLE check loop (seconds).  A short interval keeps
 # idle_wait responsive while still yielding the GIL often enough for tests.
@@ -418,6 +424,74 @@ class ImapSmtpDriver(EmailDriver):
         self._ensure_imap_ok(typ, data)
         typ, data = self._imap_client.expunge()
         self._ensure_imap_ok(typ, data)
+
+    def scan_folder_headers(self, mailbox_id: str, folder: str | None = None) -> list[dict[str, Any]]:
+        """Every message in ``folder`` as a triage row (sender, subject, date, read state,
+        unsubscribe headers), newest first. Headers only, fetched in bulk with BODY.PEEK so
+        nothing is marked read: a few round trips for thousands of messages, where listing
+        downloads each whole message."""
+        self._ensure_mailbox(mailbox_id)
+        folder_name = folder or self._config.inbox_folder
+        self._select_folder(folder_name)
+        uids = sorted(self._search_uids("ALL"), key=int, reverse=True)
+        fields = " ".join(TRIAGE_HEADER_FIELDS)
+        rows: list[dict[str, Any]] = []
+        for start in range(0, len(uids), _BULK_UID_CHUNK):
+            chunk = uids[start : start + _BULK_UID_CHUNK]
+            typ, data = self._imap_client.uid(
+                "FETCH", _uid_set(chunk), f"(UID FLAGS BODY.PEEK[HEADER.FIELDS ({fields})])"
+            )
+            self._ensure_imap_ok(typ, data)
+            by_uid = {uid: (header, flags) for uid, header, flags in _parse_bulk_header_fetch(data)}
+            for uid in chunk:
+                if uid not in by_uid:
+                    continue  # expunged between SEARCH and FETCH
+                header, flags = by_uid[uid]
+                rows.append(
+                    header_row(
+                        self._provider_message_id(folder_name, uid),
+                        header,
+                        read="\\seen" in {flag.lower() for flag in flags},
+                    )
+                )
+        return rows
+
+    def move_messages(
+        self, mailbox_id: str, provider_message_ids: list[str], target_folder: str
+    ) -> int:
+        """Move many messages in as few commands as the server allows: UID MOVE on a UID
+        set when the server has MOVE (Gmail does), else COPY + \\Deleted + expunge per
+        chunk. Returns how many were moved."""
+        self._ensure_mailbox(mailbox_id)
+        by_folder: dict[str, list[str]] = {}
+        for provider_message_id in provider_message_ids:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            by_folder.setdefault(folder_name, []).append(uid)
+        capabilities = {str(c).upper() for c in getattr(self._imap_client, "capabilities", ()) or ()}
+        moved = 0
+        for folder_name, uids in by_folder.items():
+            if folder_name == target_folder:
+                continue
+            self._select_folder(folder_name)
+            for start in range(0, len(uids), _BULK_UID_CHUNK):
+                chunk = uids[start : start + _BULK_UID_CHUNK]
+                uid_set = _uid_set(chunk)
+                if "MOVE" in capabilities:
+                    typ, data = self._imap_client.uid("MOVE", uid_set, _mailbox_arg(target_folder))
+                    self._ensure_imap_ok(typ, data)
+                else:
+                    typ, data = self._imap_client.uid("COPY", uid_set, _mailbox_arg(target_folder))
+                    self._ensure_imap_ok(typ, data)
+                    typ, data = self._imap_client.uid("STORE", uid_set, "+FLAGS", r"(\Deleted)")
+                    self._ensure_imap_ok(typ, data)
+                    if "UIDPLUS" in capabilities:
+                        # Expunge only these messages, not anything else flagged \Deleted.
+                        typ, data = self._imap_client.uid("EXPUNGE", uid_set)
+                    else:
+                        typ, data = self._imap_client.expunge()
+                    self._ensure_imap_ok(typ, data)
+                moved += len(chunk)
+        return moved
 
     def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
         self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
@@ -1040,3 +1114,43 @@ def _normalize_to_server_flag(flag_name: str) -> str | None:
         "answered": r"\Answered",
     }
     return mapping.get(flag_name)
+
+
+def _uid_set(uids: list[str]) -> str:
+    """A compact IMAP UID set: ``["1", "2", "3", "7"]`` -> ``"1:3,7"``."""
+    numbers = sorted({int(uid) for uid in uids})
+    parts: list[str] = []
+    index = 0
+    while index < len(numbers):
+        end = index
+        while end + 1 < len(numbers) and numbers[end + 1] == numbers[end] + 1:
+            end += 1
+        parts.append(str(numbers[index]) if end == index else f"{numbers[index]}:{numbers[end]}")
+        index = end + 1
+    return ",".join(parts)
+
+
+def _parse_bulk_header_fetch(data: Any) -> list[tuple[str, bytes, list[str]]]:
+    """``(uid, header_bytes, flags)`` per message from a multi-message UID FETCH.
+
+    imaplib returns each message as ``(b'<seq> (UID n FLAGS (...) BODY[...] {len}', b'<headers>')``
+    followed by ``b')'`` — or by ``b' UID n FLAGS (...))'`` when the server sends those
+    items after the literal, so both parts are searched for UID and FLAGS."""
+    rows: list[tuple[str, bytes, list[str]]] = []
+    items = list(data or [])
+    for index, item in enumerate(items):
+        if not (isinstance(item, tuple) and len(item) >= 2):
+            continue
+        prefix = item[0].decode("utf-8", errors="ignore") if isinstance(item[0], bytes) else str(item[0])
+        trailer = items[index + 1] if index + 1 < len(items) else b""
+        trailer_text = trailer.decode("utf-8", errors="ignore") if isinstance(trailer, bytes) else ""
+        meta = f"{prefix} {trailer_text}"
+        uid_match = FETCH_UID_RE.search(meta)
+        if uid_match is None:
+            continue
+        flags_match = FETCH_FLAGS_RE.search(meta)
+        flags = [flag for flag in flags_match.group("flags").split() if flag] if flags_match else []
+        header = item[1] if isinstance(item[1], bytes) else str(item[1]).encode("utf-8")
+        rows.append((uid_match.group("uid"), header, flags))
+    return rows
+
