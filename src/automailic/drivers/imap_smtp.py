@@ -286,7 +286,7 @@ class ImapSmtpDriver(EmailDriver):
         email_message = build_mime_message(self._config.email_address, message)
         raw_bytes = serialize_message(email_message)
         typ, data = self._imap_client.append(
-            self._config.drafts_folder,
+            _mailbox_arg(self._config.drafts_folder),
             r"(\Draft)",
             datetime.now(),
             raw_bytes,
@@ -365,18 +365,18 @@ class ImapSmtpDriver(EmailDriver):
         # parent_id (an existing mailbox name) nests via the hierarchy delimiter.
         self._ensure_mailbox(mailbox_id)
         full_name = f"{parent_id}/{name}" if parent_id else name
-        typ, data = self._imap_client.create(full_name)
+        typ, data = self._imap_client.create(_mailbox_arg(full_name))
         self._ensure_imap_ok(typ, data)
         return full_name
 
     def delete_folder(self, mailbox_id: str, folder_id: str) -> None:
         self._ensure_mailbox(mailbox_id)
-        typ, data = self._imap_client.delete(folder_id)
+        typ, data = self._imap_client.delete(_mailbox_arg(folder_id))
         self._ensure_imap_ok(typ, data)
 
     def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
         self._ensure_mailbox(mailbox_id)
-        typ, data = self._imap_client.rename(folder_id, new_name)
+        typ, data = self._imap_client.rename(_mailbox_arg(folder_id), _mailbox_arg(new_name))
         self._ensure_imap_ok(typ, data)
 
     def set_flags(
@@ -409,10 +409,10 @@ class ImapSmtpDriver(EmailDriver):
         self._select_folder(folder_name)
         move_method = getattr(self._imap_client, "move", None)
         if callable(move_method):
-            typ, data = move_method(uid, target_folder)
+            typ, data = move_method(uid, _mailbox_arg(target_folder))
             self._ensure_imap_ok(typ, data)
             return
-        typ, data = self._imap_client.uid("COPY", uid, target_folder)
+        typ, data = self._imap_client.uid("COPY", uid, _mailbox_arg(target_folder))
         self._ensure_imap_ok(typ, data)
         typ, data = self._imap_client.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
         self._ensure_imap_ok(typ, data)
@@ -750,7 +750,7 @@ class ImapSmtpDriver(EmailDriver):
         self._smtp_client.login(username, password)
 
     def _select_folder(self, folder_name: str) -> None:
-        typ, data = self._imap_client.select(folder_name)
+        typ, data = self._imap_client.select(_mailbox_arg(folder_name))
         self._ensure_imap_ok(typ, data)
 
     def _search_uids(self, criteria: str) -> list[str]:
@@ -808,7 +808,8 @@ class ImapSmtpDriver(EmailDriver):
 
     def _parse_provider_message_id(self, provider_message_id: str) -> tuple[str, str]:
         if ":" in provider_message_id:
-            folder_name, uid = provider_message_id.split(":", 1)
+            # The UID is numeric and comes last; a folder name may itself contain ':'.
+            folder_name, uid = provider_message_id.rsplit(":", 1)
             return folder_name, uid
         return self._config.inbox_folder, provider_message_id
 
@@ -961,12 +962,74 @@ def _flatten_imap_data(data: Any) -> str:
     return " ".join(parts)
 
 
-def _parse_list_mailbox_name(item: bytes | str) -> str:
+# The mailbox name ends a LIST response line: a quoted string (with \\ and \" escapes) or
+# a bare atom. Literal ({n}) names arrive as a separate tuple element from imaplib.
+_LIST_QUOTED_NAME_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*$')
+
+
+def _parse_list_mailbox_name(item: bytes | str | tuple[Any, ...]) -> str:
+    if isinstance(item, tuple):
+        literal = item[-1]
+        text = literal.decode("utf-8", errors="ignore") if isinstance(literal, bytes) else str(literal)
+        return _decode_mailbox_name(text)
     text = item.decode("utf-8", errors="ignore") if isinstance(item, bytes) else str(item)
-    matches = re.findall(r'"([^"]+)"', text)
-    if matches:
-        return matches[-1]
-    return text.rsplit(" ", 1)[-1]
+    match = _LIST_QUOTED_NAME_RE.search(text)
+    if match:
+        raw = re.sub(r"\\(.)", r"\1", match.group(1))
+    else:
+        raw = text.rsplit(" ", 1)[-1]
+    return _decode_mailbox_name(raw)
+
+
+def _encode_mailbox_name(name: str) -> str:
+    """Encode a folder name as IMAP modified UTF-7 (RFC 3501 §5.1.3).
+
+    Printable ASCII passes through ("&" becomes "&-"); any other run of characters becomes
+    "&" + base64 of its UTF-16BE bytes with "," for "/" and no padding + "-".
+    """
+    out: list[str] = []
+    pending: list[str] = []
+
+    def flush() -> None:
+        if pending:
+            encoded = base64.b64encode("".join(pending).encode("utf-16-be")).decode("ascii")
+            out.append("&" + encoded.rstrip("=").replace("/", ",") + "-")
+            pending.clear()
+
+    for char in name:
+        if 0x20 <= ord(char) <= 0x7E:
+            flush()
+            out.append("&-" if char == "&" else char)
+        else:
+            pending.append(char)
+    flush()
+    return "".join(out)
+
+
+def _decode_mailbox_name(name: str) -> str:
+    """Decode IMAP modified UTF-7 back to text; a malformed name is returned unchanged."""
+
+    def replace(match: re.Match[str]) -> str:
+        chunk = match.group(1)
+        if not chunk:
+            return "&"
+        padded = chunk.replace(",", "/") + "=" * (-len(chunk) % 4)
+        return base64.b64decode(padded).decode("utf-16-be")
+
+    try:
+        return re.sub(r"&([A-Za-z0-9+,]*)-", replace, name)
+    except (ValueError, UnicodeDecodeError):
+        return name
+
+
+def _mailbox_arg(name: str) -> str:
+    """A folder name as an IMAP command argument: modified UTF-7, always quoted.
+
+    imaplib sends arguments verbatim, so an unquoted name with a space ("Job Offers",
+    Gmail's "[Gmail]/All Mail") is rejected by the server as a parse error.
+    """
+    encoded = _encode_mailbox_name(name)
+    return '"' + encoded.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def _normalize_to_server_flag(flag_name: str) -> str | None:
