@@ -185,7 +185,7 @@ def test_a_batch_request_becomes_an_approval_card_and_runs_only_once_approved(tm
         assert asked.status_code == 200, asked.text
         body = asked.json()
         assert body["status"] == "awaiting_approval", body
-        assert body["request_id"] and "triage requests" in body["where"]
+        assert body["request_id"] and "Triage requests from Claude Code" in body["where"]
 
         async def events():
             return await runtime.persistence.list_events(TENANT, body["conversation_id"])
@@ -293,6 +293,7 @@ def test_cli_grants_triage_and_counts_selects_and_lists(cli_workspace, monkeypat
     selected = runner.invoke(cli_module.app, ["triage", "select", "shop", "--domain", "shop.example", "--unread"])
     assert selected.exit_code == 0, selected.output
     assert "1 message(s)" in selected.output and "automailic triage batch sel_" in selected.output
+    assert "  * 2026-11-01  deals@shop.example" in selected.output  # unread mark and sender shown
     selection_id = selected.output.split()[1].rstrip(":")
     paged = runner.invoke(cli_module.app, ["triage", "selection", selection_id, "--json"])
     assert json.loads(paged.output)["rows"][0]["subject_untrusted"] == INJECTION

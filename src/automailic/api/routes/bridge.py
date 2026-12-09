@@ -1060,7 +1060,7 @@ def register(app, deps):
 
     # ------------------------------------------------------------------ whole-mailbox triage (mail:triage)
     # Counts and selections come straight from the mail catalog. A batch or an undo is only a
-    # request: it becomes an approval card in a "<app> triage requests" chat in automailic, and
+    # request: it becomes an approval card in a "Triage requests from <app>" chat in automailic, and
     # runs when the owner approves it there (docs/claude-admin-console.md, owner decision 1).
 
     _TRIAGE_TRUST_NOTICE = (
@@ -1201,7 +1201,7 @@ def register(app, deps):
         return {"mailbox_id": resolved_mailbox, "batches": rows}
 
     async def _triage_conversation(request: Request, resolved_tenant_id: str) -> tuple[ConversationRecord, str, str]:
-        """This app's "<app> triage requests" chat, created on first use: where its batch
+        """This app's "Triage requests from <app>" chat, created on first use: where its batch
         requests appear as approval cards. Returns (conversation, acting user id, app name)."""
         record = _session(request)
         app_id = record.app_id if record is not None and record.app_id else "operator"
@@ -1227,7 +1227,7 @@ def register(app, deps):
             state=ConversationState.ACTIVE,
             automation_mode=AutomationMode.ASSISTED,
             root_message_id=root_message_id,
-            subject=f"{app_name} triage requests",
+            subject=f"Triage requests from {app_name}",
             participants=[],
             labels=[],
             metadata={"conversation_type": "general", "bridge_app_id": app_id, **visibility.owner_metadata(request, mailbox)},

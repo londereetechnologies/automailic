@@ -724,9 +724,9 @@ def _building(data: dict[str, Any]) -> bool:
 
 def _print_rows(rows: list[dict[str, Any]]) -> None:
     for row in rows:
-        mark = " " if row.get("read") else "*"
+        mark = "*" if row.get("unread") else " "
         typer.echo(
-            f"  {mark} {str(row.get('date') or '')[:10]}  {str(row.get('from_address') or '')[:40]:40}  "
+            f"  {mark} {str(row.get('date') or '')[:10]}  {str(row.get('from') or '')[:40]:40}  "
             f"\"{str(row.get('subject_untrusted') or '')[:70]}\""
         )
 
