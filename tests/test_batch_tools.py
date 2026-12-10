@@ -278,3 +278,66 @@ def test_mail_batch_waits_for_one_approval_card_with_the_preview(tmp_path) -> No
     assert blocked["preview"]["kind"] == "summary" and blocked["arguments"]["selection_id"] == selection_id
     requested = [e for e in events if e.type.value == "approval.requested"][-1].payload.model_dump()
     assert requested["description"].startswith("Mark ") and requested["description"].endswith("messages read")
+
+
+# --- a dropped or timed-out bulk connection ---------------------------------------------
+
+
+class _TimesOutOnce(UidPlusImap):
+    """A server whose first UID STORE times out mid-read, as Gmail did on a 2,000-message STORE."""
+
+    def __init__(self, mailboxes, **kwargs) -> None:
+        super().__init__(mailboxes, **kwargs)
+        self.failures = 1
+
+    def uid(self, command, *args):
+        if command.upper() == "STORE" and self.failures:
+            self.failures -= 1
+            raise TimeoutError("The read operation timed out")
+        return super().uid(command, *args)
+
+
+def _service_with_bulk(client: UidPlusImap):
+    """Like _service, with a bulk connection the batch can ask for again after a failure."""
+    catalog, service = _service(client)
+    asked: list[int] = []
+
+    async def get_bulk_driver(tenant_id, mailbox_id):
+        asked.append(1)
+        return _Async(_driver(client))
+
+    service._drivers.get_bulk_driver = get_bulk_driver
+    return catalog, service, asked
+
+
+def test_mark_read_retries_a_chunk_once_on_a_fresh_connection_after_a_timeout() -> None:
+    client = _TimesOutOnce(_mailbox(), gmail=True)
+    catalog, service, asked = _service_with_bulk(client)
+    selection = _select(catalog)
+    asked.clear()  # the catalog scan used one
+    result = asyncio.run(service.run({"selection_id": selection, "action": "mark_read"}, CTX))
+    assert (result["done"], result["unchanged"]) == (4, 5)
+    assert len(asked) == 2  # the batch's connection, then a fresh one for the retry
+    assert all(r"\Seen" in e["flags"] for e in client.mailboxes["INBOX"])
+    asyncio.run(service.undo({"batch_id": result["batch_id"]}, CTX))  # flags read before the timeout
+    assert sorted(e["uid"] for e in client.mailboxes["INBOX"] if r"\Seen" not in e["flags"]) == ["2", "4", "6", "8"]
+
+
+def test_mark_read_gives_up_after_the_retry_and_never_retries_a_refusal() -> None:
+    client = _TimesOutOnce(_mailbox(), gmail=True)
+    client.failures = 2
+    catalog, service, asked = _service_with_bulk(client)
+    selection = _select(catalog)
+    asked.clear()
+    with pytest.raises(TimeoutError):
+        asyncio.run(service.run({"selection_id": selection, "action": "mark_read"}, CTX))
+    assert len(asked) == 2
+
+    refusing = UidPlusImap(_mailbox(), gmail=True)
+    refusing.uid = lambda command, *args: ("NO", [b"refused"]) if command.upper() == "STORE" else UidPlusImap.uid(refusing, command, *args)
+    catalog, service, asked = _service_with_bulk(refusing)
+    selection = _select(catalog)
+    asked.clear()
+    with pytest.raises(Exception):
+        asyncio.run(service.run({"selection_id": selection, "action": "mark_read"}, CTX))
+    assert len(asked) == 1

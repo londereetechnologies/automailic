@@ -186,3 +186,20 @@ def test_listing_the_inbox_is_bulk_not_one_round_trip_per_message() -> None:
     # received dates (once, then cached) + headers + two body chunks
     assert len([c for c in client.commands if c[0] == "FETCH"]) == 1 + 1 + 2
     assert all(r"\Seen" not in e["flags"] for e in client.mailboxes["INBOX"] if int(e["uid"]) % 2 == 0)
+
+
+def test_flag_stores_go_in_steps_of_500_and_logout_means_disconnected() -> None:
+    from automailic.drivers import imap_smtp
+
+    entries = [{"uid": str(i), "raw": _raw(i, "a@x.example", f"m{i}"), "flags": []} for i in range(1, 1201)]
+    client = BulkFakeImap({"INBOX": entries})
+    driver = _driver(client)
+    ids = [f"INBOX:{i}" for i in range(1, 1201)]
+    assert driver.set_flags_bulk("primary", ids, {"read": True}) == 1200
+    stores = [arg for command, arg in client.commands if command == "STORE"]
+    assert len(stores) == 3 and imap_smtp._STORE_UID_CHUNK == 500
+    assert all(r"\Seen" in e["flags"] for e in client.mailboxes["INBOX"])
+
+    assert driver.is_connected()
+    client.state = "LOGOUT"  # what imaplib sets after BYE or an aborted stream
+    assert not driver.is_connected()

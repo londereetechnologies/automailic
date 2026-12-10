@@ -57,6 +57,9 @@ FETCH_UID_RE = re.compile(r"\bUID\s+(?P<uid>\d+)")
 _BULK_UID_CHUNK = 500
 # UIDs per flags-only FETCH (one short line per message).
 _FLAGS_UID_CHUNK = 5000
+# UIDs per UID STORE: Gmail can take over the 30s socket timeout to store a flag on a few
+# thousand messages at once, so stores go in smaller steps than flag reads.
+_STORE_UID_CHUNK = 500
 # Search returns at most this many matches (the newest): a common word can match thousands.
 _SEARCH_MAX_RESULTS = 100
 # List rows read whole messages (for a snippet) only up to this size, this many per FETCH.
@@ -176,7 +179,11 @@ class ImapSmtpDriver(EmailDriver):
         self._connected = False
 
     def is_connected(self) -> bool:
-        return self._connected and self._imap_client is not None and self._smtp_client is not None
+        if not (self._connected and self._imap_client is not None and self._smtp_client is not None):
+            return False
+        # imaplib moves to LOGOUT when the server says BYE or the stream aborts; every later
+        # command then fails ("illegal in state LOGOUT"), so the connection is gone.
+        return getattr(self._imap_client, "state", None) != "LOGOUT"
 
     def reconnect(self) -> None:
         if self._credentials is None:
@@ -1028,8 +1035,8 @@ class ImapSmtpDriver(EmailDriver):
         done = 0
         for folder_name, uids in by_folder.items():
             self._select_folder(folder_name)
-            for start in range(0, len(uids), _FLAGS_UID_CHUNK):
-                chunk = uids[start : start + _FLAGS_UID_CHUNK]
+            for start in range(0, len(uids), _STORE_UID_CHUNK):
+                chunk = uids[start : start + _STORE_UID_CHUNK]
                 for command, server_flag in changes:
                     typ, data = self._imap_client.uid("STORE", _uid_set(chunk), command, f"({server_flag})")
                     self._ensure_imap_ok(typ, data)

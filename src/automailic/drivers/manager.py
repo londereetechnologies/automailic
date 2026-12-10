@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from typing import Any, Callable, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,6 +29,8 @@ from automailic.email import (
     ensure_async_email_driver,
 )
 from automailic.persistence.base import SyncPersistenceDriver
+
+logger = logging.getLogger(__name__)
 
 
 class DriverManagerModel(BaseModel):
@@ -307,8 +310,13 @@ class AsyncPersistedMailboxDriverManager:
         (Gmail API, Graph) has no single connection to hold, so the usual one is returned."""
         primary = await self.get_driver(tenant_id, mailbox_id)
         cached = self._bulk.get((tenant_id, mailbox_id))
-        if cached is not None and cached.is_connected():
-            return ensure_async_email_driver(cached)
+        if cached is not None:
+            # A bulk connection sits idle between batches, and one that timed out mid-command
+            # still reports itself connected; check it answers before handing it out.
+            if cached.is_connected() and await _answers(cached):
+                return ensure_async_email_driver(cached)
+            self._bulk.pop((tenant_id, mailbox_id), None)
+            await asyncio.to_thread(_quietly_disconnect, cached)
         driver, credentials = await asyncio.to_thread(
             self._manager.build_unconnected_driver, tenant_id, mailbox_id
         )
@@ -384,3 +392,23 @@ def _resolve_connection_config(
 
 def _normalize_provider(provider: str) -> str:
     return provider.strip().lower()
+
+
+async def _answers(driver: Any) -> bool:
+    """Whether a cached connection still answers (IMAP NOOP). Drivers without a health check
+    are taken at their word."""
+    if not callable(getattr(driver, "health_check", None)):
+        return True
+    try:
+        await ensure_async_email_driver(driver).health_check()
+    except Exception:  # noqa: BLE001 - any failure means: reconnect
+        logger.warning("bulk mail connection stopped answering; reconnecting", exc_info=True)
+        return False
+    return True
+
+
+def _quietly_disconnect(driver: Any) -> None:
+    try:
+        driver.disconnect()
+    except Exception:  # noqa: BLE001 - the connection is already broken
+        pass

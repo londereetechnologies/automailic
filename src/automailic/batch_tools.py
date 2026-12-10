@@ -15,6 +15,7 @@ there is one), so the inbox and the mail watcher stay usable meanwhile.
 from __future__ import annotations
 
 import asyncio
+import imaplib
 import logging
 import re
 import time
@@ -22,6 +23,7 @@ from typing import Any, Literal
 
 from pydantic import Field
 
+from automailic.email import EmailConnectionError
 from automailic.mail_catalog import MailCatalogService, bulk_driver
 from automailic.tool_framework import (
     SKILL_GATED_TAG,
@@ -85,6 +87,14 @@ def _unsubscribe_target(row: dict[str, Any]) -> str | None:
         if url.lower().startswith("https://"):
             return url
     return None
+
+
+def _connection_lost(exc: BaseException) -> bool:
+    """Whether ``exc`` means the mail connection itself broke (timed out, dropped, logged
+    out), as opposed to the server refusing the command."""
+    if isinstance(exc, (OSError, EmailConnectionError, imaplib.IMAP4.abort)):
+        return True
+    return isinstance(exc, imaplib.IMAP4.error) and "illegal in state" in str(exc)
 
 
 def _sender_groups(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -322,18 +332,34 @@ class BatchService:
         done = 0
         for start in range(0, len(ids), CHUNK * 4):
             chunk = ids[start : start + CHUNK * 4]
-            if bulk_get is not None:
-                prior = await bulk_get(mailbox_id, chunk)
-            else:
-                prior = {pid: await driver.get_flags(mailbox_id, pid) for pid in chunk}
-            # Only messages whose flag actually changes are touched (and undone).
-            changing = [pid for pid in chunk if pid in prior and any(prior[pid].get(k) != v for k, v in flags.items())]
+            prior: dict[str, Any] | None = None
+            for attempt in (1, 2):
+                try:
+                    if prior is None:
+                        if bulk_get is not None:
+                            prior = await bulk_get(mailbox_id, chunk)
+                        else:
+                            prior = {pid: await driver.get_flags(mailbox_id, pid) for pid in chunk}
+                    # Only messages whose flag actually changes are touched (and undone).
+                    changing = [pid for pid in chunk if pid in prior and any(prior[pid].get(k) != v for k, v in flags.items())]
+                    if changing:
+                        if bulk_set is not None:
+                            await bulk_set(mailbox_id, changing, flags)
+                        else:
+                            for pid in changing:
+                                await driver.set_flags(mailbox_id, pid, flags)
+                    break
+                except Exception as exc:
+                    # Setting a flag twice is harmless, so a chunk cut off by a dropped or
+                    # timed-out connection is retried once on a fresh one (the flags read
+                    # before the failure are kept, so undo still restores them).
+                    if attempt == 2 or not _connection_lost(exc):
+                        raise
+                    logger.warning("batch %s: connection lost mid-chunk; retrying on a new one", batch_id, exc_info=True)
+                    driver = await self.driver(tenant_id, mailbox_id)
+                    bulk_get = getattr(driver, "get_flags_bulk", None)
+                    bulk_set = getattr(driver, "set_flags_bulk", None)
             if changing:
-                if bulk_set is not None:
-                    await bulk_set(mailbox_id, changing, flags)
-                else:
-                    for pid in changing:
-                        await driver.set_flags(mailbox_id, pid, flags)
                 await asyncio.to_thread(
                     self._catalog.record_batch_items, tenant_id, batch_id,
                     [(pid, None, {k: prior[pid].get(k) for k in flags}) for pid in changing],
