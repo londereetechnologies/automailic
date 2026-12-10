@@ -23,6 +23,21 @@ _INVISIBLE_BLOCK_RE = re.compile(r"<(script|style|title)\b.*?(?:</\1\s*>|$)", re
 _COMMENT_RE = re.compile(r"<!--.*?(?:-->|$)", re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]*>")
 _TRAILING_PARTIAL_TAG_RE = re.compile(r"<[^>]*$")
+# Links in a one-line preview are noise (a tracking URL can fill the whole line): keep a
+# markdown link's text, drop bare and bracketed URLs and the punctuation left around them.
+_MARKDOWN_LINK_RE = re.compile(r"!?\[([^\]]*)\]\(\s*[^)\s]*\s*\)")
+_URL_RE = re.compile(r"<?\b(?:https?://|www\.|mailto:)[^\s<>\]\)]*>?", re.IGNORECASE)
+_EMPTY_BRACKETS_RE = re.compile(r"\(\s*\)|\[\s*\]|<\s*>")
+# Zero-width and other invisible characters that marketing mail pads its preheader with
+# (often as literal ``&zwnj;`` / ``&#847;`` in the plain-text part).
+_INVISIBLE_RE = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u206a-\u206f\u3164\ufeff\uffa0]")
+_LEADING_PUNCT_RE = re.compile(r"^[\s.,;:·|•\-–—_*~]+")
+
+
+def _tidy(text: str) -> str:
+    """One readable line: entities decoded, invisible padding and leading debris gone."""
+    text = _INVISIBLE_RE.sub("", html_lib.unescape(text)) if "&" in text else _INVISIBLE_RE.sub("", text)
+    return _LEADING_PUNCT_RE.sub("", " ".join(text.split()))
 
 
 def looks_like_html(text: str | None) -> bool:
@@ -42,6 +57,14 @@ def html_to_preview_text(markup: str) -> str:
     return " ".join(html_lib.unescape(text).split())
 
 
+def strip_links(text: str) -> str:
+    """``text`` without URLs: ``[label](url)`` becomes ``label``; bare URLs go."""
+    text = _MARKDOWN_LINK_RE.sub(lambda match: match.group(1), text)
+    text = _URL_RE.sub(" ", text)
+    text = _EMPTY_BRACKETS_RE.sub(" ", text)
+    return " ".join(text.split())
+
+
 def preview_text(text_body: str | None, html_body: str | None, limit: int) -> str:
     """The snippet for a message: its plain-text body, else the visible text of its HTML."""
     if text_body and text_body.strip() and not looks_like_html(text_body):
@@ -50,11 +73,11 @@ def preview_text(text_body: str | None, html_body: str | None, limit: int) -> st
         source = html_to_preview_text(text_body)
     else:
         source = html_to_preview_text(html_body or "")
-    return source[:limit]
+    return _tidy(strip_links(source))[:limit]
 
 
 def clean_snippet(value: str | None) -> str | None:
     """Repair a snippet that holds markup (e.g. one stored before HTML was stripped)."""
-    if value is None or not looks_like_html(value):
+    if value is None:
         return value
-    return html_to_preview_text(value)
+    return _tidy(strip_links(html_to_preview_text(value) if looks_like_html(value) else value))

@@ -27,10 +27,21 @@ const ORDER: Record<PreviewContext, (keyof PreviewFields)[]> = {
 export function previewText(message: PreviewFields | null | undefined, context: PreviewContext): string {
   if (!message) return "";
   for (const field of ORDER[context]) {
-    const value = message[field]?.trim();
+    const value = stripLinks(message[field] ?? "");
     if (value) return value;
   }
   return "";
+}
+
+/** Preview text without links: a tracking URL can fill the whole line. A markdown link
+ * keeps its label; bare and bracketed URLs go, with the brackets left around them. */
+export function stripLinks(text: string): string {
+  return text
+    .replace(/!?\[([^\]]*)\]\(\s*[^)\s]*\s*\)/g, "$1")
+    .replace(/<?\b(?:https?:\/\/|www\.|mailto:)[^\s<>\])]*>?/gi, " ")
+    .replace(/\(\s*\)|\[\s*\]|<\s*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 /** The inbox row preview: a one-message thread reads as that message's turn

@@ -112,6 +112,15 @@ CREATE TABLE IF NOT EXISTS catalog_plans (
     report_json TEXT,
     PRIMARY KEY (tenant_id, id)
 );
+CREATE TABLE IF NOT EXISTS catalog_previews (
+    tenant_id TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL,
+    message_key TEXT NOT NULL,
+    snippet TEXT,
+    attachment_count INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, mailbox_id, message_key)
+);
 CREATE TABLE IF NOT EXISTS catalog_folders (
     tenant_id TEXT NOT NULL,
     mailbox_id TEXT NOT NULL,
@@ -871,6 +880,35 @@ class MailCatalog:
             self._conn.executemany(
                 "DELETE FROM catalog_messages WHERE tenant_id = ? AND mailbox_id = ? AND provider_message_id = ?",
                 [(tenant_id, mailbox_id, pid) for pid in provider_message_ids],
+            )
+
+    def previews(self, tenant_id: str, mailbox_id: str, keys: list[str]) -> dict[str, dict[str, Any]]:
+        """Stored list previews by message key (the Message-ID, which survives moves)."""
+        found: dict[str, dict[str, Any]] = {}
+        unique = list(dict.fromkeys(key for key in keys if key))
+        with self._lock:
+            for start in range(0, len(unique), 500):
+                chunk = unique[start : start + 500]
+                rows = self._conn.execute(
+                    "SELECT message_key, snippet, attachment_count FROM catalog_previews "
+                    f"WHERE tenant_id = ? AND mailbox_id = ? AND message_key IN ({','.join('?' * len(chunk))})",
+                    [tenant_id, mailbox_id, *chunk],
+                ).fetchall()
+                for row in rows:
+                    found[row["message_key"]] = {"snippet": row["snippet"], "attachment_count": row["attachment_count"]}
+        return found
+
+    def put_previews(self, tenant_id: str, mailbox_id: str, previews: list[dict[str, Any]]) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO catalog_previews "
+                "(tenant_id, mailbox_id, message_key, snippet, attachment_count, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (tenant_id, mailbox_id, p["message_key"], p.get("snippet"), int(p.get("attachment_count") or 0), now)
+                    for p in previews
+                    if p.get("message_key")
+                ],
             )
 
     def set_read(self, tenant_id: str, mailbox_id: str, provider_message_ids: list[str], read: bool) -> None:

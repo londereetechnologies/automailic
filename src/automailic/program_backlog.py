@@ -101,6 +101,7 @@ class Outcome:
     steps: tuple[str, ...] = ()
     copies: tuple[str, ...] = ()
     flag: str | None = None  # mark_read / mark_unread
+    star: str | None = None  # star / unstar (a `mark: flagged` / `mark: unflagged`)
     final: str | None = None  # a folder, ARCHIVE, TRASH or REMOVE
     scheduled: tuple[tuple[str, str], ...] = ()  # (step, json entry) still waiting
     stopped_at: str | None = None
@@ -108,7 +109,10 @@ class Outcome:
     arrival_only: tuple[str, ...] = ()
 
     def key(self) -> tuple[Any, ...]:
-        return (self.kind, self.steps, self.copies, self.flag, self.final, self.scheduled, self.stopped_at, self.unknown)
+        return (
+            self.kind, self.steps, self.copies, self.flag, self.star, self.final, self.scheduled, self.stopped_at,
+            self.unknown,
+        )
 
 
 def follow(
@@ -132,6 +136,7 @@ def follow(
     fired: list[str] = []
     copies: list[str] = []
     flag: str | None = None
+    star: str | None = None
     final: str | None = None
     scheduled: list[tuple[str, str]] = []
     arrival_only: list[str] = []
@@ -158,6 +163,11 @@ def follow(
         fired.append(rule.name)
         effects = rule.effects
         copies.extend(folder for folder in effects.copy_to if folder not in copies)
+        for word in effects.mark:
+            if word in ("read", "unread"):
+                flag = f"mark_{word}"
+            else:
+                star = "star" if word == "flagged" else "unstar"
         route = effects.route
         if route is not None and route.action is RoutingAction.MOVE_TO_FOLDER and route.folder:
             final = route.folder
@@ -186,12 +196,13 @@ def follow(
             break
     if not fired:
         return Outcome("nothing")
-    acts = bool(copies or flag or (final and final != row.get("folder")) or scheduled)
+    acts = bool(copies or flag or star or (final and final != row.get("folder")) or scheduled)
     return Outcome(
         "act" if acts else "nothing",
         tuple(fired),
         copies=tuple(copies),
         flag=flag,
+        star=star,
         final=final if final != row.get("folder") else None,
         scheduled=tuple(scheduled),
         arrival_only=tuple(arrival_only),
@@ -238,6 +249,8 @@ def describe(outcome: Outcome, *, gmail: bool) -> str:
     parts = [f"copy to {folder}" for folder in outcome.copies]
     if outcome.flag:
         parts.append(outcome.flag.replace("_", " "))
+    if outcome.star:
+        parts.append("flag" if outcome.star == "star" else "unflag")
     final = terminal_action(outcome, gmail=gmail)
     if final is not None:
         action, folder = final
@@ -273,6 +286,8 @@ def plan_entries(outcome: Outcome, selection_id: str, *, gmail: bool) -> list[di
     ]
     if outcome.flag:
         entries.append({"selection_id": selection_id, "action": outcome.flag})
+    if outcome.star:
+        entries.append({"selection_id": selection_id, "action": outcome.star})
     final = terminal_action(outcome, gmail=gmail)
     if final is not None:
         action, folder = final

@@ -315,6 +315,16 @@ class OrchestrationMixin:
                     await self._copy(mailbox.tenant_id, mailbox.id, raw_message.provider_message_id, folder)
                 except Exception:  # noqa: BLE001 - never let a provider hiccup break ingestion
                     logger.warning("program copy of %s to %r failed", message_id, folder, exc_info=True)
+        # Flags next, before a move changes the message's id.
+        marks = {
+            {"read": "read", "unread": "read", "flagged": "starred", "unflagged": "starred"}[word]: word in ("read", "flagged")
+            for word in effects.mark
+        }
+        if marks and self._mark is not None:
+            try:
+                await self._mark(mailbox.tenant_id, mailbox.id, raw_message.provider_message_id, marks)
+            except Exception:  # noqa: BLE001 - never let a provider hiccup break ingestion
+                logger.warning("program mark of %s as %s failed", message_id, effects.mark, exc_info=True)
         route = effects.route
         moved = False
         if self._route is not None and route is not None and route.action is RoutingAction.MOVE_TO_FOLDER and route.folder:

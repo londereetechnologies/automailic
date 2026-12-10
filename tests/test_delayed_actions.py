@@ -252,3 +252,21 @@ def test_arrival_copies_now_and_queues_the_wait_against_where_the_message_is(tmp
     # Mail no step waits on queues nothing.
     asyncio.run(manager.ingest_message("primary", _raw(3, "Lunch?")))
     assert len(later.store.list("t")) == 2
+
+
+def test_arrival_marks_before_it_moves(tmp_path) -> None:
+    manager, calls, _later = _arrival(tmp_path)
+    asyncio.run(
+        manager._rules_engine.put_program_text(  # noqa: SLF001
+            "t",
+            RuleScope.mailbox("primary"),
+            PROGRAM.replace("  - move: Receipts\n", "  - mark: [read, flagged]\n  - move: Receipts\n"),
+        )
+    )
+
+    async def mark(tenant_id, mailbox_id, provider_message_id, flags):
+        calls.append(("mark", provider_message_id, flags))
+
+    manager.set_marker(mark)
+    asyncio.run(manager.ingest_message("primary", _raw(4, "Your receipt")))
+    assert calls[-2:] == [("mark", "INBOX:4", {"read": True, "starred": True}), ("move", "INBOX:4", "Receipts")]

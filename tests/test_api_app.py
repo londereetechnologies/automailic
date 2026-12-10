@@ -414,6 +414,9 @@ def test_conversation_and_plugin_endpoints_support_phase6_thread_panel(tmp_path)
         )
         assert view_response.status_code == 200
         assert view_response.json()["event"]["type"] == "system.conversation_viewed"
+        # Viewing the thread reads its mail, in the mailbox too (not only the dot here).
+        assert view_response.json()["marked_read"] >= 1
+        assert fake_driver.get_flags("mailbox_a", "provider-msg-1")["read"] is True
 
         chat_response = client.post(
             f"/api/conversations/{conversation_id}/chat",

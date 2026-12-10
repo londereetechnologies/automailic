@@ -20,6 +20,8 @@ import re
 
 from pydantic import BaseModel, Field
 
+from automailic.snippets import strip_links
+
 BRIEF_MAX_WORDS = 20
 SUMMARY_MAX_SENTENCES = 2
 SUMMARY_MAX_CHARS = 400
@@ -95,5 +97,6 @@ def finalize_digest(digest: MessageDigest, *, content: str | None) -> tuple[str 
     The verbatim rule wins over the model: content of at most :data:`BRIEF_MAX_WORDS`
     words is its own brief, exactly as written.
     """
-    brief = verbatim_brief(content) or limit_brief(digest.brief)
-    return limit_summary(digest.summary), brief
+    # Previews are one line of prose: links (often long tracking URLs) are left out.
+    brief = verbatim_brief(strip_links(content or "")) or limit_brief(strip_links(digest.brief))
+    return limit_summary(strip_links(digest.summary)), brief

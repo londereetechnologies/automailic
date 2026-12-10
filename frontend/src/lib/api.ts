@@ -26,6 +26,38 @@ export interface ApiRequestOptions {
 }
 
 
+// POST `body` and call `onLine` with each JSON line of an NDJSON response as it arrives
+// (e.g. list previews, which the server reads from the mailbox a few at a time).
+export async function apiStreamLines<T>(
+  path: string,
+  body: unknown,
+  onLine: (line: T) => void,
+  options: Pick<ApiRequestOptions, "tenantId" | "signal"> = {},
+): Promise<void> {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (options.tenantId) headers.set("X-Tenant-Id", options.tenantId);
+  const csrf = readCookie("ac_csrf");
+  if (csrf) headers.set("X-CSRF-Token", csrf);
+  const response = await fetch(path, { method: "POST", headers, body: JSON.stringify(body), signal: options.signal });
+  if (!response.ok || !response.body) throw new ApiError(response.statusText || "Request failed");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffered = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (value) buffered += decoder.decode(value, { stream: true });
+    let newline = buffered.indexOf("\n");
+    while (newline >= 0) {
+      const text = buffered.slice(0, newline).trim();
+      buffered = buffered.slice(newline + 1);
+      if (text) onLine(JSON.parse(text) as T);
+      newline = buffered.indexOf("\n");
+    }
+    if (done) break;
+  }
+  if (buffered.trim()) onLine(JSON.parse(buffered) as T);
+}
+
 export async function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
   const {
     method = "GET",

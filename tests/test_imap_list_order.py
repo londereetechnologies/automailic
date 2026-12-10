@@ -20,7 +20,12 @@ class DatedFakeImap(BulkFakeImap):
 
     def _matches(self, entry, criteria: str) -> bool:
         flags = entry["flags"]
-        for word in criteria.split():
+        words = criteria.split()
+        if "SINCE" in words:
+            day = datetime.strptime(words[words.index("SINCE") + 1], "%d-%b-%Y").replace(tzinfo=timezone.utc)
+            if entry["received"] < day:
+                return False
+        for word in words:
             if word == "UNSEEN" and r"\Seen" in flags:
                 return False
             if word == "SEEN" and r"\Seen" not in flags:
@@ -123,3 +128,99 @@ def test_filters_combine() -> None:
     driver = _driver(DatedFakeImap(_promotions()))
     rows, _, total = driver.list_messages_page("primary", folder="Promotions", show="unread,unflagged")
     assert total == 2 and _subjects(rows) == ["Deal 3", "Deal 5"]
+
+
+class PreviewFakeImap(DatedFakeImap):
+    """Answers BODYSTRUCTURE and partial fetches (BODY.PEEK[]<0.N>) the way Gmail does."""
+
+    def __init__(self, mailboxes) -> None:
+        super().__init__(mailboxes)
+        self.partial_sizes: list[int] = []
+
+    def uid(self, command, *args):
+        if command.upper() == "FETCH":
+            query = str(args[1]).upper()
+            uids = self._expand_uid_set(str(args[0]))
+            if "BODYSTRUCTURE" in query:
+                data = []
+                for seq, uid in enumerate(uids, 1):
+                    entry = self._find_entry(uid)
+                    if entry is None:
+                        continue
+                    part = '("application" "pdf" ("name" "a.pdf") NIL NIL "base64" 9 NIL ("attachment" ("filename" "a.pdf")) NIL NIL)'
+                    body = '("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 9 1 NIL NIL NIL)'
+                    structure = f"({body}{part} \"mixed\" NIL NIL NIL)" if entry.get("pdf") else body
+                    data.append(f"{seq} (UID {uid} BODYSTRUCTURE {structure})".encode())
+                return "OK", data
+            if "BODY.PEEK[]<0." in query:
+                limit = int(query.split("<0.", 1)[1].split(">", 1)[0])
+                data = []
+                for seq, uid in enumerate(uids, 1):
+                    entry = self._find_entry(uid)
+                    if entry is None:
+                        continue
+                    payload = entry["raw"][:limit]
+                    self.partial_sizes.append(len(payload))
+                    data.append((f"{seq} (UID {uid} BODY[]<0> {{{len(payload)}}}".encode(), payload))
+                    data.append(b")")
+                return "OK", data
+        return super().uid(command, *args)
+
+
+def _with_big_message() -> dict[str, list[dict[str, object]]]:
+    mailboxes = _promotions()
+    big = (
+        b"From: Shop <deals@shop.example>\r\nSubject: Big one\r\nMessage-ID: <big-1@shop.example>\r\n"
+        b"Date: Tue, 01 Dec 2026 10:00:00 +0000\r\n\r\nOpening line https://track.example/x?y=1 of the deal.\r\n"
+        + b"x" * 200_000
+    )
+    mailboxes["Promotions"].append(
+        {"uid": "6", "raw": big, "flags": [], "received": BASE + timedelta(days=1), "pdf": True}
+    )
+    return mailboxes
+
+
+def test_the_list_is_headers_only_and_previews_read_a_slice_of_each_message() -> None:
+    client = PreviewFakeImap(_with_big_message())
+    driver = _driver(client)
+    rows, _, _ = driver.list_messages_page("primary", folder="Promotions", page_size=2, with_bodies=False)
+    assert rows[0].subject == "Big one" and rows[0].snippet is None and rows[0].message_id == "big-1@shop.example"
+    assert not [c for c in client.commands if c[0] == "FETCH" and "BODY.PEEK[]" in c[1]]
+
+    previews = {p["provider_message_id"]: p for p in driver.preview_messages("primary", ["Promotions:6", "Promotions:1"])}
+    assert previews["Promotions:6"]["snippet"].startswith("Opening line of the deal.")
+    assert previews["Promotions:6"]["message_key"] == "big-1@shop.example"
+    assert previews["Promotions:6"]["attachment_count"] == 1 and previews["Promotions:1"]["attachment_count"] == 0
+    assert max(client.partial_sizes) <= 32 * 1024
+
+
+def test_marking_a_folder_read_stores_seen_on_every_unread_message() -> None:
+    client = DatedFakeImap(_promotions())
+    driver = _driver(client)
+    ids = driver.mark_folder_read("primary", "Promotions")
+    assert sorted(ids) == ["Promotions:3", "Promotions:4", "Promotions:5"]
+    assert driver.folder_counts("primary")["Promotions"] == {"unread": 0, "total": 5}
+
+
+def test_a_big_folder_reads_dates_for_recent_mail_first(monkeypatch) -> None:
+    import automailic.drivers.imap_smtp as imap_module
+
+    monkeypatch.setattr(imap_module, "_DATE_WINDOW_MIN", 3)
+    now = datetime.now(timezone.utc)
+    ages = {"1": 400, "2": 3, "3": 100, "4": 1, "5": 45, "6": 10}  # uid -> days old; UIDs out of date order
+    entries = [
+        {"uid": uid, "raw": _raw(int(uid), "Shop <deals@shop.example>", f"{age}d"), "flags": [],
+         "received": now - timedelta(days=age)}
+        for uid, age in ages.items()
+    ]
+    client = DatedFakeImap({"INBOX": entries})
+    driver = _driver(client)
+    seen: list[str] = []
+    rows, cursor, total = driver.list_messages_page("primary", folder="INBOX", page_size=2)
+    assert total == 6 and _subjects(rows) == ["1d", "3d"]
+    assert len(client.date_fetches[0].split(",")) < 6  # the first page didn't read every date
+    seen += _subjects(rows)
+    while cursor:
+        rows, cursor, _ = driver.list_messages_page("primary", folder="INBOX", page_size=2, page_cursor=cursor)
+        seen += _subjects(rows)
+    assert seen == ["1d", "3d", "10d", "45d", "100d", "400d"]

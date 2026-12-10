@@ -144,6 +144,7 @@ def build_runtime_services(
     # A program's `move:` happens as the message arrives, through the mailbox's driver.
     conversation_manager.set_router(_program_router(active_driver_manager))
     conversation_manager.set_copier(_program_copier(active_driver_manager))
+    conversation_manager.set_marker(_program_marker(active_driver_manager))
     from automailic.delayed_actions import DelayedActionService, DelayedActionStore, delayed_actions_path_for
 
     delayed_action_service = DelayedActionService(
@@ -585,6 +586,18 @@ def _program_copier(driver_manager: Any) -> Any:
         return await result if inspect.isawaitable(result) else result
 
     return copy
+
+
+def _program_marker(driver_manager: Any) -> Any:
+    """A program's `mark:`: set read/starred on one message at the provider."""
+
+    async def mark(tenant_id: str, mailbox_id: str, provider_message_id: str, flags: dict[str, bool]) -> None:
+        driver = await driver_manager.get_driver(tenant_id, mailbox_id)
+        result = driver.set_flags(mailbox_id, provider_message_id, flags)
+        if inspect.isawaitable(result):
+            await result
+
+    return mark
 
 
 def _program_classifier(model_runner: Any, persistence: Any, breaker: Any = None) -> "ClassifyFn":

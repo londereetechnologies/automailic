@@ -536,6 +536,8 @@ class RuleEffects(RulesModel):
     route: RoutingPolicy | None = None
     # Put a copy of the message in these folders as it arrives; it stays where it is too.
     copy_to: list[str] = Field(default_factory=list)
+    # Flags to set on the message as it arrives: read, unread, flagged, unflagged.
+    mark: list[str] = Field(default_factory=list)
     # Mail actions to carry out on this message after a wait: [{after: seconds, do: [...]}].
     # The program language's `later:`; see automailic/delayed_actions.py.
     later: list[dict[str, Any]] = Field(default_factory=list)
@@ -592,6 +594,7 @@ class RuleEffects(RulesModel):
 
 LIST_EFFECT_FIELDS: tuple[str, ...] = (
     "copy_to",
+    "mark",
     "later",
     "enable_tools",
     "disable_tools",

@@ -33,6 +33,8 @@ ACTIONS  (carried out as the message arrives, in order, except where noted)
   - move: <folder>       a real name from email.list_folders, nested ones by path (Inbox/IP);
                          later steps see the new folder
   - copy: <folder>       put a copy in this folder too; the message also stays where it is
+  - mark: read | unread | flagged | unflagged   (or a list: mark: [read, flagged])
+                         set the message's flags in the mailbox; done before a move
   - later: {after: 4h, do: [actions]}
                          wait (30m, 4h, 2d; up to 90d), then do these to the message, in order:
                          copy: <folder>, mark_read, mark_unread, and last at most one of

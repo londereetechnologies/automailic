@@ -90,6 +90,9 @@ class MessageListItem(EmailModel):
     subject: str
     date: datetime
     snippet: str | None = None
+    # The Message-ID header (without <>), when the listing read it: the key list previews
+    # are stored under, since it survives moves where a provider id does not.
+    message_id: str | None = None
     # Provider-native thread grouping key (e.g. Graph ``conversationId``). ``None``
     # when the driver can't report one — callers then treat the message as its own
     # thread (group by ``provider_message_id``).

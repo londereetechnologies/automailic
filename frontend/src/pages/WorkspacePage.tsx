@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TrustComputerBanner } from "@/features/setup/TrustComputerBanner";
 
-import { apiRequest } from "@/lib/api";
+import { apiRequest, apiStreamLines } from "@/lib/api";
 import { browserConversationActions } from "@/lib/conversationActions";
 import { QueuedMessage } from "@/components/QueuedMessage";
 import { FailedMessage } from "@/components/FailedMessage";
@@ -179,6 +179,9 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
   // Each folder load takes a number; a response for an older load (a folder the user has
   // already left, or a superseded sort) is dropped instead of overwriting the list.
   const listRequestRef = useRef(0);
+  // Previews stream in after the list draws (the list itself is headers only); a stream for
+  // a folder the user has left is cancelled.
+  const previewAbortRef = useRef<AbortController | null>(null);
   // The tag names the automation program can give mail, for the list's "Hide mail tagged" menu.
   useEffect(() => {
     let cancelled = false;
@@ -538,12 +541,21 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
   async function loadFolders(mailboxId: string): Promise<FolderNode[]> {
     setCurrentMailboxId(mailboxId);
     try {
+      // The tree first (one LIST), then again with unread/total counts (a STATUS per
+      // folder, a few seconds on a big mailbox) — the sidebar never waits on the counts.
       const payload = await apiRequest<FoldersResponse>(
-        `/api/mail/${encodeURIComponent(mailboxId)}/folders`,
+        `/api/mail/${encodeURIComponent(mailboxId)}/folders?counts=false`,
         { tenantId },
       );
       setFolders(payload.tree || []);
       setFolderError(null);
+      void apiRequest<FoldersResponse>(`/api/mail/${encodeURIComponent(mailboxId)}/folders`, { tenantId })
+        .then((counted) => {
+          if (counted.tree?.length) setFolders(counted.tree);
+        })
+        .catch(() => {
+          /* counts are optional: keep the tree */
+        });
       return payload.tree || [];
     } catch (err) {
       // Don't silently swallow: a failed folder load (e.g. Graph 403 — missing
@@ -579,9 +591,44 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     await loadFolderList(mailboxId, node.id, folderView);
   }
 
+  // Fill in previews for rows that have none yet, as the server reads them (a few at a time,
+  // stored on the server so each is read only once).
+  function streamPreviews(mailboxId: string, rows: MailMessageSummary[], request: number) {
+    const ids = rows.filter((m) => m.preview_pending).map((m) => m.provider_message_id);
+    if (!ids.length) return;
+    const controller = previewAbortRef.current ?? new AbortController();
+    previewAbortRef.current = controller;
+    type PreviewLine = { provider_message_id: string; snippet?: string | null; attachment_count?: number; failed?: boolean };
+    void apiStreamLines<PreviewLine>(
+      `/api/mail/${encodeURIComponent(mailboxId)}/previews`,
+      { ids },
+      (line) => {
+        if (request !== listRequestRef.current) return;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.provider_message_id !== line.provider_message_id
+              ? m
+              : {
+                  ...m,
+                  snippet: line.snippet ?? m.snippet,
+                  attachment_count: line.attachment_count ?? m.attachment_count,
+                  has_attachments: line.failed ? m.has_attachments : (line.attachment_count ?? 0) > 0,
+                  preview_pending: false,
+                },
+          ),
+        );
+      },
+      { tenantId, signal: controller.signal },
+    ).catch(() => {
+      /* cancelled, or the provider lists previews itself: rows keep what they have */
+    });
+  }
+
   // Load the first page of a folder with the given view, replacing the list.
   async function loadFolderList(mailboxId: string, folderId: string, view: FolderView) {
     const request = ++listRequestRef.current;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     setMessages([]);
     setMessagesTotal(null);
     setMessagesNextCursor(null);
@@ -596,11 +643,33 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
       setMessages(payload.messages || []);
       setMessagesNextCursor(payload.next_cursor ?? null);
       setMessagesTotal(payload.total ?? null);
+      streamPreviews(mailboxId, payload.messages || [], request);
     } catch (err) {
       if (request !== listRequestRef.current) return;
       setMessagesError(err instanceof Error ? err.message : "Failed to load messages.");
     } finally {
       if (request === listRequestRef.current) setMessagesLoading(false);
+    }
+  }
+
+  // Mark the open folder's unread mail read, in the mailbox (one bulk store on the server).
+  async function markFolderRead() {
+    const mailboxId = currentMailboxId;
+    const folder = currentFolder;
+    if (!mailboxId || !folder) return;
+    if (!window.confirm(`Mark every unread message in ${folder.name} as read?`)) return;
+    try {
+      const result = await apiRequest<{ count: number }>(`/api/mail/${encodeURIComponent(mailboxId)}/mark-read`, {
+        method: "POST",
+        tenantId,
+        body: { folder: folder.id },
+      });
+      setMessages((prev) => prev.map((m) => (m.flags?.read === false ? { ...m, flags: { ...m.flags, read: true } } : m)));
+      pushToast(`Marked ${result.count.toLocaleString()} message${result.count === 1 ? "" : "s"} in ${folder.name} read.`);
+      void loadFolders(mailboxId);
+      if (folderView.hide.includes("read")) void loadFolderList(mailboxId, folder.id, folderView);
+    } catch (err) {
+      pushToast(err instanceof Error && err.message ? `Couldn't mark them read: ${err.message}` : "Couldn't mark them read.");
     }
   }
 
@@ -629,6 +698,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
         const seen = new Set(prev.map((m) => m.provider_message_id));
         return [...prev, ...(payload.messages || []).filter((m) => !seen.has(m.provider_message_id))];
       });
+      streamPreviews(mailboxId, payload.messages || [], request);
       setMessagesNextCursor(payload.next_cursor ?? null);
     } finally {
       setMessagesLoadingMore(false);
@@ -648,9 +718,19 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
         { tenantId },
       );
       if (request !== listRequestRef.current) return;
-      setMessages(payload.messages || []);
+      // Keep previews already streamed into rows the server hasn't stored yet.
+      setMessages((prev) => {
+        const known = new Map(prev.map((m) => [m.provider_message_id, m]));
+        return (payload.messages || []).map((m) => {
+          const before = known.get(m.provider_message_id);
+          return m.preview_pending && before && !before.preview_pending
+            ? { ...m, snippet: before.snippet, attachment_count: before.attachment_count, has_attachments: before.has_attachments, preview_pending: false }
+            : m;
+        });
+      });
       setMessagesNextCursor(payload.next_cursor ?? null);
       setMessagesTotal(payload.total ?? null);
+      streamPreviews(mailboxId, payload.messages || [], request);
     } catch {
       /* keep the current list on a transient error */
     }
@@ -813,7 +893,17 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
       tenantId,
       body: { host: "workspace" },
     })
-      .then(() => void loadChats())
+      .then(() => {
+        // The server marked the thread's mail read in the mailbox; show it read here too.
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.conversation?.id === conversationId && m.flags?.read === false
+              ? { ...m, flags: { ...m.flags, read: true } }
+              : m,
+          ),
+        );
+        void loadChats();
+      })
       .catch(() => {
         // Best-effort; the next time the bottom is seen (new event count) retries.
         viewedSigRef.current = "";
@@ -1794,6 +1884,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
                     view={folderView}
                     tags={Array.from(new Set([...programTags, ...messages.flatMap((m) => m.tags ?? [])]))}
                     onChange={changeFolderView}
+                    onMarkAllRead={markFolderRead}
                   />
                   <span
                     className="text-xs text-stone-400"

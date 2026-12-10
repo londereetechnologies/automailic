@@ -578,7 +578,33 @@ def register(app, deps):
             viewed_by=user_id,
             host=payload.host,
         )
-        return {"event": event.model_dump(mode="json")}
+        marked = await _mark_thread_read(resolved_tenant_id, conversation)
+        return {"event": event.model_dump(mode="json"), "marked_read": marked}
+
+    async def _mark_thread_read(resolved_tenant_id: str, conversation) -> int:
+        """Seeing a thread here is reading it: set \\Seen on its messages in the mailbox, as a
+        mail client does (bodies are fetched with BODY.PEEK, which leaves the flag alone,
+        so without this the mail stayed unread here and in Gmail). Best-effort."""
+        mailbox_id = getattr(conversation, "mailbox_id", None)
+        if not mailbox_id or mailbox_id == SYSTEM_MAILBOX_ID:
+            return 0
+        try:
+            records = await deps.async_persistence.list_messages_by_conversation(resolved_tenant_id, conversation.id)
+            driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        except Exception:  # noqa: BLE001
+            logger.warning("could not mark %s read", conversation.id, exc_info=True)
+            return 0
+        marked = 0
+        for record in records:
+            refs = [ref for ref in getattr(record, "provider_refs", None) or [] if getattr(ref, "mailbox_id", None) == mailbox_id]
+            if not refs:
+                continue
+            try:
+                await driver.set_flags(mailbox_id, refs[-1].provider_message_id, {"read": True})
+                marked += 1
+            except Exception:  # noqa: BLE001 - a message deleted since: skip it
+                logger.info("could not mark %s read", refs[-1].provider_message_id, exc_info=True)
+        return marked
 
     @app.post("/api/conversations/{conversation_id}/approve")
     async def approve_conversation_action(

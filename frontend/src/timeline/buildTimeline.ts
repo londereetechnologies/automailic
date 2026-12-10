@@ -47,6 +47,8 @@ const EVT = {
   mcpOAuthRequired: "mcp.oauth_required",
   mcpOAuthConnected: "mcp.oauth_connected",
   mcpOAuthFailed: "mcp.oauth_failed",
+  ruleFired: "automation.rule_fired",
+  emailMoved: "email.moved",
 } as const;
 
 const TASK_EVENTS = new Set<string>([
@@ -393,6 +395,33 @@ export function buildTimeline(events: EventRecord[]): TimelineItem[] {
         filename: payload.filename != null ? String(payload.filename) : existing.filename,
         summary: payload.summary != null ? String(payload.summary) : existing.summary,
       };
+    } else if (type === EVT.ruleFired) {
+      // What the automation program did to this mail, shown like a tool call: the step
+      // that fired and why (its match, including a classifier's tags).
+      items.push({
+        kind: "tool",
+        key,
+        ts,
+        name: `program · ${String(payload.rule_name ?? payload.rule_id ?? "step")}`,
+        status: "done",
+        reason: payload.match_reason ? String(payload.match_reason) : undefined,
+        args: payload.rule_id ? { step: payload.rule_id } : undefined,
+      });
+    } else if (type === EVT.emailMoved) {
+      // A move the program made on arrival (the agent's own moves show as its tool calls).
+      const source = (event as { source?: { kind?: string } }).source;
+      if (source?.kind === "tool") return;
+      const from = payload.from_folder ? String(payload.from_folder) : "?";
+      const to = payload.to_folder ? String(payload.to_folder) : "?";
+      items.push({
+        kind: "tool",
+        key,
+        ts,
+        name: "program · move",
+        status: "done",
+        reason: `${from} → ${to}`,
+        args: { from_folder: from, to_folder: to },
+      });
     } else if (TASK_EVENTS.has(type)) {
       const taskId = String(payload.task_id ?? "");
       if (!taskId) return;

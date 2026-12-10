@@ -277,7 +277,16 @@ class AsyncPersistedMailboxDriverManager:
         cached = self._manager._drivers.get(cache_key)
         if cached is not None and cached.is_connected():
             return self._with_fallback(tenant_id, ensure_async_email_driver(cached))
+        # One connect per mailbox at a time: requests arriving together at startup must
+        # share one connection, not each open (and orphan) their own.
+        locks = self._manager.__dict__.setdefault("_connect_locks", {})
+        async with locks.setdefault((id(asyncio.get_running_loop()), cache_key), asyncio.Lock()):
+            cached = self._manager._drivers.get(cache_key)
+            if cached is not None and cached.is_connected():
+                return self._with_fallback(tenant_id, ensure_async_email_driver(cached))
+            return await self._connect_driver(tenant_id, mailbox_id, cache_key)
 
+    async def _connect_driver(self, tenant_id: str, mailbox_id: str, cache_key: tuple[str, str]) -> AsyncEmailDriver:
         # Build off the event loop (config + credential reads hit sync persistence),
         # then drive connect natively: await it for async drivers (Gmail), or run a
         # sync driver's connect in a worker thread (IMAP/SMTP).

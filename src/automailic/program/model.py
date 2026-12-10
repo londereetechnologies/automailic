@@ -34,6 +34,7 @@ FILE_FORMAT_VERSION = 3
 ACTION_KEYS: tuple[str, ...] = (
     "move",
     "copy",
+    "mark",
     "later",
     "forward",
     "label",
@@ -335,6 +336,9 @@ def format_duration(seconds: int) -> str:
     return f"{seconds}s"
 
 
+#: What `mark:` may set as the message arrives.
+MARK_FLAGS: tuple[str, ...] = ("read", "unread", "flagged", "unflagged")
+
 #: What a `later:` may do to the message once the wait is over. The last four take it out of
 #: the folder it is in, so at most one of them, and it comes last.
 LATER_ACTIONS: tuple[str, ...] = ("copy", "mark_read", "mark_unread", "move", "archive", "remove", "delete")
@@ -434,6 +438,20 @@ def actions_to_effects(actions: Any, *, line: int | None = None, strict: bool = 
             if not folders or not all(isinstance(f, str) and f.strip() for f in folders):
                 raise ProgramError("copy needs a folder name, e.g. '- copy: Alerts'", line=line)
             data["copy_to"] = [*data.get("copy_to", []), *(f.strip() for f in folders)]
+        elif verb == "mark":
+            marks = _as_list(value) if value is not True else []
+            words = [str(m).strip().lower() for m in marks]
+            bad = [w for w in words if w not in MARK_FLAGS]
+            if not words or bad:
+                raise ProgramError(
+                    f"mark takes {', '.join(MARK_FLAGS)}, e.g. '- mark: read' or '- mark: [read, flagged]'"
+                    + (f" (got {', '.join(bad)})" if bad else ""),
+                    line=line,
+                )
+            for pair in (("read", "unread"), ("flagged", "unflagged")):
+                if set(pair) <= set(words):
+                    raise ProgramError(f"mark can't be both {pair[0]} and {pair[1]}", line=line)
+            data["mark"] = list(dict.fromkeys([*data.get("mark", []), *words]))
         elif verb == "later":
             data["later"] = [*data.get("later", []), _later_spec(value, line=line)]
         elif verb == "forward":
@@ -502,6 +520,7 @@ def _verb_for(effect: str) -> str:
     return {
         "route": "move / forward",
         "copy_to": "copy",
+        "mark": "mark",
         "later": "later",
         "set_label": "label",
         "classify": "classify",
@@ -579,6 +598,8 @@ def effects_to_actions(effects: RuleEffects) -> list[Any]:
             actions.append({"label": list(route.labels)})
     if effects.copy_to:
         actions.append({"copy": effects.copy_to[0] if len(effects.copy_to) == 1 else list(effects.copy_to)})
+    if effects.mark:
+        actions.append({"mark": effects.mark[0] if len(effects.mark) == 1 else list(effects.mark)})
     for entry in effects.later:
         actions.append({"later": {"after": format_duration(int(entry["after"])), "do": list(entry["do"])}})
     if effects.set_label:

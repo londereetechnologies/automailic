@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import imaplib
+import logging
 import re
 import smtplib
 import ssl
@@ -45,6 +46,8 @@ from automailic.email import (
 )
 from automailic.email import EmailModel
 
+logger = logging.getLogger(__name__)
+
 FETCH_FLAGS_RE = re.compile(r"FLAGS\s+\((?P<flags>[^)]*)\)")
 APPEND_UID_RE = re.compile(r"APPENDUID\s+\d+\s+(?P<uid>\d+)")
 FETCH_UID_RE = re.compile(r"\bUID\s+(?P<uid>\d+)")
@@ -58,6 +61,12 @@ _SEARCH_MAX_RESULTS = 100
 # List rows read whole messages (for a snippet) only up to this size, this many per FETCH.
 _LIST_BODY_MAX_BYTES = 256 * 1024
 _LIST_BODY_CHUNK = 25
+# A list preview reads this much of a message: enough for the opening text of nearly any
+# mail, where a whole marketing message averages ~150 KB.
+_PREVIEW_BYTES = 32 * 1024
+# Folders bigger than this read dates for a recent window first (see _recent_window_page).
+_DATE_WINDOW_MIN = 5000
+_IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 FETCH_SIZE_RE = re.compile(r"RFC822\.SIZE\s+(?P<size>\d+)")
 
 # Poll interval for IDLE check loop (seconds).  A short interval keeps
@@ -195,15 +204,60 @@ class ImapSmtpDriver(EmailDriver):
         page_size: int = 50,
         sort: str = "date_desc",
         show: str | None = None,
+        with_bodies: bool = True,
     ) -> tuple[list[Any], str | None, int]:
         """One page of a folder in received-date order (or unread/flagged first), the cursor
         for the next page, and how many messages match. ``show``: None for all, or
         'unread' / 'flagged' / 'unflagged' / 'read'."""
         self._ensure_mailbox(mailbox_id)
-        return self._list_page(folder or self._config.inbox_folder, page_cursor, page_size, sort, show)
+        args = (folder or self._config.inbox_folder, page_cursor, page_size, sort, show)
+        try:
+            return self._list_page(*args, with_bodies=with_bodies)
+        except imaplib.IMAP4.abort:
+            # The connection's stream broke (dropped, or out of step): reconnect once.
+            logger.warning("IMAP stream broke while listing %s; reconnecting", args[0], exc_info=True)
+            self.reconnect()
+            return self._list_page(*args, with_bodies=with_bodies)
+
+    def preview_messages(self, mailbox_id: str, provider_message_ids: list[str]) -> list[dict[str, Any]]:
+        """List previews for these messages: the snippet from the first part of each
+        message (``_PREVIEW_BYTES``, not the whole thing) and the attachment count from its
+        structure. ``message_key`` is the Message-ID (else the provider id)."""
+        self._ensure_mailbox(mailbox_id)
+        by_folder: dict[str, list[str]] = {}
+        for provider_message_id in provider_message_ids:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            by_folder.setdefault(folder_name, []).append(uid)
+        out: list[dict[str, Any]] = []
+        for folder_name, uids in by_folder.items():
+            self._select_folder(folder_name)
+            typ, data = self._imap_client.uid("FETCH", _uid_set(uids), "(UID BODYSTRUCTURE)")
+            attachments = _bodystructure_attachment_counts(data) if typ == "OK" else {}
+            typ, data = self._imap_client.uid("FETCH", _uid_set(uids), f"(UID BODY.PEEK[]<0.{_PREVIEW_BYTES}>)")
+            self._ensure_imap_ok(typ, data)
+            for uid, raw, _flags, _size in _parse_bulk_fetch(data):
+                provider_message_id = self._provider_message_id(folder_name, uid)
+                item = build_message_list_item(provider_message_id, raw)
+                count = attachments.get(uid, item.attachment_count)
+                out.append(
+                    {
+                        "provider_message_id": provider_message_id,
+                        "message_key": item.message_id or provider_message_id,
+                        "snippet": item.snippet,
+                        "attachment_count": count,
+                    }
+                )
+        return out
 
     def _list_page(
-        self, folder_name: str, page_cursor: str | None, page_size: int, sort: str, show: str | None
+        self,
+        folder_name: str,
+        page_cursor: str | None,
+        page_size: int,
+        sort: str,
+        show: str | None,
+        *,
+        with_bodies: bool = True,
     ) -> tuple[list[Any], str | None, int]:
         # UIDs are not dates: a message moved into a folder gets the next UID there, so UID
         # order put whatever was moved last on top. Order by INTERNALDATE (when it arrived),
@@ -213,6 +267,10 @@ class ImapSmtpDriver(EmailDriver):
         words = [_LIST_SHOW_CRITERIA[token] for token in (show or "").split(",") if token in _LIST_SHOW_CRITERIA]
         criteria = " ".join(dict.fromkeys(words)) or "ALL"
         uids = self._search_uids(criteria)
+        if sort == "date_desc" and len(uids) > _DATE_WINDOW_MIN:
+            cached = self.__dict__.get("_date_cache", {}).get((folder_name, validity), {})
+            if any(uid not in cached for uid in uids):
+                return self._recent_window_page(folder_name, validity, criteria, uids, page_cursor, page_size, with_bodies)
         dates = self._internal_dates(folder_name, validity, uids)
         first: set[str] = set()
         if sort == "unread_first":
@@ -234,7 +292,45 @@ class ImapSmtpDriver(EmailDriver):
         page = ordered[start : start + page_size]
         more = start + page_size < len(ordered)
         cursor = _encode_list_cursor(key(page[-1])) if page and more else None
-        return self._list_items(folder_name, page), cursor, len(uids)
+        return self._list_items(folder_name, page, with_bodies=with_bodies), cursor, len(uids)
+
+    def _recent_window_page(
+        self,
+        folder_name: str,
+        validity: str,
+        criteria: str,
+        uids: list[str],
+        page_cursor: str | None,
+        page_size: int,
+        with_bodies: bool,
+    ) -> tuple[list[Any], str | None, int]:
+        """Newest-first page of a big folder whose dates aren't all cached yet: read dates
+        only for mail received in a recent window (30 days, widened until the page fills)
+        rather than for every message — the first open of a 60k Inbox in a second, not 45."""
+        after = _decode_list_cursor(page_cursor) if page_cursor else None
+        now = time.time()
+        days = 30
+        while True:
+            since = time.gmtime(now - days * 86400)
+            since_text = f"{since.tm_mday:02d}-{_IMAP_MONTHS[since.tm_mon - 1]}-{since.tm_year}"
+            window = self._search_uids(f"SINCE {since_text}" + ("" if criteria == "ALL" else f" {criteria}"))
+            dates = self._internal_dates(folder_name, validity, window)
+
+            def key(uid: str) -> tuple[int, float, int]:
+                return (1, -dates.get(uid, 0.0), -int(uid))
+
+            remaining = [uid for uid in sorted(window, key=key) if after is None or key(uid) > after]
+            whole = len(window) >= len(uids)
+            # SINCE is by calendar date in the server's zone: a day's margin keeps only the
+            # messages surely newer than anything outside the window.
+            sure = remaining if whole else [uid for uid in remaining if dates.get(uid, 0.0) >= now - (days - 1) * 86400]
+            if whole or len(sure) > page_size or days >= 36500:
+                break
+            days *= 4
+        page = sure[:page_size]
+        more = len(sure) > page_size or not whole
+        cursor = _encode_list_cursor(key(page[-1])) if page and more else None
+        return self._list_items(folder_name, page, with_bodies=with_bodies), cursor, len(uids)
 
     def _uid_validity(self) -> str:
         try:
@@ -380,13 +476,14 @@ class ImapSmtpDriver(EmailDriver):
         capabilities = {str(c).upper() for c in getattr(self._imap_client, "capabilities", ()) or ()}
         return "X-GM-EXT-1" in capabilities
 
-    def _list_items(self, folder_name: str, uids: list[str]) -> list[Any]:
+    def _list_items(self, folder_name: str, uids: list[str], *, with_bodies: bool = True) -> list[Any]:
         """List rows for ``uids`` (kept in that order) in two bulk fetches: headers, flags
         and size for all of them, then whole messages for the ones small enough to read
         for a snippet and attachment count. A large message still lists, from its headers."""
         if not uids:
             return []
-        fields = " ".join(("FROM", "SUBJECT", "DATE"))
+        started = time.perf_counter()
+        fields = " ".join(("FROM", "SUBJECT", "DATE", "MESSAGE-ID"))
         heads: dict[str, tuple[bytes, list[str], int]] = {}
         for start in range(0, len(uids), _BULK_UID_CHUNK):
             chunk = uids[start : start + _BULK_UID_CHUNK]
@@ -396,7 +493,8 @@ class ImapSmtpDriver(EmailDriver):
             self._ensure_imap_ok(typ, data)
             for uid, header, flags, size in _parse_bulk_fetch(data):
                 heads[uid] = (header, flags, size)
-        small = [uid for uid in uids if uid in heads and 0 <= heads[uid][2] <= _LIST_BODY_MAX_BYTES]
+        # Metadata-only listing (the inbox list): previews come later, see preview_messages.
+        small = [] if not with_bodies else [uid for uid in uids if uid in heads and 0 <= heads[uid][2] <= _LIST_BODY_MAX_BYTES]
         bodies: dict[str, bytes] = {}
         for start in range(0, len(small), _LIST_BODY_CHUNK):
             chunk = small[start : start + _LIST_BODY_CHUNK]
@@ -404,6 +502,7 @@ class ImapSmtpDriver(EmailDriver):
             self._ensure_imap_ok(typ, data)
             for uid, raw, _flags, _size in _parse_bulk_fetch(data):
                 bodies[uid] = raw
+        fetched = time.perf_counter()
         items = []
         for uid in uids:
             if uid not in heads:
@@ -416,6 +515,12 @@ class ImapSmtpDriver(EmailDriver):
                     flags=self._normalize_flags(flags),
                 )
             )
+        # Read by the list endpoint's Server-Timing header (IMAP transfer vs parsing).
+        self.last_list_timing = {
+            "imap_fetch": fetched - started,
+            "parse": time.perf_counter() - fetched,
+            "body_bytes": float(sum(len(raw) for raw in bodies.values())),
+        }
         return items
 
     def list_attachments(
@@ -854,6 +959,16 @@ class ImapSmtpDriver(EmailDriver):
                     self._ensure_imap_ok(typ, data)
                 done += len(chunk)
         return done
+
+    def mark_folder_read(self, mailbox_id: str, folder: str) -> list[str]:
+        """Mark every unread message in ``folder`` read; returns their provider ids (so the
+        change can be shown, or undone with ``set_flags_bulk(..., {"read": False})``)."""
+        self._ensure_mailbox(mailbox_id)
+        self._select_folder(folder)
+        ids = [self._provider_message_id(folder, uid) for uid in self._search_uids("UNSEEN")]
+        if ids:
+            self.set_flags_bulk(mailbox_id, ids, {"read": True})
+        return ids
 
     def get_flags_bulk(self, mailbox_id: str, provider_message_ids: list[str]) -> dict[str, dict[str, bool]]:
         """``{id: {read, starred, draft, answered}}`` for many messages, one UID FETCH FLAGS
@@ -1587,6 +1702,37 @@ def _copyuid_mapping(answers: list[bytes]) -> dict[int, int]:
 
 _LIST_SHOW_CRITERIA = {"unread": "UNSEEN", "read": "SEEN", "flagged": "FLAGGED", "unflagged": "UNFLAGGED"}
 _INTERNALDATE_RE = re.compile(r'INTERNALDATE "([^"]+)"')
+
+
+_FETCH_START_RE = re.compile(rb"^\d+ \(")
+_ATTACHMENT_DISPOSITION_RE = re.compile(r'\(\s*"(?:attachment|inline)"', re.IGNORECASE)
+_NAME_PARAM_RE = re.compile(r'"(?:file)?name"\s', re.IGNORECASE)
+
+
+def _bodystructure_attachment_counts(data: Any) -> dict[str, int]:
+    """Attachment parts per UID from a ``UID FETCH (UID BODYSTRUCTURE)`` response: parts
+    marked attachment or inline, else parts with a file name (what the full-message parse
+    counts). A literal inside the structure (a long or non-ASCII file name) arrives as a
+    tuple item, so each message's text is stitched back together before counting."""
+    segments: list[str] = []
+    for item in data or []:
+        head = item[0] if isinstance(item, tuple) else item
+        if not isinstance(head, bytes):
+            continue
+        text = b" ".join(part for part in (item if isinstance(item, tuple) else (item,)) if isinstance(part, bytes))
+        if _FETCH_START_RE.match(head) or not segments:
+            segments.append(text.decode("utf-8", errors="ignore"))
+        else:
+            segments[-1] += " " + text.decode("utf-8", errors="ignore")
+    counts: dict[str, int] = {}
+    for segment in segments:
+        uid_match = FETCH_UID_RE.search(segment)
+        if uid_match is None:
+            continue
+        dispositions = len(_ATTACHMENT_DISPOSITION_RE.findall(segment))
+        named = len(_NAME_PARAM_RE.findall(segment)) // 2 if dispositions else len(_NAME_PARAM_RE.findall(segment))
+        counts[uid_match.group("uid")] = max(dispositions, named)
+    return counts
 
 
 def _parse_internaldate(value: str) -> float | None:

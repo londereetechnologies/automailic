@@ -174,9 +174,10 @@ class FakeImapClient:
             if entry is None:
                 return "NO", [b"[NONEXISTENT] no such message"]
             for flag in flags_arg.split():
-                if op == "+FLAGS" and flag not in entry["flags"]:
+                # "+FLAGS.SILENT" is "+FLAGS" without the untagged FETCH reply.
+                if op.startswith("+FLAGS") and flag not in entry["flags"]:
                     entry["flags"].append(flag)
-                if op == "-FLAGS" and flag in entry["flags"]:
+                if op.startswith("-FLAGS") and flag in entry["flags"]:
                     entry["flags"].remove(flag)
             return "OK", [f'{uid} (FLAGS ({" ".join(entry["flags"])}))'.encode("utf-8")]
         if command == "COPY":

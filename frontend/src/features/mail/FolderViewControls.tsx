@@ -71,11 +71,15 @@ export function FolderViewControls({
   view,
   tags,
   onChange,
+  onMarkAllRead,
 }: {
   view: FolderView;
   tags: string[];
   onChange: (next: FolderView) => void;
+  // Marks every unread message in the folder read (absent: no such action here).
+  onMarkAllRead?: () => Promise<void>;
 }) {
+  const [marking, setMarking] = useState(false);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -108,6 +112,19 @@ export function FolderViewControls({
 
   return (
     <div ref={ref} className="relative flex items-center gap-2">
+      {onMarkAllRead ? (
+        <button
+          type="button"
+          disabled={marking}
+          onClick={() => {
+            setMarking(true);
+            void onMarkAllRead().finally(() => setMarking(false));
+          }}
+          className="rounded-md border border-stone-200 px-2 py-1 text-xs text-stone-600 hover:bg-stone-100 disabled:opacity-50"
+        >
+          {marking ? "Marking…" : "Mark all read"}
+        </button>
+      ) : null}
       <label className="sr-only" htmlFor="folder-sort">
         Sort
       </label>

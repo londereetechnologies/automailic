@@ -51,6 +51,7 @@ class ConversationManagerBase:
         # A program's `copy:` (same shape as RouteFn: copies, leaves the original) and
         # `later:` (automailic.delayed_actions.DelayedActionService). Set at bootstrap.
         self._copy: "RouteFn | None" = None
+        self._mark: Any = None
         self._delayed_actions: Any = None
         # Writes a message's summary + brief with a model after ingest ("smart"
         # ingestion, message_digest.py). None leaves only the snippet ("dumb" ingestion).
@@ -70,6 +71,10 @@ class ConversationManagerBase:
 
     def set_copier(self, copy: "RouteFn | None") -> None:
         self._copy = copy
+
+    def set_marker(self, mark: Any) -> None:
+        """A program's `mark:`: ``await mark(tenant, mailbox, provider_id, {"read": True})``."""
+        self._mark = mark
 
     def set_delayed_actions(self, service: Any) -> None:
         self._delayed_actions = service

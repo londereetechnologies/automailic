@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage, Message
@@ -135,6 +137,7 @@ def build_message_list_item(
         subject=headers.get("Subject", ""),
         date=parse_message_date(headers.get("Date")),
         snippet=preview_text(text_body, html_body, 160) or None,
+        message_id=" ".join(str(headers.get("Message-ID") or "").split()).strip("<>") or None,
         flags=flags or {},
         labels=labels or [],
         has_attachments=bool(attachments),
@@ -232,12 +235,28 @@ def parse_message_date(date_header: str | None) -> datetime:
 
 
 def _decode_payload(part: Message) -> str:
-    payload_bytes = part.get_payload(decode=True)
+    payload_bytes = _payload_bytes(part)
     charset = part.get_content_charset() or "utf-8"
     if payload_bytes is None:
         payload = part.get_payload()
         return payload if isinstance(payload, str) else ""
     return payload_bytes.decode(charset, errors="replace")
+
+
+def _payload_bytes(part: Message) -> bytes | None:
+    """The part's decoded bytes. A base64 body cut short (a preview reads only the first
+    bytes of a message) can end mid-group, and Python then hands back the base64 text
+    itself; decode the whole groups that did arrive instead."""
+    if (part.get("Content-Transfer-Encoding") or "").strip().lower() == "base64":
+        encoded = part.get_payload()
+        if isinstance(encoded, str):
+            compact = "".join(encoded.split())
+            compact = compact[: len(compact) - len(compact) % 4]
+            try:
+                return base64.b64decode(compact)
+            except (binascii.Error, ValueError):
+                pass
+    return part.get_payload(decode=True)
 
 
 def _split_mime_type(mime_type: str) -> tuple[str, str]:
