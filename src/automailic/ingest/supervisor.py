@@ -14,6 +14,7 @@ fully testable with a fake driver + real SQLite persistence — no network.
 from __future__ import annotations
 
 import asyncio
+import imaplib
 import logging
 import os
 import secrets
@@ -24,6 +25,7 @@ from typing import Any
 from automailic.email import (
     AuthenticationError,
     AuthorizationError,
+    EmailConnectionError,
     EmailNotFoundError,
     SubscriptionHandle,
     utc_now,
@@ -37,6 +39,19 @@ from automailic.ingest.contract import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _lost_connection(exc: BaseException) -> bool:
+    """Whether ``exc`` (or what it wraps) says the mail connection itself broke: a
+    dropped socket, an aborted IMAP stream, or the driver's connection error."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (EmailConnectionError, imaplib.IMAP4.abort, ConnectionError, TimeoutError, OSError)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 #: Rounds a single message may fail before it is dead-lettered and skipped.
 _MAX_INGEST_ATTEMPTS = 3
@@ -132,6 +147,10 @@ class MailWatchSupervisor:
         self._inline_syncs: dict[tuple[str, str], asyncio.Task[dict[str, Any]]] = {}
         self._poll_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._push_live: dict[tuple[str, str], bool] = {}
+        # Mailboxes whose last poll lost its connection. The cached driver can still say it
+        # is connected (imaplib leaves a session whose socket broke in its old state), so
+        # the next poll asks for a fresh connection instead of retrying the dead one.
+        self._reconnect: set[tuple[str, str]] = set()
         # Consecutive ingest failures per (tenant, mailbox, provider message id). A message
         # that keeps failing is dead-lettered so the cursor can move past it.
         self._ingest_failures: dict[tuple[str, str, str], int] = {}
@@ -395,45 +414,61 @@ class MailWatchSupervisor:
         Passes over one mailbox never overlap (loop, webhook drain, inline sync)."""
         key = (tenant_id, mailbox_id)
         async with self._poll_lock(key):
-            driver = await self._driver_manager.get_driver(tenant_id, mailbox_id)
-            state = await self._store.get_or_create(tenant_id, mailbox_id)
-            if not state.enabled:
-                return True, 0
+            if key in self._reconnect:
+                logger.info("mail-watch: reconnecting %s/%s after a lost connection", tenant_id, mailbox_id)
+                driver = await self._driver_manager.get_driver(tenant_id, mailbox_id, force_reconnect=True)
+                self._reconnect.discard(key)
+            else:
+                driver = await self._driver_manager.get_driver(tenant_id, mailbox_id)
+            try:
+                return await self._poll_with(driver, tenant_id, mailbox_id)
+            except Exception as exc:
+                if _lost_connection(exc):
+                    self._reconnect.add(key)
+                raise
 
-            # Renew a near-expiry webhook subscription opportunistically.
-            if state.subscription is not None:
-                await self._maybe_renew_subscription(tenant_id, mailbox_id, driver, state)
-            self._push_live[key] = self._subscription_live(state.subscription)
+    async def _poll_with(self, driver: Any, tenant_id: str, mailbox_id: str) -> tuple[bool, int]:
+        key = (tenant_id, mailbox_id)
+        state = await self._store.get_or_create(tenant_id, mailbox_id)
+        if not state.enabled:
+            return True, 0
 
-            result = await poll_for_changes(driver, mailbox_id, state.cursor)
-            new_messages = 0
-            for event in result.events:
-                if event.provider_message_id is None:
-                    continue
-                message_id = event.provider_message_id
-                try:
-                    ingested = await self._ingest_one(tenant_id, mailbox_id, message_id, driver=driver)
-                except (AuthenticationError, AuthorizationError):
-                    raise  # mailbox-wide: stop and surface "needs sign-in", cursor untouched
-                except EmailNotFoundError:
-                    # Gone between the change feed and the fetch (deleted/moved): nothing to ingest.
-                    logger.info("mail-watch: %s/%s vanished before fetch; skipping", mailbox_id, message_id)
-                    continue
-                except Exception as exc:  # noqa: BLE001 - one bad message must not stall the mailbox
-                    if not self._record_ingest_failure(key, state, message_id, exc):
-                        raise  # retry the whole round (transient errors usually clear)
-                    continue
-                self._ingest_failures.pop((*key, message_id), None)
-                if not getattr(ingested, "deduplicated", False):
-                    new_messages += 1
+        # Renew a near-expiry webhook subscription opportunistically.
+        if state.subscription is not None:
+            await self._maybe_renew_subscription(tenant_id, mailbox_id, driver, state)
+        self._push_live[key] = self._subscription_live(state.subscription)
 
-            if result.cursor is not None:
-                state.cursor = result.cursor
-            state.last_polled_at = utc_now()
-            state.last_error = None
-            state.consecutive_failures = 0
-            await self._store.put(tenant_id, state)
-            return result.fully_drained, new_messages
+        result = await poll_for_changes(driver, mailbox_id, state.cursor)
+        new_messages = 0
+        for event in result.events:
+            if event.provider_message_id is None:
+                continue
+            message_id = event.provider_message_id
+            try:
+                ingested = await self._ingest_one(tenant_id, mailbox_id, message_id, driver=driver)
+            except (AuthenticationError, AuthorizationError):
+                raise  # mailbox-wide: stop and surface "needs sign-in", cursor untouched
+            except EmailNotFoundError:
+                # Gone between the change feed and the fetch (deleted/moved): nothing to ingest.
+                logger.info("mail-watch: %s/%s vanished before fetch; skipping", mailbox_id, message_id)
+                continue
+            except Exception as exc:  # noqa: BLE001 - one bad message must not stall the mailbox
+                if _lost_connection(exc):
+                    raise  # the connection broke, not this message: reconnect, retry the round
+                if not self._record_ingest_failure(key, state, message_id, exc):
+                    raise  # retry the whole round (transient errors usually clear)
+                continue
+            self._ingest_failures.pop((*key, message_id), None)
+            if not getattr(ingested, "deduplicated", False):
+                new_messages += 1
+
+        if result.cursor is not None:
+            state.cursor = result.cursor
+        state.last_polled_at = utc_now()
+        state.last_error = None
+        state.consecutive_failures = 0
+        await self._store.put(tenant_id, state)
+        return result.fully_drained, new_messages
 
     def _record_ingest_failure(
         self, key: tuple[str, str], state: WatchState, message_id: str, exc: Exception

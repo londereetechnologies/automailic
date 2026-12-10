@@ -170,3 +170,66 @@ def test_gmail_webhook_is_stubbed(tmp_path) -> None:
     with TestClient(app) as client:
         response = client.post("/api/mail/webhooks/gmail", json={})
         assert response.status_code == 501
+
+
+class _DroppedConnectionDriver(_FakeWatchDriver):
+    """A connection Gmail dropped: every command fails the way imaplib does after its
+    socket breaks, while the session still reports itself connected."""
+
+    def poll_changes(self, mailbox_id: str, since_state: str | None = None) -> MailPollResult:
+        import imaplib
+
+        raise imaplib.IMAP4.abort("socket error: EOF occurred in violation of protocol (_ssl.c:2501)")
+
+
+class _ReconnectingDriverManager:
+    """Hands back the cached (dead) driver until asked to reconnect."""
+
+    def __init__(self, dead: _FakeWatchDriver, fresh: _FakeWatchDriver) -> None:
+        self._current = ensure_async_email_driver(dead)
+        self._fresh = ensure_async_email_driver(fresh)
+        self.reconnects = 0
+
+    async def get_driver(self, tenant_id: str, mailbox_id: str, *, force_reconnect: bool = False):
+        if force_reconnect:
+            self.reconnects += 1
+            self._current = self._fresh
+        return self._current
+
+
+def test_a_dropped_connection_is_replaced_on_the_next_poll(tmp_path) -> None:
+    import imaplib
+
+    persistence = ensure_async_persistence(_seed(tmp_path))
+    messages = [_raw("p-1", "root-1@example.com", "Arrived while the connection was down")]
+    manager = _ReconnectingDriverManager(_DroppedConnectionDriver(messages), _FakeWatchDriver(messages))
+    runtime = SimpleNamespace(
+        persistence=persistence,
+        driver_manager=manager,
+        conversation_manager=ConversationManager(persistence),
+    )
+
+    async def scenario() -> None:
+        store = WatchStateStore(persistence)
+        await store.put("tenant_a", (await store.get_or_create("tenant_a", "mailbox_a")).model_copy(update={"cursor": "0"}))
+        supervisor = MailWatchSupervisor(runtime, store, poll_interval=0.01)
+
+        # The first poll hits the dead connection and fails without moving the cursor.
+        try:
+            await supervisor.drain("tenant_a", "mailbox_a")
+        except imaplib.IMAP4.abort:
+            pass
+        assert manager.reconnects == 0
+        assert (await store.get("tenant_a", "mailbox_a")).cursor == "0"
+
+        # The next poll asks for a fresh connection instead of retrying the dead one,
+        # and the mail that arrived meanwhile is ingested.
+        await supervisor.drain("tenant_a", "mailbox_a")
+        assert manager.reconnects == 1
+        assert len(await persistence.list_conversations("tenant_a")) == 1
+
+        # Once healthy, it keeps the connection it has.
+        await supervisor.drain("tenant_a", "mailbox_a")
+        assert manager.reconnects == 1
+
+    asyncio.run(scenario())
