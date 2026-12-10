@@ -817,3 +817,22 @@ def test_program_tools_reach_the_org_program_by_scope(tmp_path) -> None:
         # The org program's stop does not stop the mailbox program.
         "my junk": "ran",
     }
+
+
+def test_program_get_reaches_the_model_as_a_readable_document(tmp_path) -> None:
+    """The program is a readable document, but program.get handed the model a JSON object whose
+    `text` showed every newline as an escape, headed by a 5 KB reference the skill already has."""
+    from automailic.tool_framework import _document_for_model
+
+    runtime, _, conversation_id = _service(tmp_path)
+    _activate_program_skill(runtime, conversation_id)
+    assert invoke_with_approval(runtime, conversation_id, "run_program", "program.put", {"text": MAILBOX_V1}).status == ToolInvocationStatus.COMPLETED
+
+    plain = _invoke(runtime, conversation_id, "program.get", {}).result.data
+    assert "HOW AUTOMATION RUNS" not in plain["text"] and "## classify inbound" in plain["text"]
+    full = _invoke(runtime, conversation_id, "program.get", {"reference": True}).result.data
+    assert "HOW AUTOMATION RUNS" in full["text"]
+
+    shown = _document_for_model(plain)
+    assert shown.startswith("scope: mailbox:mailbox_a\n") and "errors: none" in shown
+    assert shown.endswith(plain["text"]) and "\\n" not in shown

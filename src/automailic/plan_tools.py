@@ -306,8 +306,10 @@ class PlanService:
         result["plan_id"] = plan_id
         result["next"] = (
             "Show the user the buckets and what was set aside, then mail.apply_plan (one approval card). "
-            "To decide more mail without a model, add sender/subject steps ABOVE the classify step "
-            "(they also save a model call on every new message), or run only some steps with `steps`."
+            "To decide more mail without a model, add senders whose every message is the same kind to "
+            "one sender-list step above the classify step (it also saves a model call on new mail); "
+            "mail whose kind depends on its content stays with the classifier. Or run only some steps "
+            "with `steps`."
         )
         return result
 

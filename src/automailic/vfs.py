@@ -517,7 +517,13 @@ READ_CHUNK_CHARS = 5000
 def _line_chunk(text: str, lines: str | None) -> dict[str, Any]:
     """``content`` for a line range of ``text`` (1-based, inclusive), cut to READ_CHUNK_CHARS,
     with ``next_lines`` when more follows. No range and a short file: the whole text."""
-    all_lines = text.splitlines(keepends=True)
+    # A line longer than one chunk is split into chunk-sized pieces, each counted as a line,
+    # so paging never drops text.
+    all_lines = [
+        piece
+        for line in text.splitlines(keepends=True)
+        for piece in (line[i : i + READ_CHUNK_CHARS] for i in range(0, len(line), READ_CHUNK_CHARS))
+    ]
     total = len(all_lines)
     if lines is None and len(text) <= READ_CHUNK_CHARS:
         return {"content": text, "total_lines": total}
@@ -536,7 +542,7 @@ def _line_chunk(text: str, lines: str | None) -> dict[str, Any]:
         line = all_lines[number - 1]
         if picked and size + len(line) > READ_CHUNK_CHARS:
             break
-        picked.append(line[:READ_CHUNK_CHARS])
+        picked.append(line)
         size += len(line)
         last = number
     out: dict[str, Any] = {"content": "".join(picked), "lines": f"{start}-{last}", "total_lines": total}
