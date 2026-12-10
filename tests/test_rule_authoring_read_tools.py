@@ -231,3 +231,32 @@ def test_create_folder_from_the_chat_surface_creates_it_in_the_real_mailbox(tmp_
     assert outcome.result.data["name"] == "Family"
     listed = asyncio.run(runtime.tool_registry.invoke_tool(conversation_id, "run_2", "email.list_folders", {}))
     assert "Family" in listed.result.data["folders"]
+
+
+def test_parallel_program_edits_each_apply_to_the_current_program(tmp_path) -> None:
+    """An agent called remove_step and upsert_step in the same turn. Both read the same
+    program, so the upsert's write put back the step the removal had just deleted."""
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    service = runtime.setup_service
+    document = (
+        "# Mailbox program\n\n"
+        "## reddit replies\n\n```yaml\nwhen:\n  sender: noreply@redditmail.com\ndo:\n  - move: Archive\n  - stop\n```\n\n"
+        "## everything else\n\n```yaml\ndo:\n  - label: [seen]\n```\n"
+    )
+    assert asyncio.run(service.put_program_document("tenant_a", document, actor="test"))["applied"] is True
+
+    async def both() -> None:
+        removed, added = await asyncio.gather(
+            service.remove_program_step("tenant_a", name="reddit replies", actor="test"),
+            service.upsert_program_step(
+                "tenant_a",
+                name="social alerts",
+                step={"when": {"sender": ["*@redditmail.com"]}, "do": [{"move": "Archive"}, "stop"]},
+                actor="test",
+            ),
+        )
+        assert removed["applied"] is True and added["applied"] is True, (removed, added)
+
+    asyncio.run(both())
+    names = [step["name"] for step in asyncio.run(service.get_program_document("tenant_a"))["steps"]]
+    assert "reddit replies" not in names and "social alerts" in names, names

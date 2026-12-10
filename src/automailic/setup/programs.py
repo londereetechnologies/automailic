@@ -15,6 +15,8 @@ Every write reports what changed per step, so an accidental drop is visible.
 
 from __future__ import annotations
 
+import asyncio
+
 import inspect
 import logging
 from typing import Any
@@ -395,7 +397,7 @@ class ProgramsMixin:
 
     # -- write --------------------------------------------------------------
 
-    async def put_program_document(
+    async def _put_program_document_unlocked(
         self,
         tenant_id: str,
         text: str,
@@ -513,7 +515,7 @@ class ProgramsMixin:
         await self._note_program_write(tenant_id, conversation_id)  # the first-rule tutorial (onboarding)
         return result
 
-    async def upsert_program_step(
+    async def _upsert_program_step_unlocked(
         self,
         tenant_id: str,
         *,
@@ -585,7 +587,7 @@ class ProgramsMixin:
         result["step"] = render_step(new_step)
         return result
 
-    async def remove_program_step(
+    async def _remove_program_step_unlocked(
         self,
         tenant_id: str,
         *,
@@ -743,6 +745,32 @@ class ProgramsMixin:
             event_timestamp=message.date if message is not None and message.date is not None else conversation.created_at,
             metadata=dict(message.metadata) if message else {},
         )
+
+
+    # Program edits read the current program, change it, and write it back. Two edits in
+    # one turn (an agent calling remove_step and upsert_step in parallel) both read the
+    # same text, and the later write restored what the earlier one removed. Edits to a
+    # tenant's programs now run one at a time, each on the program as the last one left it.
+    def _program_edit_lock(self, tenant_id: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        locks = self.__dict__.setdefault("_program_edit_locks", {})
+        key = (id(loop), tenant_id)
+        lock = locks.get(key)
+        if lock is None:
+            lock = locks[key] = asyncio.Lock()
+        return lock
+
+    async def put_program_document(self, tenant_id: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        async with self._program_edit_lock(tenant_id):
+            return await self._put_program_document_unlocked(tenant_id, *args, **kwargs)
+
+    async def upsert_program_step(self, tenant_id: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        async with self._program_edit_lock(tenant_id):
+            return await self._upsert_program_step_unlocked(tenant_id, *args, **kwargs)
+
+    async def remove_program_step(self, tenant_id: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        async with self._program_edit_lock(tenant_id):
+            return await self._remove_program_step_unlocked(tenant_id, *args, **kwargs)
 
 
 def _trace_status(entry: RuleTrace, step: RuleDefinition | None) -> str:

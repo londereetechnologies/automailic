@@ -1931,14 +1931,64 @@ class ToolRegistry:
                 content={"tool_result": result.data},
             )
         )
-        preview = payload[:MAX_INLINE_TOOL_RESULT_BYTES].decode("utf-8", errors="ignore")
+        # The model gets a short, readable path to the whole result (pretty-printed so
+        # file.read can page it by lines), never the artifact's id: an opaque id with no
+        # tool that reads it sent agents guessing at file.read and attachment tools.
+        pretty = json.dumps(result.data, indent=2, sort_keys=True, default=str)
+        path = await self._write_result_file(conversation, tool_name or "tool", pretty)
+        # About half the cap: escaping newlines and quotes grows the text when it is sent.
+        preview = pretty[: MAX_INLINE_TOOL_RESULT_BYTES // 2]
+        preview = preview[: preview.rfind("\n") + 1] or preview
+        lines = pretty.count("\n") + 1
         return result.model_copy(
             update={
-                "data": {"preview": preview, "artifact_id": artifact_id},
+                "data": {
+                    "preview": preview,
+                    "full_result": path,
+                    "size_bytes": len(pretty.encode("utf-8")),
+                    "lines": lines,
+                    "how_to_read": (
+                        f"The result was too long to show whole; the preview above is its start. "
+                        f"Read the rest with file.read(ref='{path}', lines='1-200'), then the "
+                        "`next_lines` range it returns."
+                    ),
+                },
                 "artifact_id": artifact_id,
                 "truncated": True,
             }
         )
+
+    async def _write_result_file(self, conversation: ConversationRecord, tool_name: str, text: str) -> str:
+        """Save an oversized tool result as /workspace/results/<tool>-<n>.json and return the path."""
+        from automailic.domain import FileRecord  # noqa: PLC0415
+
+        prefix = "/workspace/results/"
+        stem = re.sub(r"[^a-z0-9._-]+", "-", tool_name.lower()).strip("-") or "tool"
+        existing = await self._persistence.list_files_by_conversation(conversation.tenant_id, conversation.id)
+        taken = {getattr(record, "path", "") for record in existing}
+        number = 1 + sum(1 for path in taken if path.startswith(f"{prefix}{stem}-"))
+        path = f"{prefix}{stem}-{number}.json"
+        while path in taken:
+            number += 1
+            path = f"{prefix}{stem}-{number}.json"
+        data = text.encode("utf-8")
+        await self._persistence.create_file(
+            FileRecord(
+                id=generate_event_id(),
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                path=path,
+                version=1,
+                blob_ref=await self._persistence.put_blob(conversation.tenant_id, data),
+                filename=path.rsplit("/", 1)[-1],
+                mime_type="application/json",
+                size_bytes=len(data),
+                kind="generated",
+                state="current",
+                provenance={"tool_result": tool_name},
+            )
+        )
+        return path
 
     def _email_metadata(self, message: MessageRecord | None) -> dict[str, Any] | None:
         """The inbound email object exposed to tool executors (US-ER-F01/F03)."""

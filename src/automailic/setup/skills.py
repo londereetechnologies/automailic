@@ -245,8 +245,9 @@ class SkillsMixin:
             glob for glob in skill.activates
             if not any(fnmatch.fnmatch(name, glob) for name in visible)
         )
+        # No conversation_id: the agent is already in this conversation, and a long opaque
+        # id in a result only invites it to pass one around.
         result: dict[str, Any] = {
-            "conversation_id": conversation_id,
             "active_skills": active_skills,
             "tools_now_available": unlocked,
             "next": "Call the tools above directly on your next turn; they need no further activation.",
