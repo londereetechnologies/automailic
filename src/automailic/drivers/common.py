@@ -272,10 +272,10 @@ def _html_to_text_fallback(html: str) -> str:
 
 # Headers a whole-folder triage scan reads per message (``header_row``): enough to group by
 # sender, show what the mail is about and offer unsubscribe, without downloading bodies.
-TRIAGE_HEADER_FIELDS = ("FROM", "SUBJECT", "DATE", "LIST-UNSUBSCRIBE", "LIST-UNSUBSCRIBE-POST", "LIST-ID")
+TRIAGE_HEADER_FIELDS = ("FROM", "SUBJECT", "DATE", "MESSAGE-ID", "LIST-UNSUBSCRIBE", "LIST-UNSUBSCRIBE-POST", "LIST-ID")
 
 
-def header_row(provider_message_id: str, header_bytes: bytes, *, read: bool) -> dict[str, Any]:
+def header_row(provider_message_id: str, header_bytes: bytes, *, read: bool, flagged: bool = False) -> dict[str, Any]:
     """One triage-scan row from a message's raw header block (see TRIAGE_HEADER_FIELDS)."""
     message = BytesParser(policy=policy.default).parsebytes(header_bytes, headersonly=True)
 
@@ -298,6 +298,8 @@ def header_row(provider_message_id: str, header_bytes: bytes, *, read: bool) -> 
         "subject": text("Subject"),
         "date": date,
         "read": read,
+        "flagged": flagged,
+        "message_id": text("Message-ID").strip("<>") or None,
         "list_unsubscribe": text("List-Unsubscribe") or None,
         "list_unsubscribe_post": "one-click" in text("List-Unsubscribe-Post").lower(),
         "list_id": text("List-Id") or None,

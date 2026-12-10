@@ -578,10 +578,10 @@ def register(app, deps):
             viewed_by=user_id,
             host=payload.host,
         )
-        marked = await _mark_thread_read(resolved_tenant_id, conversation)
+        marked = await _mark_thread_read(resolved_tenant_id, conversation, request)
         return {"event": event.model_dump(mode="json"), "marked_read": marked}
 
-    async def _mark_thread_read(resolved_tenant_id: str, conversation) -> int:
+    async def _mark_thread_read(resolved_tenant_id: str, conversation, request: Request | None = None) -> int:
         """Seeing a thread here is reading it: set \\Seen on its messages in the mailbox, as a
         mail client does (bodies are fetched with BODY.PEEK, which leaves the flag alone,
         so without this the mail stayed unread here and in Gmail). Best-effort."""
@@ -595,6 +595,7 @@ def register(app, deps):
             logger.warning("could not mark %s read", conversation.id, exc_info=True)
             return 0
         marked = 0
+        done: list[str] = []
         for record in records:
             refs = [ref for ref in getattr(record, "provider_refs", None) or [] if getattr(ref, "mailbox_id", None) == mailbox_id]
             if not refs:
@@ -602,8 +603,13 @@ def register(app, deps):
             try:
                 await driver.set_flags(mailbox_id, refs[-1].provider_message_id, {"read": True})
                 marked += 1
+                done.append(refs[-1].provider_message_id)
             except Exception:  # noqa: BLE001 - a message deleted since: skip it
                 logger.info("could not mark %s read", refs[-1].provider_message_id, exc_info=True)
+        service = getattr(deps.get_runtime(request), "mail_catalog_service", None) if request is not None else None
+        if done and service is not None:
+            # The folder index too, so the list shows it read without waiting for a sync.
+            await asyncio.to_thread(service.catalog.set_read, resolved_tenant_id, mailbox_id, done, True)
         return marked
 
     @app.post("/api/conversations/{conversation_id}/approve")

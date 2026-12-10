@@ -41,6 +41,12 @@ _FALLBACK_PAGE_SIZE = 200
 HEADER_SCAN_CHUNK = 2000
 # Stats and selections refresh a folder (incrementally) when its scan is older than this.
 FRESH_SECONDS = 600.0
+# The background sync checks the inbox and recently viewed folders this often (a STATUS
+# each when nothing changed), and keeps a viewed folder in it this long.
+SYNC_SECONDS = 20.0
+VIEWED_SECONDS = 900.0
+# Without CONDSTORE, flag changes made elsewhere are picked up by a full pass this often.
+FLAG_PASS_SECONDS = 300.0
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS catalog_messages (
@@ -58,6 +64,9 @@ CREATE TABLE IF NOT EXISTS catalog_messages (
     one_click INTEGER NOT NULL,
     list_id TEXT,
     uid INTEGER,
+    flagged INTEGER NOT NULL DEFAULT 0,
+    received REAL,
+    message_id TEXT,
     PRIMARY KEY (tenant_id, mailbox_id, provider_message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_catalog_uid ON catalog_messages (tenant_id, mailbox_id, folder, uid);
@@ -129,9 +138,52 @@ CREATE TABLE IF NOT EXISTS catalog_folders (
     message_count INTEGER NOT NULL,
     complete INTEGER NOT NULL,
     uidvalidity TEXT,
+    status_json TEXT,
+    synced_at TEXT,
     PRIMARY KEY (tenant_id, mailbox_id, folder)
 );
 """
+
+# Columns added after the first release, added in place (a rebuild rescans every folder).
+_ADDED_COLUMNS = (
+    ("catalog_messages", "flagged", "INTEGER NOT NULL DEFAULT 0"),
+    ("catalog_messages", "received", "REAL"),
+    ("catalog_messages", "message_id", "TEXT"),
+    ("catalog_folders", "status_json", "TEXT"),
+    ("catalog_folders", "synced_at", "TEXT"),
+)
+_LATE_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_catalog_received ON catalog_messages (tenant_id, mailbox_id, folder, received);
+"""
+
+# Folder list orders, and the read/flag filters, for pages served from the catalog.
+_PAGE_ORDER = {
+    "date_desc": "COALESCE(received, 0) DESC, uid DESC",
+    "date_asc": "COALESCE(received, 0) ASC, uid ASC",
+    "unread_first": "read ASC, COALESCE(received, 0) DESC, uid DESC",
+    "flagged_first": "flagged DESC, COALESCE(received, 0) DESC, uid DESC",
+}
+_PAGE_SHOW = {"unread": "read = 0", "read": "read = 1", "flagged": "flagged = 1", "unflagged": "flagged = 0"}
+
+
+def _flag_values(state: Any) -> tuple[int, int | None, float | None]:
+    """(read, flagged, received) for an UPDATE, from a state tuple or a bare read bool."""
+    if isinstance(state, (list, tuple)):
+        flagged = state[1] if len(state) > 1 else None
+        received = state[2] if len(state) > 2 else None
+        return (1 if state[0] else 0, None if flagged is None else (1 if flagged else 0), received)
+    return (1 if state else 0, None, None)
+
+
+def _state_of(entry: Any) -> tuple[bool, bool | None, float | None]:
+    """``(read, flagged, received)`` from a ``[uid, read, flagged?, received?]`` entry."""
+    return (bool(entry[1]), bool(entry[2]) if len(entry) > 2 else None, entry[3] if len(entry) > 3 else None)
+
+
+def _same_state(known: Any, now: tuple[bool, bool | None, float | None]) -> bool:
+    if not isinstance(known, tuple):
+        return bool(known) == now[0]
+    return known[0] == now[0] and (now[1] is None or known[1] == now[1]) and (now[2] is None or known[2] == now[2])
 
 
 def _domain(address: str) -> str:
@@ -167,6 +219,9 @@ def _record(tenant_id: str, mailbox_id: str, folder: str, row: dict[str, Any]) -
         1 if row.get("list_unsubscribe_post") else 0,
         row.get("list_id"),
         _uid_of(provider_message_id),
+        1 if row.get("flagged") else 0,
+        row.get("received"),
+        row.get("message_id"),
     )
 
 
@@ -366,7 +421,11 @@ def _row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-_INSERT = "INSERT OR REPLACE INTO catalog_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+_INSERT = (
+    "INSERT OR REPLACE INTO catalog_messages (tenant_id, mailbox_id, folder, provider_message_id, from_address, "
+    "from_domain, from_name, subject, date, read, list_unsubscribe, one_click, list_id, uid, flagged, received, "
+    "message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
 
 
 class CatalogBuilding(Exception):
@@ -397,6 +456,10 @@ class MailCatalog:
                 # mailbox, so rebuild it rather than migrate.
                 self._conn.executescript("DROP TABLE catalog_messages; DROP TABLE IF EXISTS catalog_folders;")
             self._conn.executescript(_SCHEMA)
+            for table, column, kind in _ADDED_COLUMNS:
+                if column not in {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            self._conn.executescript(_LATE_INDEXES)
 
     def replace_folder(
         self,
@@ -418,22 +481,26 @@ class MailCatalog:
             )
             self._conn.executemany(_INSERT, records)
             self._conn.execute(
-                "INSERT OR REPLACE INTO catalog_folders VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO catalog_folders (tenant_id, mailbox_id, folder, scanned_at, message_count, "
+                "complete, uidvalidity) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (tenant_id, mailbox_id, folder, stamp, len(records), 1 if complete else 0, None),
             )
         return len(records)
 
-    def folder_state(self, tenant_id: str, mailbox_id: str, folder: str) -> tuple[bool, str | None, dict[int, bool]]:
-        """``(scanned_before, uidvalidity, {uid: read})`` for an incremental refresh."""
+    def folder_state(
+        self, tenant_id: str, mailbox_id: str, folder: str
+    ) -> tuple[bool, str | None, dict[int, tuple[bool, bool, float | None]]]:
+        """``(scanned_before, uidvalidity, {uid: (read, flagged, received)})`` for an
+        incremental refresh."""
         with self._lock:
             folder_row = self._conn.execute(
                 "SELECT uidvalidity FROM catalog_folders WHERE tenant_id = ? AND mailbox_id = ? AND folder = ?",
                 (tenant_id, mailbox_id, folder),
             ).fetchone()
             known = {
-                int(row[0]): bool(row[1])
+                int(row[0]): (bool(row[1]), bool(row[2]), row[3])
                 for row in self._conn.execute(
-                    "SELECT uid, read FROM catalog_messages "
+                    "SELECT uid, read, flagged, received FROM catalog_messages "
                     "WHERE tenant_id = ? AND mailbox_id = ? AND folder = ? AND uid IS NOT NULL",
                     (tenant_id, mailbox_id, folder),
                 )
@@ -450,10 +517,11 @@ class MailCatalog:
         *,
         clear: bool,
         removed: list[int],
-        read_changes: dict[int, bool],
+        read_changes: dict[int, Any],
         uidvalidity: str | None,
     ) -> None:
-        """Drop messages that left the folder and update read states, in one transaction."""
+        """Drop messages that left the folder and update flags, in one transaction.
+        ``read_changes``: ``{uid: (read, flagged, received)}`` (or a bare read bool)."""
         where = "tenant_id = ? AND mailbox_id = ? AND folder = ?"
         key = (tenant_id, mailbox_id, folder)
         with self._lock, self._conn:
@@ -464,13 +532,94 @@ class MailCatalog:
                     f"DELETE FROM catalog_messages WHERE {where} AND uid = ?", [(*key, uid) for uid in removed]
                 )
                 self._conn.executemany(
-                    f"UPDATE catalog_messages SET read = ? WHERE {where} AND uid = ?",
-                    [(1 if read else 0, *key, uid) for uid, read in read_changes.items()],
+                    f"UPDATE catalog_messages SET read = ?, flagged = COALESCE(?, flagged), "
+                    f"received = COALESCE(?, received) WHERE {where} AND uid = ?",
+                    [(*_flag_values(state), *key, uid) for uid, state in read_changes.items()],
                 )
             self._conn.execute(
-                "INSERT INTO catalog_folders VALUES (?, ?, ?, ?, 0, 0, ?) "
+                "INSERT INTO catalog_folders (tenant_id, mailbox_id, folder, scanned_at, message_count, complete, "
+                "uidvalidity) VALUES (?, ?, ?, ?, 0, 0, ?) "
                 "ON CONFLICT (tenant_id, mailbox_id, folder) DO UPDATE SET uidvalidity = excluded.uidvalidity, complete = 0",
                 (*key, datetime.now(timezone.utc).isoformat(), uidvalidity),
+            )
+
+    def set_folder_status(self, tenant_id: str, mailbox_id: str, folder: str, status: dict[str, Any]) -> None:
+        """Remember the folder's STATUS as of the last sync (what the next sync diffs against)."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE catalog_folders SET status_json = ?, synced_at = ? WHERE tenant_id = ? AND mailbox_id = ? AND folder = ?",
+                (json.dumps(status), datetime.now(timezone.utc).isoformat(), tenant_id, mailbox_id, folder),
+            )
+
+    def folder_sync_state(self, tenant_id: str, mailbox_id: str, folder: str) -> dict[str, Any] | None:
+        """``{complete, status, synced_at}`` for a folder the catalog holds, else None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT complete, status_json, synced_at FROM catalog_folders WHERE tenant_id = ? AND mailbox_id = ? AND folder = ?",
+                (tenant_id, mailbox_id, folder),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"complete": bool(row[0]), "status": json.loads(row[1]) if row[1] else {}, "synced_at": row[2]}
+
+    def apply_changes(
+        self,
+        tenant_id: str,
+        mailbox_id: str,
+        folder: str,
+        *,
+        changed: list[list[Any]],
+        remaining: list[int] | None,
+    ) -> list[int]:
+        """Apply a CONDSTORE delta: update flags of known UIDs, drop UIDs not in
+        ``remaining`` (when given), and return the UIDs the catalog doesn't have yet."""
+        where = "tenant_id = ? AND mailbox_id = ? AND folder = ?"
+        key = (tenant_id, mailbox_id, folder)
+        with self._lock, self._conn:
+            known = {
+                int(row[0])
+                for row in self._conn.execute(f"SELECT uid FROM catalog_messages WHERE {where} AND uid IS NOT NULL", key)
+            }
+            self._conn.executemany(
+                f"UPDATE catalog_messages SET read = ?, flagged = COALESCE(?, flagged), received = COALESCE(?, received) "
+                f"WHERE {where} AND uid = ?",
+                [(*_flag_values(row[1:]), *key, int(row[0])) for row in changed if int(row[0]) in known],
+            )
+            if remaining is not None:
+                gone = known - set(remaining)
+                self._conn.executemany(f"DELETE FROM catalog_messages WHERE {where} AND uid = ?", [(*key, uid) for uid in gone])
+        return sorted((int(row[0]) for row in changed if int(row[0]) not in known), reverse=True)
+
+    def page(
+        self,
+        tenant_id: str,
+        mailbox_id: str,
+        folder: str,
+        *,
+        sort: str = "date_desc",
+        show: list[str] | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """One page of ``folder`` in list order, and how many messages match: the folder
+        list served from the index rather than the mail server."""
+        clauses = ["tenant_id = ?", "mailbox_id = ?", "folder = ?"] + [_PAGE_SHOW[s] for s in show or [] if s in _PAGE_SHOW]
+        where = " AND ".join(clauses)
+        params = (tenant_id, mailbox_id, folder)
+        with self._lock:
+            (total,) = self._conn.execute(f"SELECT COUNT(*) FROM catalog_messages WHERE {where}", params).fetchone()
+            rows = self._conn.execute(
+                f"SELECT * FROM catalog_messages WHERE {where} ORDER BY {_PAGE_ORDER.get(sort, _PAGE_ORDER['date_desc'])} "
+                "LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows], int(total)
+
+    def set_flagged(self, tenant_id: str, mailbox_id: str, provider_message_ids: list[str], flagged: bool) -> None:
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "UPDATE catalog_messages SET flagged = ? WHERE tenant_id = ? AND mailbox_id = ? AND provider_message_id = ?",
+                [(1 if flagged else 0, tenant_id, mailbox_id, pid) for pid in provider_message_ids],
             )
 
     def add_rows(self, tenant_id: str, mailbox_id: str, folder: str, rows: list[dict[str, Any]]) -> None:
@@ -1049,7 +1198,7 @@ class MailCatalogService:
         """Flags-only pass for every message, then headers only for UIDs the catalog hasn't
         seen. A changed UIDVALIDITY (the server renumbered the folder) means a full rescan."""
         state = await _maybe_await(driver.folder_uid_state(mailbox_id, folder))
-        server = {int(uid): bool(read) for uid, read in state.get("messages", [])}
+        server = {int(entry[0]): _state_of(entry) for entry in state.get("messages", [])}
         validity = state.get("uidvalidity")
         scanned_before, stored_validity, known = await asyncio.to_thread(
             self._catalog.folder_state, tenant_id, mailbox_id, folder
@@ -1058,7 +1207,7 @@ class MailCatalogService:
         if full:
             known = {}
         removed = [uid for uid in known if uid not in server]
-        read_changes = {uid: read for uid, read in server.items() if uid in known and known[uid] != read}
+        read_changes = {uid: now for uid, now in server.items() if uid in known and not _same_state(known[uid], now)}
         new = sorted((uid for uid in server if uid not in known), reverse=True)
         await asyncio.to_thread(
             self._catalog.apply_folder_delta,
@@ -1070,11 +1219,10 @@ class MailCatalogService:
             read_changes=read_changes,
             uidvalidity=validity,
         )
-        for start in range(0, len(new), HEADER_SCAN_CHUNK):
-            chunk = new[start : start + HEADER_SCAN_CHUNK]
-            rows = await _maybe_await(driver.scan_folder_headers(mailbox_id, folder, uids=chunk))
-            await asyncio.to_thread(self._catalog.add_rows, tenant_id, mailbox_id, folder, list(rows))
+        await self._add_headers(tenant_id, mailbox_id, driver, folder, new, server)
         count = await asyncio.to_thread(self._catalog.finish_folder, tenant_id, mailbox_id, folder, scanned_at=started)
+        if state.get("status"):
+            await asyncio.to_thread(self._catalog.set_folder_status, tenant_id, mailbox_id, folder, state["status"])
         return {
             "folder": folder,
             "messages": count,
@@ -1084,6 +1232,121 @@ class MailCatalogService:
             "removed": len(removed),
             "read_changed": len(read_changes),
         }
+
+    async def _add_headers(
+        self,
+        tenant_id: str,
+        mailbox_id: str,
+        driver: Any,
+        folder: str,
+        uids: list[int],
+        states: dict[int, tuple[bool, bool | None, float | None]],
+    ) -> None:
+        """Fetch headers for ``uids`` (newest first, in chunks) and add them with the flags
+        and received dates the flag pass already read."""
+        for start in range(0, len(uids), HEADER_SCAN_CHUNK):
+            chunk = uids[start : start + HEADER_SCAN_CHUNK]
+            rows = list(await _maybe_await(driver.scan_folder_headers(mailbox_id, folder, uids=chunk)))
+            for row in rows:
+                state = states.get(_uid_of(str(row["provider_message_id"])) or -1)
+                if state is not None:
+                    row["read"] = state[0]
+                    if state[1] is not None:
+                        row["flagged"] = state[1]
+                    row["received"] = state[2]
+            await asyncio.to_thread(self._catalog.add_rows, tenant_id, mailbox_id, folder, rows)
+
+    async def sync_folder(self, tenant_id: str, mailbox_id: str, folder: str) -> dict[str, Any]:
+        """Bring one indexed folder up to date cheaply: a STATUS round trip when nothing
+        changed, a CONDSTORE delta when something did, a flag pass when neither is possible.
+        A folder never indexed is scanned in the background instead."""
+        state = await asyncio.to_thread(self._catalog.folder_sync_state, tenant_id, mailbox_id, folder)
+        if state is None:
+            self._start_background_refresh(tenant_id, mailbox_id, [folder])
+            return {"folder": folder, "mode": "building"}
+        lock = self._refresh_locks.setdefault((tenant_id, mailbox_id), asyncio.Lock())
+        async with lock:
+            started = datetime.now(timezone.utc)
+            driver = await bulk_driver(self._driver_manager, tenant_id, mailbox_id)
+            changes = None
+            if state["complete"] and hasattr(driver, "folder_changes"):
+                changes = await _maybe_await(driver.folder_changes(mailbox_id, folder, state["status"]))
+            if changes is None:
+                if not hasattr(driver, "folder_uid_state"):
+                    return {"folder": folder, "mode": "unsupported"}
+                # No CONDSTORE: a full flag pass reads every message, so skip it while the
+                # folder's count and next UID are unchanged, except every FLAG_PASS_SECONDS
+                # (flags changed elsewhere show up then).
+                if state["complete"] and state["status"] and hasattr(driver, "folder_status"):
+                    status = await _maybe_await(driver.folder_status(folder))
+                    last = datetime.fromisoformat(state["synced_at"]) if state.get("synced_at") else None
+                    same = all(status.get(key) == state["status"].get(key) for key in ("messages", "uidnext", "uidvalidity"))
+                    if same and last is not None and (started - last).total_seconds() < FLAG_PASS_SECONDS:
+                        return {"folder": folder, "mode": "unchanged"}
+                return await self._refresh_incremental(tenant_id, mailbox_id, driver, folder, started)
+            if not changes["changed"] and changes["uids"] is None:
+                await asyncio.to_thread(self._catalog.set_folder_status, tenant_id, mailbox_id, folder, changes["status"])
+                return {"folder": folder, "mode": "unchanged"}
+            new = await asyncio.to_thread(
+                self._catalog.apply_changes,
+                tenant_id,
+                mailbox_id,
+                folder,
+                changed=changes["changed"],
+                remaining=changes["uids"],
+            )
+            states = {int(entry[0]): _state_of(entry) for entry in changes["changed"]}
+            await self._add_headers(tenant_id, mailbox_id, driver, folder, new, states)
+            await asyncio.to_thread(self._catalog.finish_folder, tenant_id, mailbox_id, folder, scanned_at=started)
+            await asyncio.to_thread(self._catalog.set_folder_status, tenant_id, mailbox_id, folder, changes["status"])
+            return {"folder": folder, "mode": "delta", "changed": len(changes["changed"]), "added": len(new)}
+
+    def note_viewed(self, tenant_id: str, mailbox_id: str, folder: str) -> None:
+        """Keep ``folder`` in the background sync for a while (the inbox always is), and make
+        sure the sync loop runs."""
+        viewed = self.__dict__.setdefault("_viewed", {}).setdefault((tenant_id, mailbox_id), {})
+        viewed[folder] = datetime.now(timezone.utc)
+        loops = self.__dict__.setdefault("_sync_loops", {})
+        running = loops.get((tenant_id, mailbox_id))
+        if running is None or running.done():
+            loops[(tenant_id, mailbox_id)] = asyncio.create_task(self._sync_loop(tenant_id, mailbox_id))
+
+    async def _sync_loop(self, tenant_id: str, mailbox_id: str) -> None:
+        """Every SYNC_SECONDS: sync the inbox and folders viewed in the last VIEWED_SECONDS."""
+        while True:
+            viewed = self.__dict__.get("_viewed", {}).get((tenant_id, mailbox_id), {})
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=VIEWED_SECONDS)
+            folders = ["INBOX", *(f for f, at in list(viewed.items()) if at >= cutoff and f != "INBOX")]
+            for folder in folders:
+                try:
+                    report = await self.sync_folder(tenant_id, mailbox_id, folder)
+                    if report.get("mode") not in {"unchanged", "building"}:
+                        logger.info("mail catalog sync: %s/%s %s", tenant_id, mailbox_id, report)
+                except Exception:  # noqa: BLE001 - try again next round
+                    logger.warning("mail catalog sync failed for %s/%s %s", tenant_id, mailbox_id, folder, exc_info=True)
+            await asyncio.sleep(SYNC_SECONDS)
+
+    async def page(
+        self,
+        tenant_id: str,
+        mailbox_id: str,
+        folder: str,
+        *,
+        sort: str,
+        show: list[str],
+        offset: int,
+        limit: int,
+    ) -> tuple[list[dict[str, Any]], int] | None:
+        """A page of ``folder`` from the index, or None while the folder isn't indexed yet
+        (its first scan is started in the background). Keeps the folder in the sync."""
+        self.note_viewed(tenant_id, mailbox_id, folder)
+        state = await asyncio.to_thread(self._catalog.folder_sync_state, tenant_id, mailbox_id, folder)
+        if state is None or not state["complete"]:
+            self._start_background_refresh(tenant_id, mailbox_id, [folder])
+            return None
+        return await asyncio.to_thread(
+            self._catalog.page, tenant_id, mailbox_id, folder, sort=sort, show=show, offset=offset, limit=limit
+        )
 
     async def _scan(self, driver: Any, mailbox_id: str, folder: str) -> tuple[list[dict[str, Any]], bool]:
         try:

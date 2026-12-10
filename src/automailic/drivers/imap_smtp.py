@@ -9,6 +9,7 @@ import re
 import smtplib
 import ssl
 import threading
+from collections import OrderedDict
 import time
 from datetime import datetime, timedelta
 from email.parser import BytesHeaderParser, BytesParser
@@ -147,8 +148,17 @@ class ImapSmtpDriver(EmailDriver):
             self._connected = False
             raise self._map_exception(exc) from exc
 
+    def _forget_cached(self, keys: list[tuple[str, str]]) -> None:
+        cache = self.__dict__.get("_raw_cache")
+        if cache is not None:
+            for key in keys:
+                cache.drop(key)
+
     def disconnect(self) -> None:
         self.stop_watch(self._config.mailbox_id)
+        cache = self.__dict__.get("_raw_cache")
+        if cache is not None:
+            cache.clear()  # a new session may see the folders renumbered
         if self._imap_client is not None:
             try:
                 self._imap_client.logout()
@@ -680,6 +690,7 @@ class ImapSmtpDriver(EmailDriver):
             command = "+FLAGS" if enabled else "-FLAGS"
             typ, data = self._imap_client.uid("STORE", uid, command, f"({server_flag})")
             self._ensure_imap_ok(typ, data)
+        self._forget_cached([(folder_name, uid)])
 
     def get_flags(self, mailbox_id: str, provider_message_id: str) -> dict[str, bool]:
         self._ensure_mailbox(mailbox_id)
@@ -772,9 +783,10 @@ class ImapSmtpDriver(EmailDriver):
         return False
 
     def folder_uid_state(self, mailbox_id: str, folder: str | None = None) -> dict[str, Any]:
-        """The folder's UIDVALIDITY and every message's ``[uid, read]``: the cheap pass of an
-        incremental catalog refresh (flags only, no headers), so a refresh fetches headers
-        just for new UIDs and knows which messages left and which were read."""
+        """The folder's UIDVALIDITY and every message's ``[uid, read, flagged, received]``
+        (received: INTERNALDATE, epoch seconds): the cheap pass of an incremental catalog
+        refresh (no headers), so a refresh fetches headers just for new UIDs and knows which
+        messages left and which changed. Also the folder's STATUS, to resume from later."""
         self._ensure_mailbox(mailbox_id)
         folder_name = folder or self._config.inbox_folder
         self._select_folder(folder_name)
@@ -792,18 +804,80 @@ class ImapSmtpDriver(EmailDriver):
         state: list[list[Any]] = []
         for start in range(0, len(uids), _FLAGS_UID_CHUNK):
             chunk = uids[start : start + _FLAGS_UID_CHUNK]
-            typ, data = self._imap_client.uid("FETCH", _uid_set(chunk), "(UID FLAGS)")
+            typ, data = self._imap_client.uid("FETCH", _uid_set(chunk), "(UID FLAGS INTERNALDATE)")
             self._ensure_imap_ok(typ, data)
-            for item in data or []:
-                line = item[0] if isinstance(item, tuple) else item
-                text = line.decode("utf-8", errors="ignore") if isinstance(line, bytes) else str(line or "")
-                uid_match = FETCH_UID_RE.search(text)
-                if uid_match is None:
-                    continue
-                flags_match = FETCH_FLAGS_RE.search(text)
-                flags = {flag.lower() for flag in (flags_match.group("flags").split() if flags_match else [])}
-                state.append([int(uid_match.group("uid")), "\\seen" in flags])
-        return {"folder": folder_name, "uidvalidity": uidvalidity, "messages": state}
+            state.extend(_flag_state_rows(data))
+        try:
+            status = self.folder_status(folder_name)
+        except Exception:  # noqa: BLE001 - without it the next sync just does this pass again
+            status = {}
+        return {"folder": folder_name, "uidvalidity": uidvalidity, "messages": state, "status": status}
+
+    def folder_status(self, folder: str) -> dict[str, int | str]:
+        """MESSAGES, UIDNEXT, UIDVALIDITY and (with CONDSTORE) HIGHESTMODSEQ, without
+        selecting the folder: one round trip that says whether anything changed."""
+        items = "(MESSAGES UIDNEXT UIDVALIDITY HIGHESTMODSEQ)" if self._condstore() else "(MESSAGES UIDNEXT UIDVALIDITY)"
+        typ, data = self._imap_client.status(_mailbox_arg(folder), items)
+        self._ensure_imap_ok(typ, data)
+        text = " ".join(part.decode("utf-8", errors="ignore") if isinstance(part, bytes) else str(part) for part in data or [])
+        out: dict[str, int | str] = {}
+        for name in ("MESSAGES", "UIDNEXT", "HIGHESTMODSEQ"):
+            match = re.search(rf"{name} (\d+)", text)
+            if match:
+                out[name.lower()] = int(match.group(1))
+        validity = re.search(r"UIDVALIDITY (\d+)", text)
+        if validity:
+            out["uidvalidity"] = validity.group(1)
+        return out
+
+    def folder_changes(self, mailbox_id: str, folder: str, since: dict[str, Any]) -> dict[str, Any] | None:
+        """What changed in ``folder`` since a sync that saw STATUS ``since``: its new
+        STATUS, ``changed`` ``[uid, read, flagged, received]`` rows (new mail included) and,
+        only when messages may have left, every UID still there (``uids``). Nothing to
+        fetch when STATUS is unchanged; None when a full pass is needed instead (no
+        CONDSTORE, or the folder was renumbered)."""
+        self._ensure_mailbox(mailbox_id)
+        status = self.folder_status(folder)
+        if not since or "highestmodseq" not in status or "highestmodseq" not in since:
+            return None
+        if str(status.get("uidvalidity")) != str(since.get("uidvalidity")):
+            return None
+        if all(status.get(key) == since.get(key) for key in ("messages", "uidnext", "highestmodseq")):
+            return {"status": status, "changed": [], "uids": None}
+        self._select_folder(folder)
+        typ, data = self._imap_client.uid(
+            "FETCH", "1:*", f"(UID FLAGS INTERNALDATE) (CHANGEDSINCE {int(since['highestmodseq'])})"
+        )
+        self._ensure_imap_ok(typ, data)
+        changed = _flag_state_rows(data)
+        new = sum(1 for row in changed if row[0] >= int(since.get("uidnext") or 0))
+        # Messages only leave by expunge, which CHANGEDSINCE doesn't report: when the count
+        # doesn't add up, list the UIDs that remain (UIDs only, cheap).
+        uids = None
+        if int(status.get("messages") or 0) != int(since.get("messages") or 0) + new:
+            uids = [int(uid) for uid in self._search_uids("ALL")]
+        return {"status": status, "changed": changed, "uids": uids}
+
+    def _condstore(self) -> bool:
+        """Whether the server does CONDSTORE. Servers (Gmail) list it only once logged in,
+        and imaplib keeps the list from before login, so ask again once per connection."""
+        known = self.__dict__.get("_condstore_for")
+        if known is not None and known[0] is self._imap_client:
+            return known[1]
+        names = {str(cap).upper() for cap in getattr(self._imap_client, "capabilities", ()) or ()}
+        capability = getattr(self._imap_client, "capability", None)
+        if not names & {"CONDSTORE", "QRESYNC"} and callable(capability):
+            try:
+                typ, data = capability()
+                if typ == "OK":
+                    for part in data or []:
+                        text = part.decode("ascii", errors="ignore") if isinstance(part, bytes) else str(part or "")
+                        names.update(text.upper().split())
+            except Exception:  # noqa: BLE001 - no CONDSTORE then; syncs use the flag pass
+                pass
+        found = bool(names & {"CONDSTORE", "QRESYNC"})
+        self.__dict__["_condstore_for"] = (self._imap_client, found)
+        return found
 
     def scan_folder_headers(
         self, mailbox_id: str, folder: str | None = None, uids: list[Any] | None = None
@@ -832,11 +906,13 @@ class ImapSmtpDriver(EmailDriver):
                 if uid not in by_uid:
                     continue  # expunged between SEARCH and FETCH
                 header, flags = by_uid[uid]
+                lowered = {flag.lower() for flag in flags}
                 rows.append(
                     header_row(
                         self._provider_message_id(folder_name, uid),
                         header,
-                        read="\\seen" in {flag.lower() for flag in flags},
+                        read="\\seen" in lowered,
+                        flagged="\\flagged" in lowered,
                     )
                 )
         return rows
@@ -958,6 +1034,7 @@ class ImapSmtpDriver(EmailDriver):
                     typ, data = self._imap_client.uid("STORE", _uid_set(chunk), command, f"({server_flag})")
                     self._ensure_imap_ok(typ, data)
                 done += len(chunk)
+            self._forget_cached([(folder_name, uid) for uid in uids])
         return done
 
     def mark_folder_read(self, mailbox_id: str, folder: str) -> list[str]:
@@ -1383,6 +1460,17 @@ class ImapSmtpDriver(EmailDriver):
         return []
 
     def _fetch_message(self, folder_name: str, uid: str) -> tuple[bytes, list[str]]:
+        # Opening a message reads it several times (details, body, attachment list, each
+        # attachment): keep recently read messages. A UID's content never changes.
+        cache: _RawMessageCache = self.__dict__.setdefault("_raw_cache", _RawMessageCache())
+        hit = cache.get((folder_name, uid))
+        if hit is not None:
+            return hit
+        raw_bytes, flags = self._fetch_message_uncached(folder_name, uid)
+        cache.put((folder_name, uid), raw_bytes, flags)
+        return raw_bytes, flags
+
+    def _fetch_message_uncached(self, folder_name: str, uid: str) -> tuple[bytes, list[str]]:
         self._select_folder(folder_name)
         # BODY.PEEK[] — unlike RFC822 / BODY[] it does not set \\Seen, so reading mail for
         # the agent never marks it read in the user's own mail client.
@@ -1740,6 +1828,65 @@ def _parse_internaldate(value: str) -> float | None:
         return datetime.strptime(value.strip(), "%d-%b-%Y %H:%M:%S %z").timestamp()
     except ValueError:
         return None
+
+
+class _RawMessageCache:
+    """Recently read raw messages, least recently used out, bounded by total size."""
+
+    def __init__(self, max_bytes: int = 64 * 1024 * 1024, max_entries: int = 500) -> None:
+        self._items: "OrderedDict[tuple[str, str], tuple[bytes, list[str]]]" = OrderedDict()
+        self._bytes = 0
+        self._max_bytes = max_bytes
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[str, str]) -> tuple[bytes, list[str]] | None:
+        with self._lock:
+            found = self._items.get(key)
+            if found is not None:
+                self._items.move_to_end(key)
+            return found
+
+    def put(self, key: tuple[str, str], raw: bytes, flags: list[str]) -> None:
+        if len(raw) > self._max_bytes // 4:
+            return  # one huge message would push out everything else
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._bytes -= len(old[0])
+            self._items[key] = (raw, list(flags))
+            self._bytes += len(raw)
+            while self._items and (self._bytes > self._max_bytes or len(self._items) > self._max_entries):
+                _, (dropped, _) = self._items.popitem(last=False)
+                self._bytes -= len(dropped)
+
+    def drop(self, key: tuple[str, str]) -> None:
+        with self._lock:
+            found = self._items.pop(key, None)
+            if found is not None:
+                self._bytes -= len(found[0])
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._bytes = 0
+
+
+def _flag_state_rows(data: Any) -> list[list[Any]]:
+    """``[uid, read, flagged, received]`` from a UID FETCH of (UID FLAGS INTERNALDATE)."""
+    rows: list[list[Any]] = []
+    for item in data or []:
+        line = item[0] if isinstance(item, tuple) else item
+        text = line.decode("utf-8", errors="ignore") if isinstance(line, bytes) else str(line or "")
+        uid_match = FETCH_UID_RE.search(text)
+        if uid_match is None:
+            continue
+        flags_match = FETCH_FLAGS_RE.search(text)
+        flags = {flag.lower() for flag in (flags_match.group("flags").split() if flags_match else [])}
+        date_match = _INTERNALDATE_RE.search(text)
+        received = _parse_internaldate(date_match.group(1)) if date_match else None
+        rows.append([int(uid_match.group("uid")), "\\seen" in flags, "\\flagged" in flags, received])
+    return rows
 
 
 def _encode_list_cursor(key: tuple[int, float, int]) -> str:

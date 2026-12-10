@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -19,7 +20,7 @@ from automailic.api.visibility import ConversationVisibility  # Domain 14 — ma
 from automailic.persistence.base import PersistenceNotFoundError  # Domain 14 — connection authority
 from automailic.api.models import ConfirmConnectionRequest, MailFlagsRequest, MailForwardRequest, MailMoveRequest, MailReplyRequest, MailSendRequest, SsoCallbackRequest
 from automailic.domain import AutomationMode, ConversationRecord, ConversationState
-from automailic.email import AuthorizationError, OutboundMessage
+from automailic.email import AuthorizationError, MessageListItem, OutboundMessage
 from automailic.events import ConversationCreatedPayload, EmailArchivedPayload, EmailDeletedPayload, EmailFlaggedPayload, EmailForwardedPayload, EmailMovedPayload, EmailSentPayload, EventSource, EventType, create_event, generate_event_id
 from fastapi import HTTPException, Header, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
@@ -614,6 +615,7 @@ def register(app, deps):
         previous_flags = await driver.get_flags(mailbox_id, provider_message_id)
         await driver.set_flags(mailbox_id, provider_message_id, payload.flags)
         updated_flags = await driver.get_flags(mailbox_id, provider_message_id)
+        await _index_flags(request, resolved_tenant_id, mailbox_id, [provider_message_id], updated_flags)
         conversation, _, _ = await deps.get_or_materialize_conversation(
             resolved_tenant_id, mailbox_id, provider_message_id, raw_message=original
         )
@@ -669,6 +671,45 @@ def register(app, deps):
             "conversation_id": conversation.id,
             "event": event.model_dump(mode="json"),
         }
+
+    async def _index_flags(
+        request: Request, resolved_tenant_id: str, mailbox_id: str, ids: list[str], flags: dict[str, Any]
+    ) -> None:
+        """Mirror a flag change made here into the index, so lists show it at once."""
+        catalog = _preview_catalog(request)
+        if catalog is None:
+            return
+        if "read" in flags:
+            await asyncio.to_thread(catalog.set_read, resolved_tenant_id, mailbox_id, ids, bool(flags["read"]))
+        if "starred" in flags:
+            await asyncio.to_thread(catalog.set_flagged, resolved_tenant_id, mailbox_id, ids, bool(flags["starred"]))
+
+    def _index_offset(cursor: str | None) -> int | None:
+        """Offset of an index page cursor (``o:<n>``); 0 for the first page; None for a
+        mail-server cursor, which keeps paging on the server."""
+        if not cursor:
+            return 0
+        if cursor.startswith("o:") and cursor[2:].isdigit():
+            return int(cursor[2:])
+        return None
+
+    def _index_item(row: dict[str, Any]) -> MessageListItem:
+        received = row.get("received")
+        if received:
+            when = datetime.fromtimestamp(float(received), tz=timezone.utc)
+        elif row.get("date"):
+            when = datetime.fromisoformat(str(row["date"]))
+        else:
+            when = datetime.now(timezone.utc)
+        return MessageListItem(
+            provider_message_id=row["provider_message_id"],
+            from_address=row.get("from_address") or "",
+            from_name=row.get("from_name"),
+            subject=row.get("subject") or "",
+            date=when,
+            message_id=row.get("message_id"),
+            flags={"read": bool(row.get("read")), "starred": bool(row.get("flagged"))},
+        )
 
     def _preview_catalog(request: Request) -> Any:
         service = getattr(deps.get_runtime(request), "mail_catalog_service", None)
@@ -780,6 +821,7 @@ def register(app, deps):
             default=None, description="Comma list, all must hold: unread, read, flagged, unflagged"
         ),
         hide_tags: str | None = Query(default=None, description="Comma list of tags whose mail is left out"),
+        fresh: bool = Query(default=False, description="Sync the folder's index with the server first"),
     ) -> dict[str, object]:
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
@@ -788,7 +830,39 @@ def register(app, deps):
         next_cursor: str | None = None
         total: int | None = None
         shown: str | None = None
-        if q:
+        source = "server"
+        show_words = [t for t in (show or "").split(",") if t in {"unread", "read", "flagged", "unflagged"}]
+        index = getattr(deps.get_runtime(request), "mail_catalog_service", None)
+        index_offset = _index_offset(cursor)
+        indexed = None
+        if not q and index is not None and hasattr(driver, "folder_counts") and index_offset is not None:
+            # The folder from our own index (kept in sync in the background); the mail
+            # server only for folders not indexed yet.
+            if fresh:
+                try:
+                    await index.sync_folder(resolved_tenant_id, mailbox_id, folder or "INBOX")
+                except Exception:  # noqa: BLE001 - serve what the index has
+                    logger.warning("index sync before listing failed", exc_info=True)
+            indexed = await index.page(
+                resolved_tenant_id, mailbox_id, folder or "INBOX", sort=sort, show=show_words,
+                offset=index_offset, limit=page_size,
+            )
+
+        async def index_page(offset: int) -> tuple[list[Any], str | None, int]:
+            found = await index.page(
+                resolved_tenant_id, mailbox_id, folder or "INBOX", sort=sort, show=show_words, offset=offset, limit=page_size
+            ) or ([], 0)
+            rows_found, count = found
+            end = offset + len(rows_found)
+            return [_index_item(row) for row in rows_found], (f"o:{end}" if end < count else None), count
+
+        if indexed is not None:
+            source = "index"
+            rows = [_index_item(row) for row in indexed[0]]
+            total = indexed[1]
+            end = index_offset + len(rows)
+            next_cursor = f"o:{end}" if end < total else None
+        elif q:
             rows = await driver.search_messages(mailbox_id, q, folder=folder)
         elif hasattr(driver, "folder_counts") and hasattr(driver, "list_messages_page"):
             # IMAP: date-ordered pages with every sort and filter, plus the match count.
@@ -823,7 +897,9 @@ def register(app, deps):
             # here; keep reading pages (a few at most) so a page doesn't come back short.
             if not hidden or not next_cursor or len(messages) >= page_size or pages >= 5 or q:
                 break
-            if hasattr(driver, "folder_counts"):
+            if source == "index":
+                rows, next_cursor, _ = await index_page(_index_offset(next_cursor) or 0)
+            elif hasattr(driver, "folder_counts"):
                 rows, next_cursor, _ = await driver.list_messages_page(
                     mailbox_id, folder=folder, page_cursor=next_cursor, page_size=page_size, sort=sort, show=shown,
                     with_bodies=False,
@@ -836,7 +912,7 @@ def register(app, deps):
         await _attach_stored_previews(request, resolved_tenant_id, mailbox_id, messages)
         # Where the time went (visible in the browser's network panel): the provider listing
         # (with the IMAP fetch and parse inside it), and the per-row stored-copy lookups.
-        timing = [f"provider;dur={(listed - listing_started) * 1000:.0f}"]
+        timing = [f'{source};dur={(listed - listing_started) * 1000:.0f}']
         detail = getattr(getattr(driver, "sync_driver", None), "last_list_timing", None)
         if isinstance(detail, dict):
             timing.append(f"imap;dur={detail.get('imap_fetch', 0) * 1000:.0f}")
@@ -856,12 +932,17 @@ def register(app, deps):
         mailbox_id: str,
         provider_message_id: str,
         request: Request,
+        response: Response,
         tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
         body_format: str = Query(default="html", alias="format"),
     ) -> dict[str, object]:
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
         driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        # A provider id names one immutable message (an IMAP UID never changes content), so
+        # the browser may reuse a body it fetched for a while; private: never a shared cache.
+        response.headers["Cache-Control"] = "private, max-age=600"
+        response.headers["Vary"] = "X-Tenant-Id, Cookie"
         return {
             "mailbox_id": mailbox_id,
             "provider_message_id": provider_message_id,

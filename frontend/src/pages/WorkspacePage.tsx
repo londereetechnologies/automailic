@@ -131,6 +131,38 @@ const EVT = {
 // extraction helpers now live in useAgenticSearch.
 
 
+// Recently opened folders' lists (rows, cursor, total), most recent last: reopening one
+// shows it at once while the server refreshes it. Kept for the page's lifetime.
+type CachedFolderList = { messages: MailMessageSummary[]; nextCursor: string | null; total: number | null };
+const folderListCache = new Map<string, CachedFolderList>();
+const FOLDER_LIST_CACHE_SIZE = 12;
+
+function folderListKey(mailboxId: string, folderId: string, view: FolderView): string {
+  return `${mailboxId}\u0000${folderId}\u0000${folderViewQuery(view)}`;
+}
+
+function rememberFolderList(key: string, entry: CachedFolderList): void {
+  folderListCache.delete(key);
+  folderListCache.set(key, entry);
+  while (folderListCache.size > FOLDER_LIST_CACHE_SIZE) {
+    const oldest = folderListCache.keys().next().value;
+    if (oldest === undefined) break;
+    folderListCache.delete(oldest);
+  }
+}
+
+// New rows keep a preview already streamed into the old copy of the row (the server may
+// not have stored it yet), so a refresh never blanks a preview the user could see.
+function keepStreamedPreviews(next: MailMessageSummary[], before: MailMessageSummary[]): MailMessageSummary[] {
+  const known = new Map(before.map((m) => [m.provider_message_id, m]));
+  return next.map((m) => {
+    const prior = known.get(m.provider_message_id);
+    return m.preview_pending && prior && !prior.preview_pending
+      ? { ...m, snippet: prior.snippet, attachment_count: prior.attachment_count, has_attachments: prior.has_attachments, preview_pending: false }
+      : m;
+  });
+}
+
 export function WorkspacePage({ context }: WorkspacePageProps) {
   const tenantId = getQueryParam("tenantId") || context.default_tenant_id || "";
   // The cross-surface conversation action verbs (chat / approve / mode), scoped to
@@ -174,11 +206,19 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
   // How many messages the open folder holds under the current filters (server-reported;
   // null when the provider can't say), the sort/hide choices, and the program's tag names.
   const [messagesTotal, setMessagesTotal] = useState<number | null>(null);
+  // Keep the cached copy of the open folder current: streamed previews, pages loaded by
+  // scrolling and rows marked read all show when the folder is reopened.
+  useEffect(() => {
+    const key = folderListKeyRef.current;
+    if (!key || messagesLoading || messagesError) return;
+    rememberFolderList(key, { messages, nextCursor: messagesNextCursor, total: messagesTotal });
+  }, [messages, messagesNextCursor, messagesTotal, messagesLoading, messagesError]);
   const [folderView, setFolderView] = useState<FolderView>(() => loadFolderView());
   const [programTags, setProgramTags] = useState<string[]>([]);
   // Each folder load takes a number; a response for an older load (a folder the user has
   // already left, or a superseded sort) is dropped instead of overwriting the list.
   const listRequestRef = useRef(0);
+  const folderListKeyRef = useRef<string | null>(null);
   // Previews stream in after the list draws (the list itself is headers only); a stream for
   // a folder the user has left is cancelled.
   const previewAbortRef = useRef<AbortController | null>(null);
@@ -409,7 +449,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     tenantId,
     mailbox: activeMailbox,
     enabled: mailConfigured,
-    onSynced: () => void refreshCurrentFolderMessages(),
+    onSynced: () => void refreshCurrentFolderMessages(true),
   });
 
   const eventsEndRef = useRef<HTMLDivElement>(null);
@@ -629,18 +669,22 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     const request = ++listRequestRef.current;
     previewAbortRef.current?.abort();
     previewAbortRef.current = null;
-    setMessages([]);
-    setMessagesTotal(null);
-    setMessagesNextCursor(null);
+    const key = folderListKey(mailboxId, folderId, view);
+    folderListKeyRef.current = key;
+    // A folder opened recently shows what it had straight away; the fetch below refreshes it.
+    const cached = folderListCache.get(key);
+    setMessages(cached?.messages ?? []);
+    setMessagesTotal(cached?.total ?? null);
+    setMessagesNextCursor(cached?.nextCursor ?? null);
     setMessagesError(null);
-    setMessagesLoading(true);
+    setMessagesLoading(!cached);
     try {
       const payload = await apiRequest<{ messages: MailMessageSummary[]; next_cursor?: string | null; total?: number | null }>(
         `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(folderId)}&${folderViewQuery(view)}`,
         { tenantId },
       );
       if (request !== listRequestRef.current) return;
-      setMessages(payload.messages || []);
+      setMessages(keepStreamedPreviews(payload.messages || [], cached?.messages ?? []));
       setMessagesNextCursor(payload.next_cursor ?? null);
       setMessagesTotal(payload.total ?? null);
       streamPreviews(mailboxId, payload.messages || [], request);
@@ -705,7 +749,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     }
   }
 
-  async function refreshCurrentFolderMessages() {
+  async function refreshCurrentFolderMessages(fresh = false) {
     const mailboxId = currentMailboxId;
     if (!mailboxId || !currentFolder) return;
     const request = listRequestRef.current;
@@ -714,20 +758,12 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     const pageSize = Math.min(200, Math.max(50, messages.length));
     try {
       const payload = await apiRequest<{ messages: MailMessageSummary[]; next_cursor?: string | null; total?: number | null }>(
-        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(currentFolder.id)}&${folderViewQuery(folderView)}&page_size=${pageSize}`,
+        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(currentFolder.id)}&${folderViewQuery(folderView)}&page_size=${pageSize}${fresh ? "&fresh=true" : ""}`,
         { tenantId },
       );
       if (request !== listRequestRef.current) return;
       // Keep previews already streamed into rows the server hasn't stored yet.
-      setMessages((prev) => {
-        const known = new Map(prev.map((m) => [m.provider_message_id, m]));
-        return (payload.messages || []).map((m) => {
-          const before = known.get(m.provider_message_id);
-          return m.preview_pending && before && !before.preview_pending
-            ? { ...m, snippet: before.snippet, attachment_count: before.attachment_count, has_attachments: before.has_attachments, preview_pending: false }
-            : m;
-        });
-      });
+      setMessages((prev) => keepStreamedPreviews(payload.messages || [], prev));
       setMessagesNextCursor(payload.next_cursor ?? null);
       setMessagesTotal(payload.total ?? null);
       streamPreviews(mailboxId, payload.messages || [], request);
