@@ -15,6 +15,7 @@ from automailic.prompt_assembly import PromptTemplate, PromptTemplateType
 from automailic.tool_framework import ToolValidationError
 from typing import Any
 from automailic.setup.models import SkillDefinition
+from automailic.conversation_locks import conversation_write_lock
 
 logger = logging.getLogger(__name__)
 
@@ -199,20 +200,21 @@ class SkillsMixin:
         actor: str,
     ) -> dict[str, Any]:
         skill = await self.get_skill(tenant_id, skill_id)
-        conversation = await self._persistence.get_conversation(tenant_id, conversation_id)
-        active_skills = list(dict.fromkeys([*conversation.active_skills, skill.id]))
-        # A skill enables its declared tools (WS-T4): merge its `activates` patterns into
-        # the conversation's active_tools so they're advertised alongside the surface core.
-        active_tools = list(dict.fromkeys([*conversation.active_tools, *skill.activates]))
-        await self._persistence.upsert_conversation(
-            conversation.model_copy(
-                update={
-                    "active_skills": active_skills,
-                    "active_tools": active_tools,
-                    "last_activity_at": utc_now(),
-                }
+        async with conversation_write_lock(tenant_id, conversation_id):
+            conversation = await self._persistence.get_conversation(tenant_id, conversation_id)
+            active_skills = list(dict.fromkeys([*conversation.active_skills, skill.id]))
+            # A skill enables its declared tools (WS-T4): merge its `activates` patterns into
+            # the conversation's active_tools so they're advertised alongside the surface core.
+            active_tools = list(dict.fromkeys([*conversation.active_tools, *skill.activates]))
+            await self._persistence.upsert_conversation(
+                conversation.model_copy(
+                    update={
+                        "active_skills": active_skills,
+                        "active_tools": active_tools,
+                        "last_activity_at": utc_now(),
+                    }
+                )
             )
-        )
         await self._conversation_manager.append_event(
             tenant_id,
             conversation_id,
