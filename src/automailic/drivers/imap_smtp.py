@@ -184,10 +184,110 @@ class ImapSmtpDriver(EmailDriver):
         self._ensure_mailbox(mailbox_id)
         folder_name = folder or self._config.inbox_folder
         self._select_folder(folder_name)
-        uids = self._search_uids(self._imap_search_for_query(None))
-        filtered = [uid for uid in uids if page_cursor is None or int(uid) < int(page_cursor)]
-        ordered = sorted(filtered, key=int, reverse=sort == "date_desc")
-        return self._list_items(folder_name, ordered[:page_size])
+        items, _cursor, _total = self._list_page(folder_name, page_cursor, page_size, sort, None)
+        return items
+
+    def list_messages_page(
+        self,
+        mailbox_id: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 50,
+        sort: str = "date_desc",
+        show: str | None = None,
+    ) -> tuple[list[Any], str | None, int]:
+        """One page of a folder in received-date order (or unread/flagged first), the cursor
+        for the next page, and how many messages match. ``show``: None for all, or
+        'unread' / 'flagged' / 'unflagged' / 'read'."""
+        self._ensure_mailbox(mailbox_id)
+        return self._list_page(folder or self._config.inbox_folder, page_cursor, page_size, sort, show)
+
+    def _list_page(
+        self, folder_name: str, page_cursor: str | None, page_size: int, sort: str, show: str | None
+    ) -> tuple[list[Any], str | None, int]:
+        # UIDs are not dates: a message moved into a folder gets the next UID there, so UID
+        # order put whatever was moved last on top. Order by INTERNALDATE (when it arrived),
+        # read once per UID and cached; UIDs never change meaning within a UIDVALIDITY.
+        self._select_folder(folder_name)
+        validity = self._uid_validity()
+        words = [_LIST_SHOW_CRITERIA[token] for token in (show or "").split(",") if token in _LIST_SHOW_CRITERIA]
+        criteria = " ".join(dict.fromkeys(words)) or "ALL"
+        uids = self._search_uids(criteria)
+        dates = self._internal_dates(folder_name, validity, uids)
+        first: set[str] = set()
+        if sort == "unread_first":
+            first = set(self._search_uids("UNSEEN")) if criteria == "ALL" else set(self._search_uids(f"UNSEEN {criteria}"))
+        elif sort == "flagged_first":
+            first = set(self._search_uids("FLAGGED")) if criteria == "ALL" else set(self._search_uids(f"FLAGGED {criteria}"))
+        newest_first = sort != "date_asc"
+
+        def key(uid: str) -> tuple[int, float, int]:
+            stamp = dates.get(uid, 0.0)
+            return (0 if uid in first else 1, -stamp if newest_first else stamp, -int(uid) if newest_first else int(uid))
+
+        ordered = sorted(uids, key=key)
+        start = 0
+        if page_cursor:
+            after = _decode_list_cursor(page_cursor)
+            if after is not None:
+                start = next((index for index, uid in enumerate(ordered) if key(uid) > after), len(ordered))
+        page = ordered[start : start + page_size]
+        more = start + page_size < len(ordered)
+        cursor = _encode_list_cursor(key(page[-1])) if page and more else None
+        return self._list_items(folder_name, page), cursor, len(uids)
+
+    def _uid_validity(self) -> str:
+        try:
+            typ, data = self._imap_client.response("UIDVALIDITY")
+            value = (data or [None])[0]
+        except Exception:  # noqa: BLE001 - a client without the untagged response: no cache key
+            return ""
+        if isinstance(value, bytes):
+            return value.decode("ascii", errors="ignore")
+        return str(value or "")
+
+    def _internal_dates(self, folder_name: str, validity: str, uids: list[str]) -> dict[str, float]:
+        """INTERNALDATE (epoch seconds) for ``uids``, fetching only the ones not cached."""
+        caches: dict[tuple[str, str], dict[str, float]] = self.__dict__.setdefault("_date_cache", {})
+        cache = caches.setdefault((folder_name, validity), {})
+        missing = [uid for uid in uids if uid not in cache]
+        if missing:
+            sets = ["1:*"] if len(missing) > 2000 else [
+                _uid_set(missing[start : start + _BULK_UID_CHUNK]) for start in range(0, len(missing), _BULK_UID_CHUNK)
+            ]
+            for uid_set in sets:
+                typ, data = self._imap_client.uid("FETCH", uid_set, "(UID INTERNALDATE)")
+                self._ensure_imap_ok(typ, data)
+                for item in data or []:
+                    line = item[0] if isinstance(item, tuple) else item
+                    text = line.decode("utf-8", errors="ignore") if isinstance(line, bytes) else str(line or "")
+                    uid_match = FETCH_UID_RE.search(text)
+                    date_match = _INTERNALDATE_RE.search(text)
+                    if uid_match and date_match:
+                        stamp = _parse_internaldate(date_match.group(1))
+                        if stamp is not None:
+                            cache[uid_match.group("uid")] = stamp
+        return cache
+
+    def folder_counts(self, mailbox_id: str) -> dict[str, dict[str, int]]:
+        """``{folder: {"unread": n, "total": n}}`` from IMAP STATUS, one cheap call per
+        folder. Folders that can't be opened (a \\Noselect parent such as [Gmail]) are left out."""
+        counts: dict[str, dict[str, int]] = {}
+        for name in self.list_folders(mailbox_id):
+            try:
+                typ, data = self._imap_client.status(_mailbox_arg(name), "(MESSAGES UNSEEN)")
+            except Exception:  # noqa: BLE001
+                continue
+            if typ != "OK":
+                continue
+            text = " ".join(
+                part.decode("utf-8", errors="ignore") if isinstance(part, bytes) else str(part) for part in data or []
+            )
+            total = re.search(r"MESSAGES (\d+)", text)
+            unread = re.search(r"UNSEEN (\d+)", text)
+            if total or unread:
+                counts[name] = {"unread": int(unread.group(1)) if unread else 0, "total": int(total.group(1)) if total else 0}
+        return counts
 
     def get_message(self, mailbox_id: str, provider_message_id: str):
         self._ensure_mailbox(mailbox_id)
@@ -1483,6 +1583,31 @@ def _copyuid_mapping(answers: list[bytes]) -> dict[int, int]:
             if len(sources) == len(targets):
                 mapping.update(zip(sources, targets))
     return mapping
+
+
+_LIST_SHOW_CRITERIA = {"unread": "UNSEEN", "read": "SEEN", "flagged": "FLAGGED", "unflagged": "UNFLAGGED"}
+_INTERNALDATE_RE = re.compile(r'INTERNALDATE "([^"]+)"')
+
+
+def _parse_internaldate(value: str) -> float | None:
+    try:
+        return datetime.strptime(value.strip(), "%d-%b-%Y %H:%M:%S %z").timestamp()
+    except ValueError:
+        return None
+
+
+def _encode_list_cursor(key: tuple[int, float, int]) -> str:
+    return f"k:{key[0]}:{key[1]!r}:{key[2]}"
+
+
+def _decode_list_cursor(cursor: str) -> tuple[int, float, int] | None:
+    parts = cursor.split(":")
+    if len(parts) != 4 or parts[0] != "k":
+        return None
+    try:
+        return (int(parts[1]), float(parts[2]), int(parts[3]))
+    except ValueError:
+        return None
 
 
 def _uid_set(uids: list[str]) -> str:

@@ -1047,6 +1047,10 @@ def create_app(
         payload = item.model_dump(mode="json")
         payload["summary"] = record.summary if record is not None else None
         payload["brief"] = record.brief if record is not None else None
+        tags = list(getattr(record, "tags", None) or []) if record is not None else []
+        if not tags and conversation is not None:
+            tags = [str(tag) for tag in conversation.metadata.get("tags") or []]
+        payload["tags"] = tags
         payload["conversation"] = await summarize_conversation(conversation) if conversation is not None else None
         return payload
 

@@ -131,6 +131,8 @@ export interface MailMessageSummary {
   thread_id?: string | null;
   conversation?: ConversationSummary | null;
   flags?: Record<string, boolean>;
+  // Tags the program's classifier gave this message on arrival (empty for older mail).
+  tags?: string[];
 }
 
 

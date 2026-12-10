@@ -183,5 +183,6 @@ def test_listing_the_inbox_is_bulk_not_one_round_trip_per_message() -> None:
     client = BulkFakeImap(_inbox(120))
     rows = _driver(client).list_messages("primary", "INBOX", page_size=50)
     assert [r.provider_message_id for r in rows[:2]] == ["INBOX:120", "INBOX:119"]
-    assert len([c for c in client.commands if c[0] == "FETCH"]) == 1 + 2
+    # received dates (once, then cached) + headers + two body chunks
+    assert len([c for c in client.commands if c[0] == "FETCH"]) == 1 + 1 + 2
     assert all(r"\Seen" not in e["flags"] for e in client.mailboxes["INBOX"] if int(e["uid"]) % 2 == 0)

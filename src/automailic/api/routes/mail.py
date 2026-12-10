@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import logging
 import json
 
@@ -290,6 +292,21 @@ def register(app, deps):
             tree = [node.model_dump(mode="json") if hasattr(node, "model_dump") else node for node in raw_tree]
         else:
             tree = build_folder_tree(folders)
+            if hasattr(driver, "folder_counts"):
+                # IMAP: real unread/total per folder from STATUS.
+                try:
+                    counts = await driver.folder_counts(mailbox_id)
+                except Exception:  # noqa: BLE001 - counts are optional; never break folder browsing
+                    counts = {}
+
+                def fill(nodes: list[dict[str, object]]) -> None:
+                    for node in nodes:
+                        found = counts.get(str(node["id"]))
+                        if found:
+                            node["unread"], node["total"] = found.get("unread"), found.get("total")
+                        fill(node.get("children") or [])  # type: ignore[arg-type]
+
+                fill(tree)
         return {
             "mailbox_id": mailbox_id,
             "tree": tree,
@@ -642,30 +659,66 @@ def register(app, deps):
         folder: str | None = Query(default=None),
         q: str | None = Query(default=None),
         page_size: int = Query(default=50, ge=1, le=200),
-        sort: str = Query(default="date_desc"),
+        sort: Literal["date_desc", "date_asc", "unread_first", "flagged_first"] = Query(default="date_desc"),
         cursor: str | None = Query(default=None),
+        show: str | None = Query(
+            default=None, description="Comma list, all must hold: unread, read, flagged, unflagged"
+        ),
+        hide_tags: str | None = Query(default=None, description="Comma list of tags whose mail is left out"),
     ) -> dict[str, object]:
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
         driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
         next_cursor: str | None = None
+        total: int | None = None
+        shown: str | None = None
         if q:
             rows = await driver.search_messages(mailbox_id, q, folder=folder)
+        elif hasattr(driver, "folder_counts") and hasattr(driver, "list_messages_page"):
+            # IMAP: date-ordered pages with every sort and filter, plus the match count.
+            shown = ",".join(t for t in (show or "").split(",") if t in {"unread", "read", "flagged", "unflagged"}) or None
+            rows, next_cursor, total = await driver.list_messages_page(
+                mailbox_id, folder=folder, page_cursor=cursor, page_size=page_size, sort=sort, show=shown
+            )
         elif hasattr(driver, "list_messages_page"):
+            # Other drivers order by date only; an unread/flagged-first request stays newest first.
             rows, next_cursor = await driver.list_messages_page(
-                mailbox_id, folder=folder, page_cursor=cursor, page_size=page_size, sort=sort
+                mailbox_id, folder=folder, page_cursor=cursor, page_size=page_size,
+                sort="date_asc" if sort == "date_asc" else "date_desc",
             )
         else:
-            rows = await driver.list_messages(mailbox_id, folder=folder, page_size=page_size, sort=sort)
+            rows = await driver.list_messages(
+                mailbox_id, folder=folder, page_size=page_size, sort="date_asc" if sort == "date_asc" else "date_desc"
+            )
+        hidden = {tag.strip() for tag in (hide_tags or "").split(",") if tag.strip()}
         messages: list[dict[str, object]] = []
-        for row in rows:
-            item = await deps.summarize_message_list_item(resolved_tenant_id, mailbox_id, row)
-            item["conversation"] = await visibility.visible_summary(request, resolved_tenant_id, item.get("conversation"))
-            messages.append(item)
+        pages = 0
+        while True:
+            for row in rows:
+                item = await deps.summarize_message_list_item(resolved_tenant_id, mailbox_id, row)
+                if hidden and hidden.intersection(item.get("tags") or []):
+                    continue
+                item["conversation"] = await visibility.visible_summary(request, resolved_tenant_id, item.get("conversation"))
+                messages.append(item)
+            pages += 1
+            # Tags live with our stored copy, not on the server, so hidden mail is dropped
+            # here; keep reading pages (a few at most) so a page doesn't come back short.
+            if not hidden or not next_cursor or len(messages) >= page_size or pages >= 5 or q:
+                break
+            if hasattr(driver, "folder_counts"):
+                rows, next_cursor, _ = await driver.list_messages_page(
+                    mailbox_id, folder=folder, page_cursor=next_cursor, page_size=page_size, sort=sort, show=shown
+                )
+            else:
+                rows, next_cursor = await driver.list_messages_page(
+                    mailbox_id, folder=folder, page_cursor=next_cursor, page_size=page_size,
+                    sort="date_asc" if sort == "date_asc" else "date_desc",
+                )
         return {
             "mailbox_id": mailbox_id,
             "messages": messages,
             "next_cursor": next_cursor,
+            "total": total,
         }
 
     @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/body")

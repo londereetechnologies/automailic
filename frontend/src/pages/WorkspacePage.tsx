@@ -21,6 +21,14 @@ import { ThreadPeek } from "@/features/mail/ThreadPeek";
 import { ThreadPreviewRow } from "@/features/mail/ThreadPreviewRow";
 import { groupThreads, type MailThread } from "@/features/mail/threads";
 import { MailSyncButton } from "@/features/mail/MailSyncButton";
+import {
+  FolderViewControls,
+  LoadMoreSentinel,
+  folderViewQuery,
+  loadFolderView,
+  saveFolderView,
+  type FolderView,
+} from "@/features/mail/FolderViewControls";
 import { useMailSync } from "@/features/mail/useMailSync";
 import { ChatComposer } from "@/features/workspace/ChatComposer";
 import { SecureInputForms } from "@/features/workspace/SecureInputForms";
@@ -163,6 +171,29 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
   const [messagesNextCursor, setMessagesNextCursor] = useState<string | null>(null);
   const [messagesLoadingMore, setMessagesLoadingMore] = useState(false);
   const [messagesError, setMessagesError] = useState<string | null>(null);
+  // How many messages the open folder holds under the current filters (server-reported;
+  // null when the provider can't say), the sort/hide choices, and the program's tag names.
+  const [messagesTotal, setMessagesTotal] = useState<number | null>(null);
+  const [folderView, setFolderView] = useState<FolderView>(() => loadFolderView());
+  const [programTags, setProgramTags] = useState<string[]>([]);
+  // Each folder load takes a number; a response for an older load (a folder the user has
+  // already left, or a superseded sort) is dropped instead of overwriting the list.
+  const listRequestRef = useRef(0);
+  // The tag names the automation program can give mail, for the list's "Hide mail tagged" menu.
+  useEffect(() => {
+    let cancelled = false;
+    apiRequest<{ steps?: { declares_tags?: string[] }[] }>("/api/program", { tenantId })
+      .then((program) => {
+        if (cancelled) return;
+        setProgramTags(Array.from(new Set((program.steps || []).flatMap((step) => step.declares_tags || []))));
+      })
+      .catch(() => {
+        /* no program, or not allowed to read it: the menu offers tags seen on loaded mail */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantId]);
   // Which thread (grouping key) is expanded inline, and whether an open is in flight.
   const [openThreadKey, setOpenThreadKey] = useState<string | null>(null);
   // T07.G1: a brief "closing" latch keeps the thread pane mounted so it can animate out
@@ -545,21 +576,38 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     if (!mailboxId) return;
     setCurrentFolder({ id: node.id, name: node.name });
     setOpenThreadKey(null);
+    await loadFolderList(mailboxId, node.id, folderView);
+  }
+
+  // Load the first page of a folder with the given view, replacing the list.
+  async function loadFolderList(mailboxId: string, folderId: string, view: FolderView) {
+    const request = ++listRequestRef.current;
     setMessages([]);
+    setMessagesTotal(null);
+    setMessagesNextCursor(null);
     setMessagesError(null);
     setMessagesLoading(true);
     try {
-      const payload = await apiRequest<{ messages: MailMessageSummary[]; next_cursor?: string | null }>(
-        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(node.id)}`,
+      const payload = await apiRequest<{ messages: MailMessageSummary[]; next_cursor?: string | null; total?: number | null }>(
+        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(folderId)}&${folderViewQuery(view)}`,
         { tenantId },
       );
+      if (request !== listRequestRef.current) return;
       setMessages(payload.messages || []);
       setMessagesNextCursor(payload.next_cursor ?? null);
+      setMessagesTotal(payload.total ?? null);
     } catch (err) {
+      if (request !== listRequestRef.current) return;
       setMessagesError(err instanceof Error ? err.message : "Failed to load messages.");
     } finally {
-      setMessagesLoading(false);
+      if (request === listRequestRef.current) setMessagesLoading(false);
     }
+  }
+
+  function changeFolderView(next: FolderView) {
+    setFolderView(next);
+    saveFolderView(next);
+    if (currentMailboxId && currentFolder) void loadFolderList(currentMailboxId, currentFolder.id, next);
   }
 
   // Quietly re-fetch the current folder's messages (no loading flash) so list-level state
@@ -569,12 +617,14 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
   async function loadMoreMessages() {
     const mailboxId = currentMailboxId;
     if (!mailboxId || !currentFolder || !messagesNextCursor || messagesLoadingMore) return;
+    const request = listRequestRef.current;
     setMessagesLoadingMore(true);
     try {
       const payload = await apiRequest<{ messages: MailMessageSummary[]; next_cursor?: string | null }>(
-        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(currentFolder.id)}&cursor=${encodeURIComponent(messagesNextCursor)}`,
+        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(currentFolder.id)}&${folderViewQuery(folderView)}&cursor=${encodeURIComponent(messagesNextCursor)}`,
         { tenantId },
       );
+      if (request !== listRequestRef.current) return;
       setMessages((prev) => {
         const seen = new Set(prev.map((m) => m.provider_message_id));
         return [...prev, ...(payload.messages || []).filter((m) => !seen.has(m.provider_message_id))];
@@ -588,12 +638,19 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
   async function refreshCurrentFolderMessages() {
     const mailboxId = currentMailboxId;
     if (!mailboxId || !currentFolder) return;
+    const request = listRequestRef.current;
+    // Re-read as many rows as are loaded (up to the API's 200), so a refresh after the user
+    // scrolled down doesn't drop the pages they loaded.
+    const pageSize = Math.min(200, Math.max(50, messages.length));
     try {
-      const payload = await apiRequest<{ messages: MailMessageSummary[] }>(
-        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(currentFolder.id)}`,
+      const payload = await apiRequest<{ messages: MailMessageSummary[]; next_cursor?: string | null; total?: number | null }>(
+        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(currentFolder.id)}&${folderViewQuery(folderView)}&page_size=${pageSize}`,
         { tenantId },
       );
+      if (request !== listRequestRef.current) return;
       setMessages(payload.messages || []);
+      setMessagesNextCursor(payload.next_cursor ?? null);
+      setMessagesTotal(payload.total ?? null);
     } catch {
       /* keep the current list on a transient error */
     }
@@ -1732,7 +1789,23 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
                   <span className="truncate text-sm font-semibold text-stone-700">{currentFolder.name}</span>
                   <MailSyncButton sync={mailSync} provider={activeMailbox?.provider} />
                 </div>
-                <span className="shrink-0 text-xs text-stone-400">{threads.length}</span>
+                <div className="flex shrink-0 items-center gap-3">
+                  <FolderViewControls
+                    view={folderView}
+                    tags={Array.from(new Set([...programTags, ...messages.flatMap((m) => m.tags ?? [])]))}
+                    onChange={changeFolderView}
+                  />
+                  <span
+                    className="text-xs text-stone-400"
+                    title={
+                      messagesTotal != null
+                        ? `${messages.length} of ${messagesTotal} loaded`
+                        : `${messages.length} loaded`
+                    }
+                  >
+                    {messagesTotal != null ? messagesTotal.toLocaleString() : threads.length}
+                  </span>
+                </div>
               </div>
               <div ref={listScrollRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-y-contain">
                 {messagesLoading ? (
@@ -1760,6 +1833,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
                   ))
                 )}
                 {openingThread ? <p className="px-5 py-2 text-xs text-stone-400">Opening…</p> : null}
+                {!messagesLoading && messagesNextCursor ? <LoadMoreSentinel rootRef={listScrollRef} onVisible={loadMoreMessages} /> : null}
                 {!messagesLoading && messagesNextCursor ? (
                   <button
                     type="button"
