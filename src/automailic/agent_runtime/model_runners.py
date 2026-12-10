@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from urllib.parse import urlparse
 
 import logging
@@ -64,6 +66,21 @@ class _ForceFirstToolChoice(AbstractCapability):
         settings = dict(request_context.model_settings or {})
         settings["tool_choice"] = [self.tool_name]
         return dataclasses.replace(request_context, model_settings=settings)
+
+
+# Output budget for one agent model response. Unset, the provider's default applies (4096
+# for Anthropic through pydantic-ai), which a turn that rewrites a program step by step
+# (reasoning plus a long tool call) runs out of before it writes anything.
+AGENT_MAX_TOKENS_ENV = "AUTOMAILIC_AGENT_MAX_TOKENS"
+DEFAULT_AGENT_MAX_TOKENS = 16_000
+
+
+def agent_max_output_tokens() -> int:
+    raw = os.environ.get(AGENT_MAX_TOKENS_ENV, "").strip()
+    try:
+        return max(1024, int(raw)) if raw else DEFAULT_AGENT_MAX_TOKENS
+    except ValueError:
+        return DEFAULT_AGENT_MAX_TOKENS
 
 
 def _captured_usage(messages: list[Any], start: int) -> tuple[int, int]:
@@ -180,6 +197,7 @@ class PydanticAIModelRunner:
             system_prompt=assembly.system_prompt,
             tools=tools,
             defer_model_check=True,
+            model_settings={"max_tokens": agent_max_output_tokens()},
         )
         # Render timeline turns → model inputs (WS-ER-F). When the assembled
         # turns carry image ContentParts, this returns a pydantic-ai multimodal
@@ -267,6 +285,7 @@ class PydanticAIModelRunner:
             system_prompt=assembly.system_prompt,
             tools=tools,
             defer_model_check=True,
+            model_settings={"max_tokens": agent_max_output_tokens()},
         )
         if assembly.turns:
             prompt: Any = render_user_prompt(assembly.turns, fallback=assembly.user_prompt or "Continue")
