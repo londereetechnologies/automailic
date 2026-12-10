@@ -75,12 +75,55 @@ AGENT_MAX_TOKENS_ENV = "AUTOMAILIC_AGENT_MAX_TOKENS"
 DEFAULT_AGENT_MAX_TOKENS = 16_000
 
 
+# Admin mode (an operator-approved config session: rewriting programs, skills, settings)
+# gets a much larger budget. The Anthropic SDK refuses a non-streaming request whose
+# max_tokens implies more than ten minutes unless a timeout is passed, so one goes with it.
+ADMIN_MAX_TOKENS = 128_000
+ADMIN_REQUEST_TIMEOUT_SECONDS = 60 * 60
+
+
 def agent_max_output_tokens() -> int:
     raw = os.environ.get(AGENT_MAX_TOKENS_ENV, "").strip()
     try:
         return max(1024, int(raw)) if raw else DEFAULT_AGENT_MAX_TOKENS
     except ValueError:
         return DEFAULT_AGENT_MAX_TOKENS
+
+
+@dataclasses.dataclass
+class _OutputBudget(AbstractCapability):
+    """Before every model request, size the output budget to the conversation's mode: the
+    default, or ADMIN_MAX_TOKENS while admin (or audit) mode is on. Checked per request
+    because admin.enter switches it on partway through a run."""
+
+    persistence: Any
+    tenant_id: str
+    conversation_id: str
+
+    async def before_model_request(self, ctx, request_context):  # noqa: ANN001 (pydantic-ai types)
+        from automailic.tool_framework import conversation_admin_mode_active  # noqa: PLC0415
+
+        admin = False
+        try:
+            conversation = await self.persistence.get_conversation(self.tenant_id, self.conversation_id)
+            admin = conversation_admin_mode_active(conversation)
+        except Exception:  # noqa: BLE001 - an unreadable conversation keeps the default budget
+            admin = False
+        settings = dict(request_context.model_settings or {})
+        if admin:
+            settings["max_tokens"] = ADMIN_MAX_TOKENS
+            settings.setdefault("timeout", ADMIN_REQUEST_TIMEOUT_SECONDS)
+        else:
+            settings["max_tokens"] = agent_max_output_tokens()
+        return dataclasses.replace(request_context, model_settings=settings)
+
+
+def _run_caps(tool_registry: Any, conversation: Any, force_tool: str | None) -> list[AbstractCapability]:
+    caps: list[AbstractCapability] = list(_force_tool_caps(force_tool) or [])
+    persistence = getattr(tool_registry, "_persistence", None)
+    if persistence is not None and conversation is not None:
+        caps.append(_OutputBudget(persistence, conversation.tenant_id, conversation.id))
+    return caps
 
 
 def _captured_usage(messages: list[Any], start: int) -> tuple[int, int]:
@@ -224,7 +267,7 @@ class PydanticAIModelRunner:
             try:
                 # Native async run (not run_sync-in-a-thread) so the call is preemptible:
                 # cancelling the awaiting task aborts the in-flight HTTP request (T02.2).
-                caps = _force_tool_caps(force_tool)
+                caps = _run_caps(self._tool_registry, conversation, force_tool)
                 with _finish_parallel_calls():
                     result = await agent.run(prompt, **({"capabilities": caps} if caps else {}))
             except ToolApprovalPendingError as exc:
@@ -296,7 +339,7 @@ class PydanticAIModelRunner:
         with capture_run_messages() as captured:  # usage of a run that stops early (see run())
             captured_from = len(captured)
             try:
-                caps = _force_tool_caps(force_tool)
+                caps = _run_caps(self._tool_registry, conversation, force_tool)
                 with _finish_parallel_calls():
                     async with agent.run_stream(prompt, **({"capabilities": caps} if caps else {})) as result:
                         async for delta in result.stream_text(delta=True):

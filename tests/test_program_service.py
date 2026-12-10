@@ -836,3 +836,30 @@ def test_program_get_reaches_the_model_as_a_readable_document(tmp_path) -> None:
     shown = _document_for_model(plain)
     assert shown.startswith("scope: mailbox:mailbox_a\n") and "errors: none" in shown
     assert shown.endswith(plain["text"]) and "\\n" not in shown
+
+
+def test_admin_mode_raises_the_output_budget_per_request(tmp_path) -> None:
+    """Admin mode gets 128k output tokens (with a timeout, which the Anthropic SDK needs for a
+    non-streaming request that large); otherwise the default. Checked before every request,
+    because admin.enter turns it on partway through a run."""
+    import dataclasses as _dc
+
+    from automailic.agent_runtime.model_runners import (
+        ADMIN_MAX_TOKENS,
+        DEFAULT_AGENT_MAX_TOKENS,
+        _OutputBudget,
+    )
+
+    runtime, _, conversation_id = _service(tmp_path)
+    budget = _OutputBudget(runtime.tool_registry._persistence, TENANT, conversation_id)
+
+    @_dc.dataclass
+    class _Request:
+        model_settings: dict | None = None
+
+    asyncio.run(runtime.setup_service.exit_admin_mode(TENANT, conversation_id, actor="test"))
+    before = asyncio.run(budget.before_model_request(None, _Request({})))
+    assert before.model_settings["max_tokens"] == DEFAULT_AGENT_MAX_TOKENS and "timeout" not in before.model_settings
+    asyncio.run(runtime.setup_service.enter_admin_mode(TENANT, conversation_id, actor="test", reason="test"))
+    during = asyncio.run(budget.before_model_request(None, _Request({})))
+    assert during.model_settings["max_tokens"] == ADMIN_MAX_TOKENS and during.model_settings["timeout"] > 600
