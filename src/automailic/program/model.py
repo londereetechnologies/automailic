@@ -38,6 +38,7 @@ ACTION_KEYS: tuple[str, ...] = (
     "later",
     "forward",
     "label",
+    "tag",
     "classify",
     "run",
     "set",
@@ -452,6 +453,12 @@ def actions_to_effects(actions: Any, *, line: int | None = None, strict: bool = 
                 if set(pair) <= set(words):
                     raise ProgramError(f"mark can't be both {pair[0]} and {pair[1]}", line=line)
             data["mark"] = list(dict.fromkeys([*data.get("mark", []), *words]))
+        elif verb == "tag":
+            tags = _as_list(value) if value is not True else []
+            names = [str(t).strip() for t in tags if str(t).strip()]
+            if not names or len(names) != len(tags):
+                raise ProgramError("tag needs tag names, e.g. '- tag: family' or '- tag: [alert, social]'", line=line)
+            data["add_tags"] = list(dict.fromkeys([*data.get("add_tags", []), *names]))
         elif verb == "later":
             data["later"] = [*data.get("later", []), _later_spec(value, line=line)]
         elif verb == "forward":
@@ -523,6 +530,7 @@ def _verb_for(effect: str) -> str:
         "mark": "mark",
         "later": "later",
         "set_label": "label",
+        "add_tags": "tag",
         "classify": "classify",
         "force_tool": "run",
         "notify": "notify",
@@ -604,6 +612,8 @@ def effects_to_actions(effects: RuleEffects) -> list[Any]:
         actions.append({"later": {"after": format_duration(int(entry["after"])), "do": list(entry["do"])}})
     if effects.set_label:
         actions.append({"label": list(effects.set_label)})
+    if effects.add_tags:
+        actions.append({"tag": effects.add_tags[0] if len(effects.add_tags) == 1 else list(effects.add_tags)})
     for spec in effects.classify:
         payload: dict[str, Any] = {"name": spec.name, "classes": dict(spec.classes)}
         if not spec.multi_label:

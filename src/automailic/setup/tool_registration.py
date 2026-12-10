@@ -2487,9 +2487,11 @@ async def register_builtin_setup_tools(
 
 
 def _without_reference(text: str) -> str:
+    from automailic.program.reference import LANGUAGE_REFERENCE  # noqa: PLC0415
+
     """Drop the language-reference comment that opens a program document, if present."""
     stripped = text.lstrip()
-    if stripped.startswith("<!--") and "HOW AUTOMATION RUNS" in stripped[:200]:
+    if stripped.startswith("<!--") and LANGUAGE_REFERENCE.split("\n", 1)[0] in stripped[:200]:
         end = stripped.find("-->")
         if end != -1:
             return stripped[end + 3 :].lstrip("\n")

@@ -170,7 +170,8 @@ def test_get_program_document_defaults_to_the_actors_mailbox(tmp_path) -> None:
     assert document["errors"] == [] and document["warnings"] == []
     # The document opens with the language reference, then says what runs before it.
     text = document["text"]
-    assert text.startswith("<!--\nHOW AUTOMATION RUNS\n")
+    assert text.startswith("<!--\nTHE PATTERN")
+    assert "HOW AUTOMATION RUNS" in text
     assert "# Mailbox program: ops@example.com" in text
     assert "BEFORE this program: the organization program has no steps." in text
     assert "_(no steps yet)_" in text
@@ -326,7 +327,7 @@ def test_put_refuses_a_parse_error_before_compiling(tmp_path) -> None:
     result = _put(service, text)
     assert result["applied"] is False
     assert result["errors"] == [
-        "line 3: 'bad': unknown action 'teleport'. Actions: move, copy, mark, later, forward, label, classify, run, set, notify, "
+        "line 3: 'bad': unknown action 'teleport'. Actions: move, copy, mark, later, forward, label, tag, classify, run, set, notify, "
         "escalate, contain, stop"
     ]
     assert _get(service)["step_count"] == 0

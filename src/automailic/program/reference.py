@@ -7,6 +7,23 @@ names is one the parser accepts.
 """
 
 LANGUAGE_REFERENCE = """\
+THE PATTERN  (every program is written this way)
+  1. A few RULES for well-known, high-volume senders, at the top: they say what the mail is
+     with `tag:` (no move, no stop), e.g. a bank's alert address -> `tag: alert`. A tagged
+     message skips the classifier below, so these save model calls on the mail that needs it
+     least. Only for exact, studied patterns (an address or domain whose every message is the
+     same kind), never a guess at a category from subject phrases.
+  2. ONE CLASSIFY step that tags everything else by what it IS, from its content. Its classes
+     are the kinds of mail the user cares about (alert, family, receipt, job, promotion...),
+     each described so it covers senders nobody listed: "a notification about activity on
+     any social network or app" catches a network the program has never seen.
+  3. WORKFLOW steps below that filter on TAGS (`when: {tag: alert}`) and do the filing. Sender,
+     subject and the rest may narrow a tag step (`when: {tag: family, subject: [Olivia]}`);
+     they never decide on their own where mail goes. One workflow per kind of mail, whatever
+     tagged it, rule or classifier.
+  The exception is a block list: senders whose mail goes straight to Spam or Trash.
+  A step that files mail (move, copy, later) on sender/subject/recipient with no tag is refused.
+
 HOW AUTOMATION RUNS
 Every arriving message runs through the ORGANIZATION program (every mailbox; editing it needs
 org_admin), then its MAILBOX program (the mailbox owner can always edit it). Each program runs
@@ -24,7 +41,7 @@ CONDITIONS  (a list means "any of"; text ignores case; /.../ is a regex; * is a 
              '*@x.com' is a whole domain and '*news*' is anything containing "news")
   sender: 'ann@x.com' | '*@x.com'   sender_domain: x.com         recipient: 'me@x.com'
   subject: 'invoice' (contains)      folder: Inbox (where it is now, after earlier moves)
-  label: VIP                         tag: spam | missing_tag: spam (tags come from classify above)
+  label: VIP                         tag: spam | missing_tag: spam (tags come from classify or tag: above)
   fired: <a step above>              has_attachment: true         attachment_type: application/pdf
   thread_length: 1 | {gte: 3}        day_of_week: [sat, sun]      time_of_day: {between: ['18:00', '08:00']}
   Quote a value that starts with * or contains ': '.
@@ -45,6 +62,8 @@ ACTIONS  (carried out as the message arrives, in order, except where noted)
                            - copy: Alerts
                            - later: {after: 4h, do: [remove]}
   - label: [a, b]        later steps see the labels
+  - tag: alert | [a, b]  say what the message is, as a classifier would; tag steps below act on it,
+                         and a classify step below that has one of these classes is skipped
   - classify: {name, classes: {tag: what it means}}
                          ONE model call per message that reaches it; tags visible to steps BELOW.
                          It runs on the decision model when one is connected (cheap, and it says how
@@ -68,10 +87,9 @@ SETTINGS  (under set:; a later step replaces an earlier value, lists add up)
   instructions: 'extra instructions for the assistant on this thread'
 
 THE ORDERING LAW  (enforced: a write that breaks it is refused, with the fix)
-  `tag:` reads only tags declared by a classify step ABOVE (org tags count in a mailbox program);
-  `fired:` names only a step ABOVE. So: sender and subject lists go above classifiers and end
-  with `stop` (mail they decide skips the classifiers below); guard each classify step with `when` so it
-  runs only on mail that needs it; tag-driven steps go below it.
+  A `tag:` condition reads only tags given ABOVE, by a classify step or a `tag:` action (org tags
+  count in a mailbox program); `fired:` names only a step ABOVE. So: tagging rules, then the
+  classifier, then the tag workflows.
 
 POLICIES  a `## policies` section (not a step) sets approval per tool, checked at call time:
   - {tool: 'email.send*', approval: required}    - {tool: 'web.*', permission: org_admin}

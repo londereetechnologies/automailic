@@ -148,6 +148,12 @@ PROGRAM = """# Mailbox program: quotes@castleandcompass.example
 ## quote requests
 ```yaml
 when: { subject: "quote request" }
+do: [tag: quote]
+```
+
+## file quotes
+```yaml
+when: { tag: quote }
 do: [move: Quotes]
 ```
 """
@@ -183,7 +189,7 @@ def test_program_move_runs_at_arrival_against_the_local_mailbox(workspace) -> No
         assert [row["id"] for row in mailbox.records("Quotes")] == [quote]
         assert [row["id"] for row in mailbox.records("Inbox")] == [other]
         routed = {c.subject: c for c in await _mail_conversations(runtime)}
-        assert routed["Quote request: Scottish Highlands"].rules_applied == ["quote-requests"]
+        assert routed["Quote request: Scottish Highlands"].rules_applied == ["quote-requests", "file-quotes"]
         assert routed["Hello from Bob"].rules_applied == []
 
     asyncio.run(scenario())

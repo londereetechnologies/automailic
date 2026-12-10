@@ -532,6 +532,10 @@ class RuleEffects(RulesModel):
     # Inline classifiers this step runs (in order). Executed by the program run; the
     # produced tags become facts for the steps below. Never merged into a result.
     classify: list[ClassifySpec] = Field(default_factory=list)
+    # Tags this step gives the message outright (the program's `tag:`): what is known for
+    # certain about a sender becomes a tag the same tag steps act on, instead of a route
+    # of its own. Like classifier tags, facts for the steps below; never merged.
+    add_tags: list[str] = Field(default_factory=list)
     force_tool: dict[str, Any] | None = None
     route: RoutingPolicy | None = None
     # Put a copy of the message in these folders as it arrives; it stays where it is too.
@@ -589,6 +593,7 @@ class RuleEffects(RulesModel):
         out: list[str] = []
         for spec in self.classify:
             out.extend(spec.declared_tags)
+        out.extend(tag for tag in self.add_tags if tag not in out)
         return out
 
 
@@ -623,7 +628,7 @@ def apply_effects(accumulated: dict[str, Any], effects: RuleEffects) -> None:
     elif effects.initialization_policy is not None:
         accumulated.pop("stop_automation", None)
     for field, value in effects.model_dump().items():
-        if field == "classify" or not _effect_is_set(value):
+        if field in ("classify", "add_tags") or not _effect_is_set(value):
             continue
         if field in LIST_EFFECT_FIELDS or field == "notify":
             current = list(accumulated.get(field) or [])
@@ -1070,6 +1075,9 @@ async def run_rule_set(
     classifications: dict[str, ClassifyOutcome] = {}
     accumulated: dict[str, Any] = {}
     stopped_at: str | None = None
+    # Tags `tag:` steps gave the message: a classify step below that could produce one of
+    # them is skipped (the rule preempted it).
+    asserted: set[str] = set()
 
     for rule in rules:
         if stopped_at is not None:
@@ -1108,6 +1116,14 @@ async def run_rule_set(
                     + _arrival_note(ctx, spec)
                 )
                 continue
+            # A rule above already said what this message is (`tag:` for a well-known
+            # sender): that preempts the model call; the tag steps below file it as usual.
+            preset = [tag for tag in spec.tags if tag in asserted]
+            if preset:
+                entry.reasons.append(
+                    f"classify '{spec.name}' skipped: already tagged {', '.join(preset)} by a rule above"
+                )
+                continue
             if classify is None or not ctx.message_text:
                 entry.reasons.append(f"classify '{spec.name}' skipped: no model is configured")
                 continue
@@ -1142,6 +1158,18 @@ async def run_rule_set(
             entry.reasons.append(
                 f"classify '{spec.name}' -> {entry.produced_tags or 'no tags'}{_outcome_note(outcome)}"
             )
+
+        given = [tag for tag in rule.effects.add_tags if tag not in ctx.tags]
+        asserted.update(rule.effects.add_tags)
+        for tag in rule.effects.add_tags:
+            if tag not in ctx.tags:
+                ctx.tags.append(tag)
+            if tag not in produced:
+                produced.append(tag)
+            if tag not in entry.produced_tags:
+                entry.produced_tags.append(tag)
+        if rule.effects.add_tags:
+            entry.reasons.append(f"tagged {', '.join(rule.effects.add_tags)}" + ("" if given else " (already had them)"))
 
         apply_effects(accumulated, rule.effects)
         # Facts follow the actions: a moved message is in its new folder, a labelled one
