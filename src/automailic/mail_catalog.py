@@ -175,6 +175,11 @@ def _flag_values(state: Any) -> tuple[int, int | None, float | None]:
     return (1 if state else 0, None, None)
 
 
+def _changed(report: dict[str, Any]) -> bool:
+    """Whether a refresh report says the folder's contents or flags changed."""
+    return any(report.get(name) for name in ("added", "removed", "read_changed"))
+
+
 def _state_of(entry: Any) -> tuple[bool, bool | None, float | None]:
     """``(read, flagged, received)`` from a ``[uid, read, flagged?, received?]`` entry."""
     return (bool(entry[1]), bool(entry[2]) if len(entry) > 2 else None, entry[3] if len(entry) > 3 else None)
@@ -1089,6 +1094,14 @@ class MailCatalogService:
         self._driver_manager = driver_manager
         self._refresh_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._background: dict[tuple[str, str], asyncio.Task[Any]] = {}
+        # Change notifications: a version per mailbox, bumped whenever the index learns a
+        # folder changed; the epoch changes with every process, so a client holding a
+        # cursor from before a restart knows to reload rather than trust it.
+        self._epoch = uuid.uuid4().hex[:8]
+        self._versions: dict[tuple[str, str], int] = {}
+        self._changed_at: dict[tuple[str, str], dict[str, int]] = {}
+        self._change_events: dict[tuple[str, str], asyncio.Event] = {}
+        self._wake: dict[tuple[str, str], asyncio.Event] = {}
 
     @property
     def catalog(self) -> MailCatalog:
@@ -1125,6 +1138,8 @@ class MailCatalogService:
                     report = {"folder": folder, "messages": count, "complete": complete, "mode": "full"}
                 report["seconds"] = round((datetime.now(timezone.utc) - started).total_seconds(), 1)
                 logger.info("mail catalog: %s/%s %s", tenant_id, mailbox_id, report)
+                if report.get("mode") == "full" or _changed(report):
+                    self.note_changed(tenant_id, mailbox_id, [folder])
                 scanned.append(report)
         summary = await self.summary(tenant_id, mailbox_id)
         summary["scanned"] = scanned
@@ -1274,6 +1289,7 @@ class MailCatalogService:
             if changes is None:
                 if not hasattr(driver, "folder_uid_state"):
                     return {"folder": folder, "mode": "unsupported"}
+                report: dict[str, Any] | None = None
                 # No CONDSTORE: a full flag pass reads every message, so skip it while the
                 # folder's count and next UID are unchanged, except every FLAG_PASS_SECONDS
                 # (flags changed elsewhere show up then).
@@ -1283,7 +1299,10 @@ class MailCatalogService:
                     same = all(status.get(key) == state["status"].get(key) for key in ("messages", "uidnext", "uidvalidity"))
                     if same and last is not None and (started - last).total_seconds() < FLAG_PASS_SECONDS:
                         return {"folder": folder, "mode": "unchanged"}
-                return await self._refresh_incremental(tenant_id, mailbox_id, driver, folder, started)
+                report = await self._refresh_incremental(tenant_id, mailbox_id, driver, folder, started)
+                if _changed(report):
+                    self.note_changed(tenant_id, mailbox_id, [folder])
+                return report
             if not changes["changed"] and changes["uids"] is None:
                 await asyncio.to_thread(self._catalog.set_folder_status, tenant_id, mailbox_id, folder, changes["status"])
                 return {"folder": folder, "mode": "unchanged"}
@@ -1299,6 +1318,7 @@ class MailCatalogService:
             await self._add_headers(tenant_id, mailbox_id, driver, folder, new, states)
             await asyncio.to_thread(self._catalog.finish_folder, tenant_id, mailbox_id, folder, scanned_at=started)
             await asyncio.to_thread(self._catalog.set_folder_status, tenant_id, mailbox_id, folder, changes["status"])
+            self.note_changed(tenant_id, mailbox_id, [folder])
             return {"folder": folder, "mode": "delta", "changed": len(changes["changed"]), "added": len(new)}
 
     def note_viewed(self, tenant_id: str, mailbox_id: str, folder: str) -> None:
@@ -1311,9 +1331,47 @@ class MailCatalogService:
         if running is None or running.done():
             loops[(tenant_id, mailbox_id)] = asyncio.create_task(self._sync_loop(tenant_id, mailbox_id))
 
+    def note_changed(self, tenant_id: str, mailbox_id: str, folders: list[str]) -> None:
+        """Record that ``folders`` changed (a sync found something, or a change made here)
+        and wake every client waiting in :meth:`changes_since`."""
+        key = (tenant_id, mailbox_id)
+        version = self._versions.get(key, 0) + 1
+        self._versions[key] = version
+        changed = self._changed_at.setdefault(key, {})
+        for folder in folders:
+            changed[folder] = version
+        event = self._change_events.pop(key, None)
+        if event is not None:
+            event.set()
+
+    async def changes_since(self, tenant_id: str, mailbox_id: str, since: str | None, *, wait: float = 0.0) -> dict[str, Any]:
+        """Folders changed since ``since`` (a cursor this returned before), waiting up to
+        ``wait`` seconds for a change when there is none yet (a long poll). ``reset`` means
+        the cursor is from another process (a restart): reload everything."""
+        key = (tenant_id, mailbox_id)
+        epoch, _, raw = (since or "").partition(":")
+        known = int(raw) if epoch == self._epoch and raw.isdigit() else None
+        if known is not None and self._versions.get(key, 0) <= known and wait > 0:
+            event = self._change_events.setdefault(key, asyncio.Event())
+            try:
+                await asyncio.wait_for(event.wait(), timeout=wait)
+            except asyncio.TimeoutError:
+                pass
+        version = self._versions.get(key, 0)
+        folders = sorted(f for f, at in self._changed_at.get(key, {}).items() if known is not None and at > known)
+        return {"cursor": f"{self._epoch}:{version}", "folders": folders, "reset": bool(since) and known is None}
+
+    def request_sync(self, tenant_id: str, mailbox_id: str, folder: str) -> None:
+        """Sync ``folder`` now rather than at the next round (new mail just arrived there)."""
+        self.note_viewed(tenant_id, mailbox_id, folder)
+        self._wake.setdefault((tenant_id, mailbox_id), asyncio.Event()).set()
+
     async def _sync_loop(self, tenant_id: str, mailbox_id: str) -> None:
-        """Every SYNC_SECONDS: sync the inbox and folders viewed in the last VIEWED_SECONDS."""
+        """Every SYNC_SECONDS (sooner when woken by :meth:`request_sync`): sync the inbox and
+        folders viewed in the last VIEWED_SECONDS."""
+        wake = self._wake.setdefault((tenant_id, mailbox_id), asyncio.Event())
         while True:
+            wake.clear()
             viewed = self.__dict__.get("_viewed", {}).get((tenant_id, mailbox_id), {})
             cutoff = datetime.now(timezone.utc) - timedelta(seconds=VIEWED_SECONDS)
             folders = ["INBOX", *(f for f, at in list(viewed.items()) if at >= cutoff and f != "INBOX")]
@@ -1324,7 +1382,10 @@ class MailCatalogService:
                         logger.info("mail catalog sync: %s/%s %s", tenant_id, mailbox_id, report)
                 except Exception:  # noqa: BLE001 - try again next round
                     logger.warning("mail catalog sync failed for %s/%s %s", tenant_id, mailbox_id, folder, exc_info=True)
-            await asyncio.sleep(SYNC_SECONDS)
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=SYNC_SECONDS)
+            except asyncio.TimeoutError:
+                pass
 
     async def page(
         self,

@@ -610,6 +610,9 @@ def register(app, deps):
         if done and service is not None:
             # The folder index too, so the list shows it read without waiting for a sync.
             await asyncio.to_thread(service.catalog.set_read, resolved_tenant_id, mailbox_id, done, True)
+            service.note_changed(
+                resolved_tenant_id, mailbox_id, sorted({pid.rpartition(":")[0] or "INBOX" for pid in done})
+            )
         return marked
 
     @app.post("/api/conversations/{conversation_id}/approve")

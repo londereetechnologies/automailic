@@ -652,6 +652,11 @@ def register(app, deps):
         original = await driver.get_message(mailbox_id, provider_message_id)
         from_folder = original.folders[0] if original.folders else "INBOX"
         await driver.move_message(mailbox_id, provider_message_id, payload.folder)
+        index = getattr(deps.get_runtime(request), "mail_catalog_service", None)
+        if index is not None:
+            # Both folders' lists change: sync them now rather than at the next round.
+            index.request_sync(resolved_tenant_id, mailbox_id, _folder_of(provider_message_id))
+            index.request_sync(resolved_tenant_id, mailbox_id, payload.folder)
         conversation, _, _ = await deps.get_or_materialize_conversation(
             resolved_tenant_id, mailbox_id, provider_message_id, raw_message=original
         )
@@ -683,6 +688,18 @@ def register(app, deps):
             await asyncio.to_thread(catalog.set_read, resolved_tenant_id, mailbox_id, ids, bool(flags["read"]))
         if "starred" in flags:
             await asyncio.to_thread(catalog.set_flagged, resolved_tenant_id, mailbox_id, ids, bool(flags["starred"]))
+        _note_index_change(request, resolved_tenant_id, mailbox_id, ids)
+
+    def _note_index_change(request: Request, resolved_tenant_id: str, mailbox_id: str, ids: list[str]) -> None:
+        """Tell clients watching for changes (other tabs, other devices) which folders moved."""
+        index = getattr(deps.get_runtime(request), "mail_catalog_service", None)
+        if index is not None and ids:
+            index.note_changed(resolved_tenant_id, mailbox_id, sorted({_folder_of(pid) for pid in ids}))
+
+    def _folder_of(provider_message_id: str) -> str:
+        """The folder in an IMAP ``folder:uid`` provider id; INBOX for other providers' ids."""
+        folder, _, uid = provider_message_id.rpartition(":")
+        return folder if folder and uid.isdigit() else "INBOX"
 
     def _index_offset(cursor: str | None) -> int | None:
         """Offset of an index page cursor (``o:<n>``); 0 for the first page; None for a
@@ -804,6 +821,7 @@ def register(app, deps):
         catalog = _preview_catalog(request)
         if catalog is not None and ids:
             await asyncio.to_thread(catalog.set_read, resolved_tenant_id, mailbox_id, ids, payload.read)
+            _note_index_change(request, resolved_tenant_id, mailbox_id, ids)
         return {"mailbox_id": mailbox_id, "count": len(ids), "read": payload.read}
 
     @app.get("/api/mail/{mailbox_id}/messages")
@@ -926,6 +944,24 @@ def register(app, deps):
             "next_cursor": next_cursor,
             "total": total,
         }
+
+    @app.get("/api/mail/{mailbox_id}/changes")
+    async def mail_changes(
+        mailbox_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+        since: str | None = Query(default=None, description="The cursor from the last call; omit on the first"),
+        wait: float = Query(default=0.0, ge=0.0, le=30.0, description="Seconds to hold the request open for a change"),
+    ) -> dict[str, object]:
+        """Which folders changed since ``since``: a long poll the UI keeps open so open lists
+        and cached folders refresh when mail arrives, moves or changes state anywhere
+        (another device, a program, the agent). ``reset``: reload everything."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        index = getattr(deps.get_runtime(request), "mail_catalog_service", None)
+        if index is None:
+            return {"cursor": None, "folders": [], "reset": False}
+        return await index.changes_since(resolved_tenant_id, mailbox_id, since, wait=wait)
 
     @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/body")
     async def get_mail_message_body(

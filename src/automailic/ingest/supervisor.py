@@ -110,6 +110,7 @@ class MailWatchSupervisor:
         self._persistence = runtime.persistence
         self._driver_manager = runtime.driver_manager
         self._conversation_manager = runtime.conversation_manager
+        self._mail_index = getattr(runtime, "mail_catalog_service", None)
         self._store = watch_store
         self._poll_interval = poll_interval
         self._webhook_safety_interval = webhook_safety_interval
@@ -684,7 +685,7 @@ class MailWatchSupervisor:
         message = await driver.get_message(mailbox_id, provider_message_id)
         # The agent turn runs in the background: the next message (or the webhook's reply
         # to the provider) must not wait minutes for it.
-        return await self._conversation_manager.ingest_message(
+        result = await self._conversation_manager.ingest_message(
             mailbox_id,
             message,
             attachment_fetcher=_make_attachment_fetcher(
@@ -693,6 +694,12 @@ class MailWatchSupervisor:
             background_wake=True,
             tenant_id=tenant_id,
         )
+        if self._mail_index is not None:
+            # New mail: bring the folder index up to date now (and so every open list),
+            # including whatever the program did with it on arrival.
+            folder, _, uid = provider_message_id.rpartition(":")
+            self._mail_index.request_sync(tenant_id, mailbox_id, folder if folder and uid.isdigit() else "INBOX")
+        return result
 
     async def _maybe_initial_sync(self, tenant_id: str, mailbox_id: str) -> None:
         """One-time historical pull of the most recent inbox mail into the local store.

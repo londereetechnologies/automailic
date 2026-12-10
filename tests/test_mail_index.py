@@ -129,3 +129,47 @@ def test_a_folder_not_indexed_yet_is_listed_from_the_server_while_it_builds() ->
     first, second = asyncio.run(run())
     assert first is None
     assert second is not None and second[1] == 3
+
+
+def test_a_waiting_client_hears_which_folders_changed() -> None:
+    service = MailCatalogService(MailCatalog(), _Manager(None))
+
+    async def run():
+        first = await service.changes_since("t", "primary", None)
+        assert first["folders"] == [] and not first["reset"]
+        waiter = asyncio.create_task(service.changes_since("t", "primary", first["cursor"], wait=5))
+        await asyncio.sleep(0.05)
+        assert not waiter.done()  # held open until something changes
+        service.note_changed("t", "primary", ["Promotions"])
+        changed = await asyncio.wait_for(waiter, 1)
+        assert changed["folders"] == ["Promotions"] and changed["cursor"] != first["cursor"]
+        # Nothing new since: a zero wait answers at once, with no folders.
+        again = await service.changes_since("t", "primary", changed["cursor"])
+        assert again["folders"] == []
+        # A cursor from before a restart asks the client to reload everything.
+        stale = await service.changes_since("t", "primary", "oldepoch:7")
+        assert stale["reset"]
+
+    asyncio.run(run())
+
+
+def test_new_mail_wakes_the_sync_instead_of_waiting_for_the_round() -> None:
+    client = CondstoreFakeImap(_inbox())
+    service = MailCatalogService(MailCatalog(), _Manager(ThreadedAsyncEmailDriver(_driver(client))))
+
+    async def run():
+        await service.refresh("t", "primary", ["INBOX"])
+        service.note_viewed("t", "primary", "INBOX")  # starts the loop
+        await asyncio.sleep(0.1)  # first round: unchanged
+        cursor = (await service.changes_since("t", "primary", None))["cursor"]
+        client.add("INBOX", 4, "new", BASE)
+        service.request_sync("t", "primary", "INBOX")
+        changed = await service.changes_since("t", "primary", cursor, wait=2)
+        for task in service.__dict__.get("_sync_loops", {}).values():
+            task.cancel()
+        return changed
+
+    changed = asyncio.run(run())
+    assert changed["folders"] == ["INBOX"]
+    rows, total = service.catalog.page("t", "primary", "INBOX")
+    assert total == 4 and rows[0]["subject"] == "new"

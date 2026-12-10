@@ -213,6 +213,51 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     if (!key || messagesLoading || messagesError) return;
     rememberFolderList(key, { messages, nextCursor: messagesNextCursor, total: messagesTotal });
   }, [messages, messagesNextCursor, messagesTotal, messagesLoading, messagesError]);
+
+  // Mail changes anywhere — new mail, a program filing it, a flag set on the phone — reach
+  // the server's folder index within a sync; this long poll hears which folders changed so
+  // the open list refreshes, stale cached folders are dropped and the sidebar counts update.
+  const lastCountsRefreshRef = useRef(0);
+  const onMailChangesRef = useRef<(folders: string[], reset: boolean) => void>(() => {});
+  onMailChangesRef.current = (folders, reset) => {
+    const mailboxId = currentMailboxId;
+    if (!mailboxId) return;
+    for (const key of [...folderListCache.keys()]) {
+      const [cachedMailbox, cachedFolder] = key.split("\u0000");
+      if (cachedMailbox === mailboxId && (reset || folders.includes(cachedFolder))) folderListCache.delete(key);
+    }
+    if (currentFolder && (reset || folders.includes(currentFolder.id))) void refreshCurrentFolderMessages();
+    // Counts are a STATUS per folder on the server: at most every 30 seconds.
+    const now = Date.now();
+    if (now - lastCountsRefreshRef.current > 30_000) {
+      lastCountsRefreshRef.current = now;
+      void loadFolders(mailboxId);
+    }
+  };
+  useEffect(() => {
+    if (!currentMailboxId) return;
+    const mailboxId = currentMailboxId;
+    const controller = new AbortController();
+    let cursor: string | null = null;
+    void (async () => {
+      while (!controller.signal.aborted) {
+        try {
+          const query = cursor ? `?since=${encodeURIComponent(cursor)}&wait=25` : "";
+          const result = await apiRequest<{ cursor: string | null; folders: string[]; reset: boolean }>(
+            `/api/mail/${encodeURIComponent(mailboxId)}/changes${query}`,
+            { tenantId, signal: controller.signal },
+          );
+          if (!result.cursor) return; // this server keeps no folder index
+          if (cursor && (result.reset || result.folders.length)) onMailChangesRef.current(result.folders, result.reset);
+          cursor = result.cursor;
+        } catch {
+          if (controller.signal.aborted) return;
+          await new Promise((resolve) => setTimeout(resolve, 5_000)); // server restarting: retry
+        }
+      }
+    })();
+    return () => controller.abort();
+  }, [currentMailboxId, tenantId]);
   const [folderView, setFolderView] = useState<FolderView>(() => loadFolderView());
   const [programTags, setProgramTags] = useState<string[]>([]);
   // Each folder load takes a number; a response for an older load (a folder the user has
