@@ -533,8 +533,8 @@ class RuleEffects(RulesModel):
     # produced tags become facts for the steps below. Never merged into a result.
     classify: list[ClassifySpec] = Field(default_factory=list)
     # Tags this step gives the message outright (the program's `tag:`): what is known for
-    # certain about a sender becomes a tag the same tag steps act on, instead of a route
-    # of its own. Like classifier tags, facts for the steps below; never merged.
+    # certain (a sender, a header) becomes a tag that tag steps and gated classifiers below
+    # act on. Like classifier tags, facts for the steps below; never merged.
     add_tags: list[str] = Field(default_factory=list)
     force_tool: dict[str, Any] | None = None
     route: RoutingPolicy | None = None
@@ -1075,9 +1075,6 @@ async def run_rule_set(
     classifications: dict[str, ClassifyOutcome] = {}
     accumulated: dict[str, Any] = {}
     stopped_at: str | None = None
-    # Tags `tag:` steps gave the message: a classify step below that could produce one of
-    # them is skipped (the rule preempted it).
-    asserted: set[str] = set()
 
     for rule in rules:
         if stopped_at is not None:
@@ -1116,14 +1113,6 @@ async def run_rule_set(
                     + _arrival_note(ctx, spec)
                 )
                 continue
-            # A rule above already said what this message is (`tag:` for a well-known
-            # sender): that preempts the model call; the tag steps below file it as usual.
-            preset = [tag for tag in spec.tags if tag in asserted]
-            if preset:
-                entry.reasons.append(
-                    f"classify '{spec.name}' skipped: already tagged {', '.join(preset)} by a rule above"
-                )
-                continue
             if classify is None or not ctx.message_text:
                 entry.reasons.append(f"classify '{spec.name}' skipped: no model is configured")
                 continue
@@ -1160,7 +1149,6 @@ async def run_rule_set(
             )
 
         given = [tag for tag in rule.effects.add_tags if tag not in ctx.tags]
-        asserted.update(rule.effects.add_tags)
         for tag in rule.effects.add_tags:
             if tag not in ctx.tags:
                 ctx.tags.append(tag)

@@ -170,7 +170,7 @@ def test_get_program_document_defaults_to_the_actors_mailbox(tmp_path) -> None:
     assert document["errors"] == [] and document["warnings"] == []
     # The document opens with the language reference, then says what runs before it.
     text = document["text"]
-    assert text.startswith("<!--\nTHE PATTERN")
+    assert text.startswith("<!--\nTHE RECOMMENDED PATTERN")
     assert "HOW AUTOMATION RUNS" in text
     assert "# Mailbox program: ops@example.com" in text
     assert "BEFORE this program: the organization program has no steps." in text

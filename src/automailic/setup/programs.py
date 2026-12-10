@@ -285,15 +285,6 @@ class ProgramsMixin:
                     org_tags.setdefault(tag, step.name)
                 org_refs.add(step.name)
         folders = await self._known_folders(tenant_id) if live else None
-        # Steps this write adds or changes are held to the authoring rules strictly; steps
-        # already saved only get warnings, so an old program can still be edited step by step.
-        strict: set[str] | None = None
-        try:
-            stored = await self._rules_engine.get_program(tenant_id, program.scope)
-            saved = {step.id: step.model_dump(exclude={"line"}) for step in stored.steps}
-            strict = {step.id for step in program.steps if saved.get(step.id) != step.model_dump(exclude={"line"})}
-        except Exception:  # noqa: BLE001 - nothing saved yet: every step is new
-            strict = None
         return compile_program(
             program,
             org_tags=org_tags,
@@ -306,7 +297,6 @@ class ProgramsMixin:
             ),
             tags_read_elsewhere=read_elsewhere,
             classify_model=await self._classify_model(tenant_id) if live else None,
-            strict_steps=strict,
         )
 
     async def _classify_model(self, tenant_id: str) -> tuple[str, bool] | None:

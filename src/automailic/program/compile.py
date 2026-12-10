@@ -106,7 +106,6 @@ def compile_program(
     tags_read_elsewhere: set[str] | None = None,
     folders_unavailable: bool = False,
     classify_model: tuple[str, bool] | None = None,
-    strict_steps: set[str] | None = None,
 ) -> CompileResult:
     """Check ``program``. ``org_tags`` maps tag -> declaring org step (for a mailbox
     program); ``known_folders`` / ``known_tools`` / ``known_skills`` enable the
@@ -115,9 +114,7 @@ def compile_program(
     ``tags_read_elsewhere`` are tags the mailbox programs read (for the org program's
     unused-classifier check); ``classify_model`` is (what classify steps run on, whether
     it reports how sure it is), for the checks that ``min_confidence`` and a policy
-    ``check`` can take effect (``None`` = not checked). ``strict_steps`` are the ids of
-    steps this write adds or changes: filing mail by sender or subject alone is an error
-    for them and a warning for steps already there (``None`` = every step is strict)."""
+    ``check`` can take effect (``None`` = not checked)."""
     result = CompileResult()
     declared: dict[str, str] = dict(org_tags or {}) if not program.is_org else {}
     # Tags each classify step declares: two classifiers with the same class overlap; a
@@ -182,25 +179,6 @@ def compile_program(
                     result.errors.append(
                         f"{loc}'{step.name}' uses '{effect}', which only the organization program may use."
                     )
-
-        # Filing by pattern instead of by tag.
-        pattern = _pattern_routing(step) if step.enabled else []
-        if pattern:
-            fields = " and ".join(dict.fromkeys(pattern))
-            message = (
-                f"{loc}'{step.name}' files mail by {fields} alone: mail the pattern didn't anticipate "
-                "falls through, and mail it catches never gets the workflow its kind has. Follow THE "
-                "PATTERN: the classify step gets a class for this kind of mail (described so it covers "
-                "senders nobody listed); the filing goes on a workflow step with `when: {tag: ...}`; and "
-                "if this sender is a well-known, high-volume one, keep this rule but make it say what "
-                "the mail is, `do: [tag: <class>]` with no move and no stop, which also skips the "
-                "classifier for it. Sender and subject may narrow a tag step (`when: {tag: family, "
-                "subject: [Olivia]}`); a block list may send mail to Spam, Trash or Archive."
-            )
-            if strict_steps is None or step.id in strict_steps:
-                result.errors.append(message)
-            else:
-                result.warnings.append(message)
 
         # Tags a `tag:` action gives the message count as declared for the steps below.
         for tag in step.effects.add_tags:
@@ -307,45 +285,6 @@ def _check_sureness(program: Program, classify_model: tuple[str, bool], result: 
                     "is is connected, so every matching call that would run without asking will wait for the "
                     "user instead (connect one with skill builtin.connect_decision_model)."
                 )
-
-
-# Folders a block list may send mail to: deciding to get rid of mail from the sender alone
-# is fine (out of sight is not a category).
-_JUNK_WORDS = ("spam", "junk", "trash", "bin", "deleted", "archive", "all mail")
-_HEADER_CONDITIONS = ("sender", "sender_domain", "recipient", "subject")
-
-
-def _junk_folder(folder: str | None) -> bool:
-    name = (folder or "").rsplit("/", 1)[-1].lower()
-    return any(word in name for word in _JUNK_WORDS)
-
-
-def _pattern_routing(step: RuleDefinition) -> list[str]:
-    """The header conditions a step files mail on, when it files mail on nothing else: no
-    tag in its `when`, and a move/copy/later that isn't a block list (Spam, Trash). Empty
-    when the step is fine. Such a step decides what a message IS from a pattern, so mail
-    nobody listed falls through and the classifier never weighs in."""
-    match = step.match
-    if match.tag:
-        return []
-    used = [name for name in _HEADER_CONDITIONS if getattr(match, name)]
-    if not used:
-        return []
-    effects = step.effects
-    route = effects.route
-    moves = route is not None and route.action is RoutingAction.MOVE_TO_FOLDER and not _junk_folder(route.folder)
-    copies = bool(effects.copy_to)
-    later = any(_files_later(action) for entry in effects.later for action in entry.get("do", []))
-    return used if (moves or copies or later) else []
-
-
-def _files_later(action: Any) -> bool:
-    """Whether a `later` action takes the message somewhere (not junk, not just a flag)."""
-    if isinstance(action, dict):
-        return any(
-            (verb == "move" and not _junk_folder(str(folder))) or verb == "copy" for verb, folder in action.items()
-        )
-    return action == "remove"
 
 
 def _declaring_step_below(program: Program, step: RuleDefinition, tag: str) -> RuleDefinition | None:

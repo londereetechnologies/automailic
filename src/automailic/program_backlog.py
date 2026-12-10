@@ -140,7 +140,6 @@ def follow(
     final: str | None = None
     scheduled: list[tuple[str, str]] = []
     arrival_only: list[str] = []
-    asserted: set[str] = set()  # tags `tag:` steps gave it: they preempt the classifier
     for rule in steps:
         if not rule.enabled or rule.dry_run or not rule.in_force(now=now):
             continue
@@ -159,14 +158,11 @@ def follow(
                 break
         if excepted:
             continue
-        if rule.effects.classify and not any(
-            tag in asserted for spec in rule.effects.classify for tag in spec.tags
-        ):
+        if rule.effects.classify:
             return Outcome("model", tuple(fired), stopped_at=rule.name)
         fired.append(rule.name)
         effects = rule.effects
         for tag in effects.add_tags:
-            asserted.add(tag)
             if tag not in ctx.tags:
                 ctx.tags.append(tag)
         copies.extend(folder for folder in effects.copy_to if folder not in copies)
