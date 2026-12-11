@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 
 from automailic.api._constants import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, SYSTEM_MAILBOX_ID
 from automailic.api._helpers import _read_session_token
@@ -166,13 +166,7 @@ def register(app, deps):
         path = "/auth/device-exchange?" + urlencode({"code": code})
         return {"code": code, "path": path, "expires_at": expires_at.isoformat()}
 
-    @app.get("/auth/device-exchange")
-    async def redeem_device_exchange_code(request: Request, code: str = "") -> Response:
-        """Spend a one-time code: set this window's session cookie and open the workspace."""
-        try:
-            token, record = await deps.device_service.redeem_exchange_code(code)
-        except AppAuthError as exc:
-            return HTMLResponse(_exchange_failed_page(str(exc)), status_code=400)
+    def _signed_in_redirect(request: Request, token: str, record: AppSessionRecord) -> Response:
         target = "/ui?" + urlencode({"tenantId": record.tenant_id})
         redirect = RedirectResponse(target, status_code=303)
         redirect.headers["Cache-Control"] = "no-store"
@@ -180,15 +174,85 @@ def register(app, deps):
         deps._set_session_cookie(redirect, request, token, record)
         return redirect
 
+    @app.get("/auth/device-exchange")
+    async def redeem_device_exchange_code(request: Request, code: str = "") -> Response:
+        """Spend a one-time code: set this window's session cookie and open the workspace.
+
+        Only the desktop app's own window (user-agent ``AutomailicDesktop/``) is signed in
+        straight away. Any other browser is shown who it would sign in as and must confirm
+        with a same-origin POST: otherwise anyone could mint a code and send the link to
+        someone, signing their browser into the sender's account (login CSRF). A cross-site
+        page can't make that POST (the host guard refuses a foreign Origin), and the
+        victim's browser can't be made to send the desktop user-agent."""
+        if _is_desktop_window(request):
+            try:
+                token, record = await deps.device_service.redeem_exchange_code(code)
+            except AppAuthError as exc:
+                return _no_store(HTMLResponse(_exchange_failed_page(str(exc)), status_code=400))
+            return _signed_in_redirect(request, token, record)
+        try:
+            email = await deps.device_service.describe_exchange_code(code)
+        except AppAuthError as exc:
+            return _no_store(HTMLResponse(_exchange_failed_page(str(exc)), status_code=400))
+        return _no_store(HTMLResponse(_exchange_confirm_page(code, email)))
+
+    @app.post("/auth/device-exchange")
+    async def confirm_device_exchange_code(request: Request) -> Response:
+        """The confirm button of the page above (a same-origin form POST)."""
+        form = parse_qs((await request.body()).decode("utf-8", "replace"))
+        code = (form.get("code") or [""])[0]
+        try:
+            token, record = await deps.device_service.redeem_exchange_code(code)
+        except AppAuthError as exc:
+            return _no_store(HTMLResponse(_exchange_failed_page(str(exc)), status_code=400))
+        return _signed_in_redirect(request, token, record)
+
+
+DESKTOP_USER_AGENT_MARKER = "AutomailicDesktop/"
+
+
+def _is_desktop_window(request: Request) -> bool:
+    return DESKTOP_USER_AGENT_MARKER in (request.headers.get("user-agent") or "")
+
+
+def _no_store(response: Response) -> Response:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+_PAGE_HEAD = (
+    "<!doctype html><html lang=en><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+)
+_PAGE_BODY = (
+    "<body style='font-family:system-ui;background:#0d1218;color:#e6edf3;"
+    "display:grid;place-items:center;min-height:100vh;margin:0;padding:24px'>"
+)
+
+
+def _exchange_confirm_page(code: str, email: str) -> str:
+    return (
+        _PAGE_HEAD
+        + "<title>Sign in to Automailic?</title>"
+        + _PAGE_BODY
+        + "<main style='max-width:28rem'><h1 style='font-size:1.25rem'>Sign in to Automailic?</h1>"
+        + f"<p>This browser will be signed in as <strong>{html.escape(email)}</strong>.</p>"
+        + "<p>Only continue if you opened this link yourself from the Automailic desktop app. "
+        + "If someone sent it to you, close this page.</p>"
+        + "<form method=post action='/auth/device-exchange'>"
+        + f"<input type=hidden name=code value='{html.escape(code, quote=True)}'>"
+        + "<button type=submit style='font:inherit;padding:8px 14px;border-radius:6px'>"
+        + f"Continue as {html.escape(email)}</button></form></main></body></html>"
+    )
+
 
 def _exchange_failed_page(reason: str) -> str:
     message = html.escape(reason[:1].upper() + reason[1:])
     return (
-        "<!doctype html><html lang=en><meta charset=utf-8>"
-        "<meta name=viewport content='width=device-width,initial-scale=1'>"
-        "<title>Sign-in link didn't work</title>"
-        "<body style='font-family:system-ui;background:#0d1218;color:#e6edf3;"
-        "display:grid;place-items:center;min-height:100vh;margin:0;padding:24px'>"
-        "<main style='max-width:28rem'><h1 style='font-size:1.25rem'>Sign-in link didn't work</h1>"
-        f"<p>{message}.</p><p>Go back to the Automailic app and sign in again.</p></main></body></html>"
+        _PAGE_HEAD
+        + "<title>Sign-in link didn't work</title>"
+        + _PAGE_BODY
+        + "<main style='max-width:28rem'><h1 style='font-size:1.25rem'>Sign-in link didn't work</h1>"
+        + f"<p>{message}.</p><p>Go back to the Automailic app and sign in again.</p></main></body></html>"
     )

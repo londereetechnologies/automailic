@@ -244,8 +244,8 @@ class DeviceService:
         await self._persistence.set_config(session.tenant_id, self._exchange_key(code), pending.model_dump(mode="json"))
         return code, expires_at
 
-    async def redeem_exchange_code(self, code: str) -> tuple[str, AppSessionRecord]:
-        """Spend a code: mint a page session on the code's device. Single use, 60 s."""
+    async def _pending_code(self, code: str) -> tuple[str, str, _ExchangeRecord]:
+        """The live pending record for ``code`` (tenant, key, record), or AppAuthError."""
         if not code or "." not in code:
             raise AppAuthError("sign-in link is not valid")
         tenant_id = code.split(".", 1)[0]
@@ -256,10 +256,27 @@ class DeviceService:
             raw = None
         if not raw:
             raise AppAuthError("sign-in link is not valid or was already used")
+        pending = _ExchangeRecord.model_validate(raw)
+        if pending.tenant_id != tenant_id:
+            raise AppAuthError("sign-in link is not valid")
+        return tenant_id, key, pending
+
+    async def describe_exchange_code(self, code: str) -> str:
+        """Who a code would sign in as (for the confirm page), without spending it."""
+        tenant_id, _, pending = await self._pending_code(code)
+        if pending.expires_at <= utc_now():
+            raise AppAuthError("sign-in link has expired")
+        device = await self._load(tenant_id, pending.device_id)
+        if device is None or device.revoked or device.user_id != pending.user_id:
+            raise AppAuthError("this device has been signed out")
+        return (await self._persistence.get_user(tenant_id, pending.user_id)).email
+
+    async def redeem_exchange_code(self, code: str) -> tuple[str, AppSessionRecord]:
+        """Spend a code: mint a page session on the code's device. Single use, 60 s."""
+        tenant_id, key, pending = await self._pending_code(code)
         # Delete first: a second redemption, even a concurrent one, finds nothing.
         await self._persistence.delete_config(tenant_id, key)
-        pending = _ExchangeRecord.model_validate(raw)
-        if pending.tenant_id != tenant_id or pending.expires_at <= utc_now():
+        if pending.expires_at <= utc_now():
             raise AppAuthError("sign-in link has expired")
         device = await self._load(tenant_id, pending.device_id)
         if device is None or device.revoked or device.user_id != pending.user_id:

@@ -72,6 +72,9 @@ def _desktop_sign_in(client: TestClient, **extra) -> tuple[str, dict]:
     return body["token"], body["session"]
 
 
+DESKTOP = {"User-Agent": "Mozilla/5.0 AutomailicDesktop/0.4.0"}
+
+
 def _csrf(client: TestClient) -> dict[str, str]:
     return {"X-CSRF-Token": client.cookies.get("ac_csrf") or ""}
 
@@ -213,7 +216,7 @@ def test_signing_out_on_a_remembered_device_forgets_it(tmp_path) -> None:
     app = _app(runtime)
     with TestClient(app) as shell, TestClient(app) as window, TestClient(app) as other:
         token, _ = _desktop_sign_in(shell)
-        assert window.get(f"/auth/device-exchange?code={_code(shell, token)}", follow_redirects=False).status_code == 303
+        assert window.get(f"/auth/device-exchange?code={_code(shell, token)}", headers=DESKTOP, follow_redirects=False).status_code == 303
         _sign_in(other)
         # Sign out from the desktop window: the shell's keychain token ends with it.
         assert window.post("/api/auth/logout", headers=_csrf(window)).status_code == 200
@@ -252,7 +255,7 @@ def test_exchange_code_signs_the_window_in_once(tmp_path) -> None:
         token, session = _desktop_sign_in(shell)
         code = _code(shell, token)
 
-        response = window.get(f"/auth/device-exchange?code={code}", follow_redirects=False)
+        response = window.get(f"/auth/device-exchange?code={code}", headers=DESKTOP, follow_redirects=False)
         assert response.status_code == 303
         assert response.headers["location"] == "/ui?tenantId=tenant_a"
         assert response.headers["cache-control"] == "no-store"
@@ -265,7 +268,7 @@ def test_exchange_code_signs_the_window_in_once(tmp_path) -> None:
         assert [(d["id"], d["platform"], d["current"]) for d in devices] == [(session["device_id"], "desktop", True)]
 
         # Used twice: refused, and no cookie is set.
-        again = thief.get(f"/auth/device-exchange?code={code}", follow_redirects=False)
+        again = thief.get(f"/auth/device-exchange?code={code}", headers=DESKTOP, follow_redirects=False)
         assert again.status_code == 400
         assert "ac_session" not in again.cookies
         assert thief.get("/api/auth/me").status_code == 401
@@ -279,7 +282,7 @@ def test_expired_exchange_code_is_refused(tmp_path, monkeypatch) -> None:
         token, _ = _desktop_sign_in(shell)
         code = _code(shell, token)
         clock.advance(timedelta(seconds=61))
-        response = window.get(f"/auth/device-exchange?code={code}", follow_redirects=False)
+        response = window.get(f"/auth/device-exchange?code={code}", headers=DESKTOP, follow_redirects=False)
         assert response.status_code == 400
         assert "expired" in response.text
         assert window.get("/api/auth/me").status_code == 401
@@ -290,7 +293,7 @@ def test_exchange_after_revoke_is_refused_and_window_sessions_end(tmp_path) -> N
     app = _app(runtime)
     with TestClient(app) as shell, TestClient(app) as window, TestClient(app) as phone:
         token, session = _desktop_sign_in(shell)
-        assert window.get(f"/auth/device-exchange?code={_code(shell, token)}", follow_redirects=False).status_code == 303
+        assert window.get(f"/auth/device-exchange?code={_code(shell, token)}", headers=DESKTOP, follow_redirects=False).status_code == 303
         pending = _code(shell, token)
 
         _sign_in(phone, remember_device=True, device_platform="pwa")
@@ -299,7 +302,7 @@ def test_exchange_after_revoke_is_refused_and_window_sessions_end(tmp_path) -> N
         # The window, the shell's token and the unspent code all die with the device.
         assert window.get("/api/auth/me").status_code == 401
         assert shell.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
-        assert window.get(f"/auth/device-exchange?code={pending}", follow_redirects=False).status_code == 400
+        assert window.get(f"/auth/device-exchange?code={pending}", headers=DESKTOP, follow_redirects=False).status_code == 400
         assert shell.post("/api/auth/devices/exchange-code", headers={"Authorization": f"Bearer {token}"}).status_code == 401
 
 
@@ -352,8 +355,61 @@ def test_devices_and_codes_do_not_cross_workspaces(tmp_path) -> None:
         # A's code re-labelled for B's workspace finds nothing there.
         code = _code(a_shell, a_token)
         forged = "tenant_b." + code.split(".", 1)[1]
-        assert b_window.get(f"/auth/device-exchange?code={forged}", follow_redirects=False).status_code == 400
+        assert b_window.get(f"/auth/device-exchange?code={forged}", headers=DESKTOP, follow_redirects=False).status_code == 400
         # And the real code still signs in A, in A's workspace.
-        response = b_window.get(f"/auth/device-exchange?code={code}", follow_redirects=False)
+        response = b_window.get(f"/auth/device-exchange?code={code}", headers=DESKTOP, follow_redirects=False)
         assert response.status_code == 303
         assert b_window.get("/api/auth/me").json()["tenant_id"] == "tenant_a"
+
+
+def test_a_browser_must_confirm_who_it_signs_in_as(tmp_path) -> None:
+    """Login CSRF: a code minted by one person and sent as a link to someone else must not
+    silently sign their browser into the sender's account."""
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    app = _app(runtime)
+    with TestClient(app) as shell, TestClient(app) as browser:
+        token, _ = _desktop_sign_in(shell)
+        code = _code(shell, token)
+
+        page = browser.get(f"/auth/device-exchange?code={code}", follow_redirects=False)
+        assert page.status_code == 200
+        assert "ops@example.com" in page.text and "method=post" in page.text
+        assert page.headers["cache-control"] == "no-store"
+        assert "ac_session" not in page.cookies
+        assert browser.get("/api/auth/me").status_code == 401
+
+        # A cross-site page can't submit the confirm form for them.
+        forged = browser.post(
+            "/auth/device-exchange",
+            content=f"code={code}",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example"},
+            follow_redirects=False,
+        )
+        assert forged.status_code == 403
+        assert browser.get("/api/auth/me").status_code == 401
+
+        # Their own click (same origin) does, once.
+        confirmed = browser.post(
+            "/auth/device-exchange",
+            data={"code": code},
+            headers={"Origin": "http://testserver"},
+            follow_redirects=False,
+        )
+        assert confirmed.status_code == 303
+        assert browser.get("/api/auth/me").json()["user_id"] == "user_a"
+        again = browser.post("/auth/device-exchange", data={"code": code}, follow_redirects=False)
+        assert again.status_code == 400
+
+
+def test_the_confirm_page_does_not_spend_or_outlive_the_code(tmp_path, monkeypatch) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    clock = _Clock(monkeypatch)
+    app = _app(runtime)
+    with TestClient(app) as shell, TestClient(app) as browser:
+        token, _ = _desktop_sign_in(shell)
+        code = _code(shell, token)
+        assert browser.get(f"/auth/device-exchange?code={code}").status_code == 200
+        assert browser.get(f"/auth/device-exchange?code={code}").status_code == 200  # only looked at
+        clock.advance(timedelta(seconds=61))
+        assert browser.get(f"/auth/device-exchange?code={code}").status_code == 400
+        assert browser.post("/auth/device-exchange", data={"code": code}, follow_redirects=False).status_code == 400
