@@ -35,6 +35,12 @@ def register(app, deps):
         session = getattr(request.state, "session_record", None)
         return None if session is None else session.user_id
 
+    def _device_id(request: Request) -> str | None:
+        """The remembered device this request comes from (device sessions); None for a plain
+        12 h web session, which leaves the subscription unlinked."""
+        session = getattr(request.state, "session_record", None)
+        return getattr(session, "device_id", None) if session is not None else None
+
     def _origin(request: Request) -> str:
         origin = request.headers.get("origin")
         if origin:
@@ -94,6 +100,7 @@ def register(app, deps):
                 user_id=user_id,
                 label=label,
                 origin=_origin(request),
+                device_id=_device_id(request),
             )
         except WebPushError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

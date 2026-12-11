@@ -309,3 +309,62 @@ def test_subscriptions_are_validated(tmp_path) -> None:
         assert missing.status_code == 400
         unknown = client.post("/api/push/test", headers=H, json={"endpoint": ENDPOINT})
         assert unknown.status_code == 404
+
+
+# --- device sessions ---------------------------------------------------------------------
+
+
+class _Config:
+    """Just the config store calls PushService makes."""
+
+    def __init__(self) -> None:
+        self.values: dict[tuple[str, str], object] = {}
+
+    async def get_config(self, tenant_id, key):
+        return self.values.get((tenant_id, key))
+
+    async def set_config(self, tenant_id, key, value):
+        self.values[(tenant_id, key)] = value
+
+    async def delete_config(self, tenant_id, key):
+        return self.values.pop((tenant_id, key), None) is not None
+
+    async def list_config_keys(self, tenant_id, prefix=""):
+        return sorted(k for t, k in self.values if t == tenant_id and k.startswith(prefix))
+
+
+def _subscribe(service: PushService, endpoint: str, device_id: str | None) -> Subscription:
+    _, p256dh, auth = _device()
+    return asyncio.run(
+        service.subscribe(
+            "tenant_a", endpoint=endpoint, p256dh=p256dh, auth=auth, user_id=None,
+            label="", origin="https://cell.example", device_id=device_id,
+        )
+    )
+
+
+def test_signing_a_device_out_forgets_its_subscriptions() -> None:
+    service = PushService(_Config())
+    _subscribe(service, ENDPOINT + "-phone", "dev-phone")
+    _subscribe(service, ENDPOINT + "-phone-2", "dev-phone")
+    _subscribe(service, ENDPOINT + "-laptop", "dev-laptop")
+    assert asyncio.run(service.remove_for_device("tenant_a", "dev-phone")) == 2
+    assert asyncio.run(service.remove_for_device("tenant_b", "dev-laptop")) == 0  # ids are per tenant
+    assert [s.device_id for s in asyncio.run(service.list("tenant_a"))] == ["dev-laptop"]
+
+
+def test_a_revoked_or_vanished_device_gets_no_pushes() -> None:
+    config = _Config()
+    stub = _PushServiceStub()
+    service = PushService(config, client=httpx.AsyncClient(transport=httpx.MockTransport(stub)))
+    config.values[("tenant_a", "device.dev-live")] = {"revoked": False}
+    config.values[("tenant_a", "device.dev-revoked")] = {"revoked": True}
+    _subscribe(service, ENDPOINT + "-live", "dev-live")
+    _subscribe(service, ENDPOINT + "-revoked", "dev-revoked")
+    _subscribe(service, ENDPOINT + "-vanished", "dev-vanished")  # no device record at all
+    _subscribe(service, ENDPOINT + "-tab", None)  # a plain browser tab: not linked to a device
+
+    assert asyncio.run(service.deliver(_record())) == 2
+    assert sorted(str(r.url).rsplit("-", 1)[1] for r in stub.requests) == ["live", "tab"]
+    # Subscriptions from signed-out devices are cleaned up, not just skipped.
+    assert sorted(s.device_id or "tab" for s in asyncio.run(service.list("tenant_a"))) == ["dev-live", "tab"]

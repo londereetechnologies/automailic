@@ -57,7 +57,7 @@
 | Confidential cells, attested key release | Starting | Confidential cells session |
 | Schema migrations | **Missing.** Schema is `CREATE … IF NOT EXISTS`, `SCHEMA_VERSION = 1`, no upgrade steps | `persistence/sqlite.py` |
 | Long-lived per-device sessions, device list, revoke | **Missing.** Sessions are 12 h, one kind | `auth.py` |
-| Web Push channel | Built (`src/automailic/push/`); device-session link pending | Mobile session, phase 2 |
+| Web Push channel | Built (`src/automailic/push/`); revoke hook lands with the device-sessions merge | Mobile session, phase 2 |
 | Control plane | **Missing** | Unassigned |
 | Signed release image (cosign, SBOM, provenance) | In progress | Customer-hosted session, `release.yml` |
 | Dependency lock for reproducible builds | **Missing** | container-deployment.md §5 |
@@ -325,8 +325,14 @@ twice: once in the system browser and again in the window.
     Without it, the cell's https origin is used. Never use a reserved name such as `.invalid`:
     FCM answers it with a misleading 410, which would delete good subscriptions (found while
     testing against real FCM).
-  - **Still to do:** link subscriptions to device sessions, so revoking a device stops its
-    pushes. Also a per-device detail setting ("a reply is waiting for approval" vs the subject).
+  - **Devices:** a subscription made from a remembered device records its `device_id`; one from
+    a plain 12 h web session stays unlinked. `PushService.remove_for_device(tenant, device_id)`
+    forgets a device's subscriptions, and each send also drops subscriptions whose device record
+    (`device.<id>`) is revoked or gone.
+  - **Still to do:** after the device-sessions branch merges, call `remove_for_device` at the end
+    of `DeviceService.revoke` (both device revoke and logout go through it). Then a device whose
+    sessions merely expire (30 days idle, 90-day cap) needs the same check at send time. Also a
+    per-device detail setting ("a reply is waiting for approval" vs the subject).
     Today the body is the alert's one-line reason. The alert store is in memory, so after a
     restart a re-raised approval pushes once more.
 - **Desktop app:** native notifications from the open event stream, through the same `notify()`
@@ -486,7 +492,7 @@ specific to one cloud.
 
 - [ ] Device sessions with a device list and revoke (§4.4).
 - [x] Web Push from the cell, wired into alerts through `notify()`; open the conversation from a
-      notification. (Linking subscriptions to device sessions is still open.)
+      notification. (The revoke hook lands with the device-sessions merge.)
 - [ ] Desktop app signed, notarized, auto-updating, pointing at a cell.
 - [ ] `automailic login` device pairing and the slim CLI package.
 - **Exit:** a customer installs the phone app and the desktop app and connects Claude Code with no

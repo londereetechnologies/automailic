@@ -37,6 +37,8 @@ from automailic.visibility import access_for_user, system_owner_id
 logger = logging.getLogger(__name__)
 
 VAPID_KEY = "push.secret.vapid"
+# Device sessions (automailic/devices.py) keep each remembered device at ``device.<id>``.
+DEVICE_KEY_PREFIX = "device."
 SUBSCRIPTION_PREFIX = "push.secret.subscription."
 PUSH_TTL_SECONDS = 24 * 3600
 SEND_TIMEOUT_SECONDS = 10.0
@@ -163,6 +165,7 @@ class PushService:
         user_id: str | None,
         label: str,
         origin: str,
+        device_id: str | None = None,
     ) -> Subscription:
         check_endpoint(endpoint)
         # Validate the keys now: a bad subscription fails here, not on every later alert.
@@ -181,6 +184,7 @@ class PushService:
             label=label[:80],
             origin=origin,
             created_at=utc_now().isoformat(),
+            device_id=device_id,
         )
         await self._persistence.set_config(tenant_id, SUBSCRIPTION_PREFIX + sub_id, subscription.to_config())
         return subscription
@@ -202,6 +206,23 @@ class PushService:
 
     async def remove(self, tenant_id: str, sub_id: str) -> bool:
         return await self._persistence.delete_config(tenant_id, SUBSCRIPTION_PREFIX + sub_id)
+
+    async def remove_for_device(self, tenant_id: str, device_id: str) -> int:
+        """Forget every subscription made from one device: called when the device signs out or
+        is revoked (DeviceService.revoke). Returns how many were removed."""
+        removed = 0
+        for subscription in await self.list(tenant_id):
+            if subscription.device_id == device_id and await self.remove(tenant_id, subscription.id):
+                removed += 1
+        return removed
+
+    async def _device_signed_out(self, subscription: Subscription) -> bool:
+        """True when the subscription's device was revoked or no longer exists. That catches a
+        sign-out that happened while the revoke hook wasn't wired, or failed."""
+        if not subscription.device_id:
+            return False  # a plain browser tab (12 h web session): not linked to a device
+        record = await self._persistence.get_config(subscription.tenant_id, DEVICE_KEY_PREFIX + subscription.device_id)
+        return not isinstance(record, dict) or bool(record.get("revoked"))
 
     # --- sending ---------------------------------------------------------------------------
 
@@ -295,6 +316,9 @@ class PushService:
         sent = 0
         for subscription in await self.list(record.tenant_id):
             try:
+                if await self._device_signed_out(subscription):
+                    await self.remove(subscription.tenant_id, subscription.id)
+                    continue
                 if not await self._can_see(subscription, record):
                     continue
             except Exception:  # noqa: BLE001 — one bad subscription must not stop the rest
