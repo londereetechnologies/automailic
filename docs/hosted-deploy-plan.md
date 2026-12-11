@@ -120,7 +120,7 @@ module supplies them under those names.
 | Logs and metrics | OpenTelemetry Collector with the allowlist (§4.9) | Azure Monitor | Cloud Logging | CloudWatch | any backend |
 | Control-plane database | Postgres connection string | Azure Database for PostgreSQL | Cloud SQL | RDS | any |
 | Cell root key | A KMS key the provider generates, unwrapped by the cell through a `KeyProvider` (one per cloud). Phase 1: the cell's workload identity may unwrap. Phase 4: only an attested cell may. | Managed HSM (exportable key with a release policy) | Cloud KMS | KMS | `AUTOMAILIC_MASTER_KEY` from the environment |
-| Confidential runtime (phase 4) | **One confidential VM per pod**, with exec and log reads disabled by a measured policy. Node-level confidential VMs are not enough, because the cluster admin can still exec into the pod. | AKS Confidential Containers (Kata/CoCo); ACI confidential containers as the fallback | Confidential Space, one VM per cell (Confidential GKE Nodes are node-level only) | Nitro Enclaves | not offered |
+| Confidential runtime (phase 4) | **One confidential VM per pod**, with exec and log reads disabled by a measured policy. Node-level confidential VMs are not enough, because the cluster admin can still exec into the pod. | AKS Confidential Containers (Kata/CoCo); ACI confidential containers as the fallback | Confidential Space, one VM per cell (Confidential GKE Nodes are node-level only) | Nitro Enclaves: no disk and no network, so the whole app runs behind vsock proxies. A much bigger port than the other two, which run an ordinary container. | not offered |
 
 Rules that keep it portable:
 
@@ -130,6 +130,13 @@ Rules that keep it portable:
     interface that already exists (`security/keyprovider.py`).
   - Phase 4 changes only the key's release policy, not the code path.
   - It fails closed and never falls back to another key source.
+  - Phase 4 uses the attested interface in `security/key_release.py` (Confidential cells
+    session). Each cloud registers a backend and is selected with `AUTOMAILIC_KEY_PROVIDER`:
+    - `azure-skr` (Secure Key Release) is the first backend.
+    - GCP and AWS keep a KMS-wrapped root on the cell's volume and decrypt it under
+      attestation: GCP through Workload Identity Federation and Cloud KMS, AWS through KMS
+      `CiphertextForRecipient`.
+    - All three fit the same `release_root_key(evidence)` call.
 - **Phase 4 may move cells off Kubernetes on some clouds** (GCP Confidential Space, AWS Nitro).
   The platform module contract includes the confidential runtime, and the cell image stays the
   same.
@@ -456,7 +463,8 @@ specific to one cloud.
      may prefer it.
    - **GCP:** Confidential Space is the shortest path to phase 4, and Gmail push already needs a
      Google project.
-   - **AWS:** the widest choice of regions and services.
+   - **AWS:** the widest choice of regions and services. But sealed servers there (Nitro
+     Enclaves) have no disk or network, so phase 4 on AWS is a large port.
    - We could also start on a plain VM anywhere and decide at phase 1.
 2. **Domains.** One for the control plane and one for cells (e.g. `automailic.com` and
    `automailic.app`).
