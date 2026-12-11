@@ -51,7 +51,7 @@
 | Installable phone app (PWA), offline page, shared `notify()` hook | Built | `mobile-app-exploration` branch |
 | Desktop shell (Tauri), MCP sign-in in system browser | In progress | Local app desktop conversion session |
 | Claude Code bridge: MCP server, plugin, delegated tasks | Built (stdio; talks to a server URL) | `docs/claude-code-bridge.md` |
-| Device-code pairing for remote CLI | In progress | CLI client for remote service access session |
+| Device-code pairing for remote CLI, `/device` approval page, self sign-out | Built, not committed yet | `claude/cli-remote-service-access-7d4de0` |
 | Mail caught up after downtime from per-mailbox cursors | In progress | Mail processing during server downtime session |
 | Customer-hosted (BYOC) packaging | Starting | Customer-hosted offering session |
 | Confidential cells, attested key release | Starting | Confidential cells session |
@@ -290,6 +290,9 @@ The containerized session has nothing else in flight there.
   `last_seen_at`, `token_hint` and `status`. They are revoked with
   `POST /api/bridge/apps/{id}/revoke`, which kills the token at once.
 - Both routes need the cookie session. An app token can't list or revoke tokens.
+- One exception: a token can sign itself out with `POST /api/bridge/whoami/revoke`.
+  `automailic remote logout` uses it, and the desktop and native apps should use the same
+  pattern for their own sign-out.
 
 ### 4.5 Notifications
 
