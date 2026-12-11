@@ -368,3 +368,21 @@ def test_a_revoked_or_vanished_device_gets_no_pushes() -> None:
     assert sorted(str(r.url).rsplit("-", 1)[1] for r in stub.requests) == ["live", "tab"]
     # Subscriptions from signed-out devices are cleaned up, not just skipped.
     assert sorted(s.device_id or "tab" for s in asyncio.run(service.list("tenant_a"))) == ["dev-live", "tab"]
+
+
+def test_the_device_check_can_come_from_device_sessions() -> None:
+    # After the device-sessions merge this is DeviceService.is_live (expired sessions included).
+    calls: list[str] = []
+
+    async def is_live(tenant_id: str, device_id: str) -> bool:
+        calls.append(device_id)
+        return device_id != "dev-expired"
+
+    stub = _PushServiceStub()
+    service = PushService(_Config(), client=httpx.AsyncClient(transport=httpx.MockTransport(stub)), device_is_live=is_live)
+    _subscribe(service, ENDPOINT + "-a", "dev-live")
+    _subscribe(service, ENDPOINT + "-b", "dev-live")
+    _subscribe(service, ENDPOINT + "-c", "dev-expired")
+
+    assert asyncio.run(service.deliver(_record())) == 2
+    assert sorted(calls) == ["dev-expired", "dev-live"]  # asked once per device per send

@@ -127,8 +127,19 @@ def is_pushable(record: AlertRecord, now: datetime | None = None) -> bool:
 
 
 class PushService:
-    def __init__(self, persistence, *, contact: str | None = None, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        persistence,
+        *,
+        contact: str | None = None,
+        client: httpx.AsyncClient | None = None,
+        device_is_live=None,
+    ) -> None:
         self._persistence = persistence
+        # ``async (tenant_id, device_id) -> bool``. With device sessions merged, pass
+        # ``DeviceService.is_live``, which also catches devices whose sessions merely expired.
+        # Until then: the device record exists and isn't revoked.
+        self._device_is_live = device_is_live or self._device_record_live
         self._contact = contact
         self._client = client
         self._keys: dict[str, VapidKey] = {}
@@ -216,13 +227,19 @@ class PushService:
                 removed += 1
         return removed
 
-    async def _device_signed_out(self, subscription: Subscription) -> bool:
-        """True when the subscription's device was revoked or no longer exists. That catches a
-        sign-out that happened while the revoke hook wasn't wired, or failed."""
+    async def _device_record_live(self, tenant_id: str, device_id: str) -> bool:
+        record = await self._persistence.get_config(tenant_id, DEVICE_KEY_PREFIX + device_id)
+        return isinstance(record, dict) and not record.get("revoked")
+
+    async def _device_signed_out(self, subscription: Subscription, cache: dict[str, bool]) -> bool:
+        """True when the subscription's device is no longer signed in. That catches a sign-out
+        the revoke hook missed, and a device whose sessions expired. ``cache`` holds one answer
+        per device for the length of one send."""
         if not subscription.device_id:
             return False  # a plain browser tab (12 h web session): not linked to a device
-        record = await self._persistence.get_config(subscription.tenant_id, DEVICE_KEY_PREFIX + subscription.device_id)
-        return not isinstance(record, dict) or bool(record.get("revoked"))
+        if subscription.device_id not in cache:
+            cache[subscription.device_id] = await self._device_is_live(subscription.tenant_id, subscription.device_id)
+        return not cache[subscription.device_id]
 
     # --- sending ---------------------------------------------------------------------------
 
@@ -314,9 +331,10 @@ class PushService:
         urgency = "high" if record.severity.value == "critical" else "normal"
         topic = topic_for(f"{record.tenant_id}:{payload['tag']}")
         sent = 0
+        live: dict[str, bool] = {}
         for subscription in await self.list(record.tenant_id):
             try:
-                if await self._device_signed_out(subscription):
+                if await self._device_signed_out(subscription, live):
                     await self.remove(subscription.tenant_id, subscription.id)
                     continue
                 if not await self._can_see(subscription, record):

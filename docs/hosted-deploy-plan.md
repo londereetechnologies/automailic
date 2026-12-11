@@ -329,9 +329,11 @@ twice: once in the system browser and again in the window.
     a plain 12 h web session stays unlinked. `PushService.remove_for_device(tenant, device_id)`
     forgets a device's subscriptions, and each send also drops subscriptions whose device record
     (`device.<id>`) is revoked or gone.
-  - **Still to do:** after the device-sessions branch merges, call `remove_for_device` at the end
-    of `DeviceService.revoke` (both device revoke and logout go through it). Then a device whose
-    sessions merely expire (30 days idle, 90-day cap) needs the same check at send time. Also a
+  - **Still to do, at the device-sessions merge** (two lines in `api/app.py`): pass an `on_revoke`
+    callback that calls `remove_for_device` when `DeviceService` is built (device revoke and
+    logout both go through `DeviceService.revoke`). Pass `device_is_live=DeviceService.is_live`
+    to `PushService`, so a device whose sessions merely expired (30 days idle, 90-day cap) stops
+    getting pushes too. Also a
     per-device detail setting ("a reply is waiting for approval" vs the subject).
     Today the body is the alert's one-line reason. The alert store is in memory, so after a
     restart a re-raised approval pushes once more.
