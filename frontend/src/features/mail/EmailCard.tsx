@@ -5,6 +5,7 @@ import { DraftEditor, type AiEdit, type DraftInitial, type DraftSubmit } from "@
 import { DraftSurface } from "@/features/compose/DraftSurface";
 import { useIsMobile } from "@/lib/useIsMobile";
 import { useViewTransition } from "@/lib/useViewTransition";
+import { HeadersModal } from "@/features/mail/HeadersModal";
 import { MessageModal } from "@/features/mail/MessageModal";
 import { SenderAvatar } from "@/features/mail/StatusDot";
 import { SkeletonList } from "@/components/Skeleton";
@@ -54,6 +55,13 @@ function attachmentUrl(
   return `/api/mail/${encodeURIComponent(mailboxId)}/messages/${encodeURIComponent(providerId)}/attachments/${encodeURIComponent(attId)}?${params.toString()}`;
 }
 
+// Reply-all is worth offering only when the original went to more than one person. When
+// the stored record doesn't carry its recipient lists, offer it and let the server decide.
+function hasOtherRecipients(message: ThreadMessage): boolean {
+  if (message.to === undefined && message.cc === undefined) return true;
+  return (message.to?.length ?? 0) + (message.cc?.length ?? 0) > 1;
+}
+
 // Compact recipient + body summaries for the collapsed draft chip (T07.F3).
 function draftRecipients(d: DraftState): string {
   if (!d.to.length) return "";
@@ -100,7 +108,11 @@ export function EmailCard({
   const [loading, setLoading] = useState(false);
   const bodySlow = useSlowAfter(loading);
   const [error, setError] = useState<string | null>(null);
-  const [mode, setMode] = useState<"reply" | "forward" | null>(null);
+  const [mode, setMode] = useState<"reply" | "reply-all" | "forward" | null>(null);
+  // Reply-all prefill (To = Reply-To/From, Cc = the other recipients, never this user),
+  // computed server-side by the same rule the agent's email.reply uses.
+  const [replyAllInitial, setReplyAllInitial] = useState<DraftInitial | null>(null);
+  const [showHeaders, setShowHeaders] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
@@ -173,6 +185,27 @@ export function EmailCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, providerId]);
 
+  async function fetchReplyAllRecipients(): Promise<{ to: string[]; cc: string[] }> {
+    return apiRequest<{ to: string[]; cc: string[] }>(
+      `/api/mail/${encodeURIComponent(mailboxId)}/messages/${encodeURIComponent(providerId ?? "")}/reply-recipients?all=true`,
+      { tenantId },
+    );
+  }
+
+  // Immediate-send path (no draft persistence): resolve the reply-all recipients, then
+  // open the inline editor prefilled with them.
+  async function openReplyAll() {
+    if (!providerId) return;
+    setSendError(null);
+    try {
+      const { to, cc } = await fetchReplyAllRecipients();
+      setReplyAllInitial({ ...replyInitial, to, cc });
+      setMode("reply-all");
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Couldn't load the recipients.");
+    }
+  }
+
   async function handleSend(draft: DraftSubmit) {
     if (!providerId || sending) return;
     setSending(true);
@@ -209,13 +242,24 @@ export function EmailCard({
 
   // Start a new reply/forward draft (persisted natively). The created draft streams
   // back via events and the effect above makes it active.
-  async function startDraft(kind: "reply" | "forward") {
+  async function startDraft(kind: "reply" | "reply-all" | "forward") {
     if (!providerId || !draftHandlers || creatingDraft) return;
     setCreatingDraft(true);
     setSendError(null);
+    let to: string[] = kind === "reply" && message.from_address ? [message.from_address] : [];
+    let cc: string[] = [];
+    if (kind === "reply-all") {
+      try {
+        ({ to, cc } = await fetchReplyAllRecipients());
+      } catch (err) {
+        setSendError(err instanceof Error ? err.message : "Couldn't load the recipients.");
+        setCreatingDraft(false);
+        return;
+      }
+    }
     const initial: DraftSubmit = {
-      to: kind === "reply" && message.from_address ? [message.from_address] : [],
-      cc: [],
+      to,
+      cc,
       bcc: [],
       subject: "", // server derives Re:/Fwd: from the original
       bodyHtml: "",
@@ -223,7 +267,8 @@ export function EmailCard({
       attachments: [],
     };
     try {
-      const draftId = await draftHandlers.onCreateDraft(providerId, kind, initial);
+      // A reply-all is a reply draft (same threading) that starts with the wider To/Cc.
+      const draftId = await draftHandlers.onCreateDraft(providerId, kind === "forward" ? "forward" : "reply", initial);
       if (draftId) {
         setActiveDraftId(draftId);
         setEditing(true); // open the editor (full-screen surface on mobile) right away
@@ -266,6 +311,7 @@ export function EmailCard({
     to: message.from_address ? [message.from_address] : [],
     subject: subject ? (subject.toLowerCase().startsWith("re:") ? subject : `Re: ${subject}`) : "",
   };
+  const replyAllOffered = hasOtherRecipients(message);
   const forwardInitial: DraftInitial = {
     subject: subject ? (subject.toLowerCase().startsWith("fwd:") ? subject : `Fwd: ${subject}`) : "",
   };
@@ -279,6 +325,7 @@ export function EmailCard({
         activeId={activeDraft.draftId}
         onSelect={setActiveDraftId}
         onNewReply={() => void startDraft("reply")}
+        onNewReplyAll={replyAllOffered ? () => void startDraft("reply-all") : undefined}
         onNewForward={() => void startDraft("forward")}
       />
       <DraftEditor
@@ -362,6 +409,15 @@ export function EmailCard({
                 ) : null}
                 <span aria-hidden="true">⤢</span>
               </button>
+              {providerId ? (
+                <button
+                  type="button"
+                  onClick={() => setShowHeaders(true)}
+                  className="ml-2 mt-2 inline-flex items-center rounded-lg px-2 py-1.5 text-xs font-medium text-stone-500 hover:bg-stone-50 hover:text-stone-700"
+                >
+                  View headers
+                </button>
+              ) : null}
             </>
           ) : (
             // No provider id to fetch the full body — show the stored representation.
@@ -413,6 +469,15 @@ export function EmailCard({
                 >
                   Reply
                 </button>
+                {replyAllOffered ? (
+                  <button
+                    type="button"
+                    onClick={() => void startDraft("reply-all")}
+                    className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50"
+                  >
+                    Reply all
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => void startDraft("forward")}
@@ -427,7 +492,7 @@ export function EmailCard({
             <div className="mt-3 overflow-hidden rounded-lg border border-stone-200 bg-stone-50/40">
               <DraftEditor
                 key={mode}
-                initial={mode === "forward" ? forwardInitial : replyInitial}
+                initial={mode === "forward" ? forwardInitial : mode === "reply-all" && replyAllInitial ? replyAllInitial : replyInitial}
                 sendLabel={mode === "forward" ? "Forward" : "Send reply"}
                 mailboxId={mailboxId}
                 tenantId={tenantId}
@@ -439,7 +504,7 @@ export function EmailCard({
               />
             </div>
           ) : (
-            <div className="mt-3 flex gap-2">
+            <div className="mt-3 flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => setMode("reply")}
@@ -447,6 +512,15 @@ export function EmailCard({
               >
                 Reply
               </button>
+              {replyAllOffered ? (
+                <button
+                  type="button"
+                  onClick={() => void openReplyAll()}
+                  className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50"
+                >
+                  Reply all
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => setMode("forward")}
@@ -454,6 +528,7 @@ export function EmailCard({
               >
                 Forward
               </button>
+              {sendError ? <span className="text-xs text-red-500">{sendError}</span> : null}
             </div>
           )}
           {showFullBody && body ? (
@@ -466,6 +541,15 @@ export function EmailCard({
                 providerId ? attachmentUrl(mailboxId, providerId, id, tenantId, download) : "#"
               }
               onClose={() => setShowFullBody(false)}
+            />
+          ) : null}
+          {showHeaders && providerId ? (
+            <HeadersModal
+              mailboxId={mailboxId}
+              tenantId={tenantId}
+              providerMessageId={providerId}
+              subject={message.subject}
+              onClose={() => setShowHeaders(false)}
             />
           ) : null}
         </div>
@@ -495,12 +579,14 @@ function DraftToggleBar({
   activeId,
   onSelect,
   onNewReply,
+  onNewReplyAll,
   onNewForward,
 }: {
   drafts: DraftState[];
   activeId: string;
   onSelect: (id: string) => void;
   onNewReply: () => void;
+  onNewReplyAll?: () => void;
   onNewForward: () => void;
 }) {
   const index = Math.max(0, drafts.findIndex((d) => d.draftId === activeId));
@@ -548,6 +634,11 @@ function DraftToggleBar({
         <button type="button" onClick={onNewReply} className="hover:text-stone-700">
           + Reply
         </button>
+        {onNewReplyAll ? (
+          <button type="button" onClick={onNewReplyAll} className="hover:text-stone-700">
+            + Reply all
+          </button>
+        ) : null}
         <button type="button" onClick={onNewForward} className="hover:text-stone-700">
           + Forward
         </button>

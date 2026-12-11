@@ -21,6 +21,7 @@ from automailic.persistence.base import PersistenceNotFoundError  # Domain 14 â€
 from automailic.api.models import ConfirmConnectionRequest, MailFlagsRequest, MailForwardRequest, MailMoveRequest, MailReplyRequest, MailSendRequest, SsoCallbackRequest
 from automailic.domain import AutomationMode, ConversationRecord, ConversationState
 from automailic.email import AuthorizationError, MessageListItem, OutboundMessage
+from automailic.email_tools.recipients import reply_recipients
 from automailic.events import ConversationCreatedPayload, EmailArchivedPayload, EmailDeletedPayload, EmailFlaggedPayload, EmailForwardedPayload, EmailMovedPayload, EmailSentPayload, EventSource, EventType, create_event, generate_event_id
 from fastapi import HTTPException, Header, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
@@ -1001,6 +1002,28 @@ def register(app, deps):
             "provider_message_id": provider_message_id,
             "headers":await driver.get_message_headers(mailbox_id, provider_message_id),
         }
+
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/reply-recipients")
+    async def get_mail_reply_recipients(
+        mailbox_id: str,
+        provider_message_id: str,
+        request: Request,
+        reply_all: bool = Query(default=False, alias="all"),
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """The To/Cc a reply (``all=true``: reply-all) to this message would prefill â€” the
+        same rule the agent's ``email.reply`` uses. The mailbox owner's own connected
+        addresses are left out."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        mailbox = await deps.async_persistence.get_mailbox(resolved_tenant_id, mailbox_id)
+        driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        headers = await driver.get_message_headers(mailbox_id, provider_message_id)
+        own = {mailbox.address}
+        if mailbox.user_id:
+            own.update(m.address for m in await deps.async_persistence.list_mailboxes(resolved_tenant_id, mailbox.user_id))
+        recipients = reply_recipients(headers, own, reply_all=reply_all)
+        return {"to": recipients.to, "cc": recipients.cc}
 
     @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/conversation")
     async def get_mail_message_conversation(
