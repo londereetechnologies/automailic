@@ -116,7 +116,14 @@ def test_supervisor_ingests_local_mail_within_seconds(workspace) -> None:
             live = deliver_local_message(root, AGENCY, _quote_request(attachments=[("brief.pdf", PDF)]))
 
             async def ingested():
-                return len(await _mail_conversations(runtime)) == 2
+                # Done when its received event is in, not just its conversation: the
+                # conversation row is written first, before the message and attachments.
+                fresh = [c for c in await _mail_conversations(runtime) if c.subject != "An older enquiry"]
+                return len(fresh) == 1 and bool(
+                    await runtime.conversation_manager.get_events(
+                        TENANT, fresh[0].id, type_filter=[EventType.EMAIL_RECEIVED]
+                    )
+                )
 
             assert await _wait_for(ingested, timeout=8.0)
             assert time.monotonic() - started < 5.0
