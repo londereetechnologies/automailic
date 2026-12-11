@@ -29,6 +29,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from automailic.persistence.connect import connect_sqlite
 from automailic.drivers.common import parse_from_header
 
 logger = logging.getLogger(__name__)
@@ -449,8 +450,7 @@ class MailCatalog:
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._path = str(path)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self._path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._conn = connect_sqlite(self._path)
         self._conn.create_function("subject_pattern", 1, subject_pattern, deterministic=True)
         with self._lock, self._conn:
             if self._path != ":memory:":

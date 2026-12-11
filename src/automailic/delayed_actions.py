@@ -28,6 +28,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from automailic.persistence.connect import connect_sqlite
+
 logger = logging.getLogger(__name__)
 
 _SCHEMA = """
@@ -74,8 +76,7 @@ class DelayedActionStore:
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._path = str(path)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self._path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._conn = connect_sqlite(self._path)
         with self._lock, self._conn:
             if self._path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")

@@ -15,6 +15,12 @@ from automailic.security.keyprovider import (
     KeyProviderRotationError,
     resolve_key_provider,
 )
+from automailic.security.key_release import (
+    KeyReleaseConfigError,
+    KeyReleaseError,
+    RemoteKeyReleaseProvider,
+    register_key_release_backend,
+)
 from automailic.security.vault import SecretVault, is_envelope
 
 __all__ = [
@@ -26,8 +32,12 @@ __all__ = [
     "KeychainKeyProvider",
     "KeyProvider",
     "KeyProviderRotationError",
+    "KeyReleaseConfigError",
+    "KeyReleaseError",
+    "RemoteKeyReleaseProvider",
     "SecretVault",
     "is_envelope",
+    "register_key_release_backend",
     "is_secret_key",
     "resolve_key_provider",
     "secret_env_value",

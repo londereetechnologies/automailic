@@ -1581,6 +1581,12 @@ def create_app(
 
     register_connections(app, deps)
     # --- end connections ---
+    # --- platform --- hosted cells: operator confinement, /api/platform/*, /api/attestation
+    # (docs/hosted-zero-operator-access.md §10)
+    from automailic.api.routes.platform import register as register_platform
+
+    register_platform(app, deps)
+    # --- end platform ---
 
     # T14.C1 — audit export endpoint (additive; reads the process-level writer)
     @app.get("/api/audit")

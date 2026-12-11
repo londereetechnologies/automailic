@@ -64,6 +64,11 @@ dev = [
 ocr = [
     "pytesseract>=0.3,<1",
 ]
+# Hosted confidential cells: whole-store encryption (AUTOMAILIC_STORE_ENCRYPTION=sqlcipher).
+# Optional; the stdlib sqlite3 path is unchanged without it. docs/hosted-zero-operator-access.md §10.
+cell = [
+    "sqlcipher3-wheels>=0.5.7,<0.6",
+]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
