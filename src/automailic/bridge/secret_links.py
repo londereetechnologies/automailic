@@ -36,10 +36,13 @@ MAX_FORM_BYTES = 16 * 1024
 _KEY_PREFIX = "bridge.secret_link."
 _FIELD_PREFIX = "field__"
 
-#: Headers for every secret-entry page: never cached, never framed, nothing loaded, no referrer.
+#: Headers for every secret-entry page: never cached, never framed, nothing loaded, and the URL
+#: (which carries the one-time nonce) never sent to another site. "same-origin", not
+#: "no-referrer": under no-referrer browsers post the form with ``Origin: null``, which the
+#: host/Origin guard refuses in every mode, so the secret could never be submitted.
 PAGE_HEADERS = {
     "Cache-Control": "no-store",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": (
         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
@@ -150,7 +153,7 @@ def _page(title: str, body: str) -> str:
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<meta name='referrer' content='no-referrer'><title>{html.escape(title)}</title>"
+        f"<meta name='referrer' content='same-origin'><title>{html.escape(title)}</title>"
         f"<style>{_STYLE}</style></head><body><main>{body}</main></body></html>"
     )
 

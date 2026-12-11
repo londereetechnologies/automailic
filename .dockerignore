@@ -16,3 +16,10 @@ extension
 !README.md
 .claude
 claude_code_dump.*
+# Never send secrets or local workspaces to the build context.
+.env
+*.env
+!docker/automailic.env.example
+**/*.key
+**/*.pem
+.automailic*

@@ -99,6 +99,7 @@ from automailic.auth import (
     IdentityVerifier,
     MicrosoftGraphVerifier,
     Principal,
+    TrustedMicrosoftApp,
 )
 from automailic.drivers.rest import HttpxAsyncClient
 from automailic.plugin_api import (
@@ -306,6 +307,7 @@ def create_app(
     settings: ApiSettings | None = None,
     *,
     identity_verifiers: dict[str, IdentityVerifier] | None = None,
+    enforce_issuer_pin: bool | None = None,
 ) -> FastAPI:
     configure_logging()
     resolved_settings = settings or ApiSettings()
@@ -319,14 +321,42 @@ def create_app(
         "microsoft": MicrosoftGraphVerifier(HttpxAsyncClient()),
         "google": GoogleIdentityVerifier(HttpxAsyncClient()),
     }
+    # Microsoft sign-ins are pinned to this workspace's Entra app(s) + directory
+    # (auth.check_microsoft_issuer). Always on with the real verifiers; tests that inject
+    # fake verifiers opt in with enforce_issuer_pin=True.
+    entra_sign_in_app = (
+        TrustedMicrosoftApp(resolved_settings.entra_sign_in_client_id, resolved_settings.entra_sign_in_tenant_id)
+        if resolved_settings.entra_sign_in_client_id
+        else None
+    )
+
+    async def _trusted_microsoft_apps(tenant_id: str) -> list[TrustedMicrosoftApp]:
+        apps = [entra_sign_in_app] if entra_sign_in_app is not None else []
+        for mailbox in await async_persistence.list_mailboxes(tenant_id):
+            if mailbox.provider in {"system", "gmail", "google", "local"} or mailbox.settings.get("system_mailbox"):
+                continue
+            try:
+                descriptor = await runtime.setup_service.sso_descriptor(tenant_id, mailbox.id)
+            except Exception:  # noqa: BLE001 — a half-configured mailbox just isn't a sign-in app
+                logger.debug("auth: no sign-in app for mailbox %s", mailbox.id, exc_info=True)
+                continue
+            if descriptor.get("ready") and descriptor.get("client_id"):
+                apps.append(TrustedMicrosoftApp(str(descriptor["client_id"]), descriptor.get("tenant_id") or None))
+        return apps
+
+    pin_issuer = identity_verifiers is None if enforce_issuer_pin is None else enforce_issuer_pin
+    issuer_resolver = _trusted_microsoft_apps if pin_issuer else None
     plugin_service = PluginApiService(
         async_persistence,
         runtime.conversation_manager,
         async_driver_manager,
         server_version=resolved_settings.version,
         identity_verifiers=resolved_verifiers,
+        trusted_microsoft_apps=issuer_resolver,
     )
-    app_auth_service = AppAuthService(async_persistence, app_session_service, resolved_verifiers)
+    app_auth_service = AppAuthService(
+        async_persistence, app_session_service, resolved_verifiers, trusted_microsoft_apps=issuer_resolver
+    )
 
     # Domain 13 — the process-wide cross-conversation alert store, publishing onto the shared
     # EventBus so the Attention stream is delivered regardless of which conversation is open.
@@ -1170,7 +1200,7 @@ def create_app(
 
     def _set_session_cookie(response: Response, request: Request, token: str, record: AppSessionRecord) -> None:
         max_age = max(0, int((record.expires_at - datetime.now(timezone.utc)).total_seconds()))
-        secure = request.url.scheme == "https"
+        secure = request.url.scheme == "https" or resolved_settings.force_secure_cookies
         response.set_cookie(
             SESSION_COOKIE_NAME,
             token,

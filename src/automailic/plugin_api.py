@@ -127,8 +127,12 @@ class PluginApiService:
         *,
         server_version: str,
         identity_verifiers: dict[str, Any] | None = None,
+        trusted_microsoft_apps: Any | None = None,
     ) -> None:
         self._persistence = persistence
+        # automailic.auth.TrustedAppsResolver: pins Microsoft sign-ins to this workspace's
+        # Entra app + directory (check_microsoft_issuer). None only with injected test verifiers.
+        self._trusted_microsoft_apps = trusted_microsoft_apps
         self._conversation_manager = conversation_manager
         self._driver_manager = driver_manager
         self._server_version = server_version
@@ -204,7 +208,7 @@ class PluginApiService:
         return {"session_token": token, "session": self._session_summary(record)}
 
     async def _verify_external_identity(self, request: PluginSessionCreateRequest, user: Any) -> None:
-        from automailic.auth import AppAuthError  # noqa: PLC0415
+        from automailic.auth import AppAuthError, enforce_identity_issuer  # noqa: PLC0415
 
         if request.auth_method in {PluginAuthMethod.LOCAL_DEV, PluginAuthMethod.CLIENT_SESSION}:
             raise PluginAuthenticationError(
@@ -217,6 +221,7 @@ class PluginApiService:
             )
         try:
             identity = await verifier.verify(request.external_token)
+            await enforce_identity_issuer(self._trusted_microsoft_apps, request.tenant_id, identity)
         except AppAuthError as exc:
             raise PluginAuthenticationError(str(exc)) from exc
         verified = identity.email.strip().lower()
