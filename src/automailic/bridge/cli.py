@@ -9,6 +9,9 @@
   with the app token (``mail:triage``). ``batch`` and ``undo`` only REQUEST: the owner approves
   each in automailic before anything changes.
 * ``automailic mcp-serve`` — the stdio MCP server Claude Code launches.
+* ``automailic remote login|list|use|status|logout`` (and ``automailic login``) — connect to an
+  automailic server that isn't on this machine: a person approves the device in automailic, and
+  the token is saved to a named profile without ever being printed (bridge/device_auth.py).
 
 Registered on the main Typer app by :func:`register_cli` (one additive line in ``automailic.cli``).
 This module must not import ``automailic.cli`` at import time (cli imports it).
@@ -25,7 +28,24 @@ from typing import Any
 
 import typer
 
-from automailic.bridge.client import BridgeClient, BridgeClientError, resolve_client_config
+from automailic.bridge.client import (
+    LOCAL_PROFILE,
+    BridgeClient,
+    BridgeClientError,
+    ProfileError,
+    check_remote_url,
+    current_profile_name,
+    delete_profile,
+    device_login,
+    list_profiles,
+    profile_name_for_url,
+    read_profile,
+    resolve_client_config,
+    self_revoke,
+    set_current_profile,
+    validate_profile_name,
+    write_profile,
+)
 from automailic.bridge.localfiles import LocalFilePolicy, PathPolicyError
 from automailic.bridge.scopes import (
     ALL_SCOPES,
@@ -42,6 +62,12 @@ tasks_app = typer.Typer(help="Delegated tasks, as the registered app.")
 files_app = typer.Typer(help="Conversation files, as the registered app.")
 bridge_app.add_typer(tasks_app, name="tasks")
 bridge_app.add_typer(files_app, name="files")
+remote_app = typer.Typer(
+    help=(
+        "Use an automailic server that isn't on this machine: sign in by device code (a person "
+        "approves it in automailic), keep one named profile per server, switch between them."
+    )
+)
 triage_app = typer.Typer(
     help=(
         "Whole-mailbox triage as the registered app (needs mail:triage): count, select, and REQUEST "
@@ -55,6 +81,8 @@ def register_cli(app: typer.Typer) -> None:
     app.add_typer(apps_app, name="apps")
     app.add_typer(bridge_app, name="bridge")
     app.add_typer(triage_app, name="triage")
+    app.add_typer(remote_app, name="remote")
+    app.command("login", help="Sign in to a remote automailic server (same as `automailic remote login`).")(remote_login)
     app.command("mcp-serve")(mcp_serve)
 
 
@@ -338,7 +366,7 @@ def _client_run(
 
     try:
         return asyncio.run(runner())
-    except (BridgeClientError, PathPolicyError) as exc:
+    except (BridgeClientError, PathPolicyError, ProfileError) as exc:
         if quiet_errors:
             raise typer.Exit(code=0) from exc
         typer.echo(f"error: {getattr(exc, 'message', str(exc))}", err=True)
@@ -1115,3 +1143,223 @@ def triage_apply(
         _echo_json(data)
         return
     _print_request(data)
+
+
+# ---------------------------------------------------------------------------------------------
+# Remote servers (device sign-in + profiles)
+# ---------------------------------------------------------------------------------------------
+
+
+def _default_client_name() -> str:
+    import getpass  # noqa: PLC0415
+    import socket  # noqa: PLC0415
+
+    try:
+        who = getpass.getuser()
+    except Exception:  # noqa: BLE001 - no login name is fine
+        who = ""
+    host = socket.gethostname().split(".")[0] or "this computer"
+    return f"automailic CLI ({who}@{host})" if who else f"automailic CLI ({host})"
+
+
+def _fail(message: str) -> None:
+    typer.echo(f"error: {message}", err=True)
+    raise typer.Exit(code=1)
+
+
+@remote_app.command("login")
+def remote_login(
+    url: str = typer.Argument(..., help="The server, e.g. https://mail.example.com"),
+    profile: str | None = typer.Option(None, "--profile", help="Name to save it under (default: the server's hostname)."),
+    name: str | None = typer.Option(None, "--name", help="How this client is shown to the approver (default: 'automailic CLI (user@host)')."),
+    kind: str = typer.Option("cli", "--kind", help="Client kind shown to the approver: cli, claude_code, …"),
+    scope: list[str] = typer.Option(None, "--scope", help="Ask for exactly these scopes (repeatable). The approver decides."),
+    allow_search: bool = typer.Option(False, "--allow-search", help="Also ask for mail:search."),
+    allow_admin_read: bool = typer.Option(False, "--allow-admin-read", help="Also ask for admin:read."),
+    allow_triage: bool = typer.Option(False, "--allow-triage", help="Also ask for mail:triage."),
+    ca_file: str | None = typer.Option(None, "--ca-file", help="PEM CA bundle for a server with its own (e.g. self-signed) certificate."),
+    use: bool = typer.Option(True, "--use/--no-use", help="Make it the current profile (default)."),
+    wait: int | None = typer.Option(None, "--wait", help="Seconds to wait for approval (default: until the code expires)."),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable result (never includes the token)."),
+) -> None:
+    """Sign in to a remote automailic by device code. A signed-in person opens <server>/device,
+    types the code shown here, and picks what this client may do. The token is saved to an
+    owner-only profile file and is never printed, so it can't end up in an agent's transcript."""
+    try:
+        server = check_remote_url(url)
+        profile_name = validate_profile_name(profile) if profile else profile_name_for_url(server)
+    except (BridgeClientError, ProfileError) as exc:
+        _fail(getattr(exc, "message", str(exc)))
+        return
+    if ca_file:
+        ca_path = Path(ca_file).expanduser().absolute()
+        if not ca_path.is_file():
+            _fail(f"--ca-file {ca_file} doesn't exist")
+        ca_file = str(ca_path)
+    scopes = list(scope) if scope else list(DEFAULT_SCOPES)
+    for flag, extra in (
+        (allow_search, SCOPE_MAIL_SEARCH),
+        (allow_admin_read, SCOPE_ADMIN_READ),
+        (allow_triage, SCOPE_MAIL_TRIAGE),
+    ):
+        if flag and extra not in scopes:
+            scopes.append(extra)
+
+    def show(user_code: str, verification_uri: str, expires_in: int) -> None:
+        # stderr, flushed: an agent running this in the background still sees it at once.
+        typer.echo(
+            f"To connect, a signed-in person opens {verification_uri}\n"
+            f"and types this code: {user_code}\n"
+            f"(expires in {expires_in // 60} minutes; waiting for approval…)",
+            err=True,
+        )
+
+    try:
+        grant = asyncio.run(
+            device_login(
+                server,
+                client_name=name or _default_client_name(),
+                client_kind=kind,
+                scopes=scopes,
+                ca_file=ca_file,
+                on_code=show,
+                max_wait_s=wait,
+            )
+        )
+    except BridgeClientError as exc:
+        _fail(exc.message)
+        return
+    app_info = grant.get("app") or {}
+    path = write_profile(
+        profile_name,
+        {
+            "url": server,
+            "token": grant["access_token"],
+            "ca_file": ca_file,
+            "app_id": app_info.get("id"),
+            "app_name": app_info.get("name"),
+            "scopes": app_info.get("scopes") or str(grant.get("scope") or "").split(),
+            "tenant_id": app_info.get("tenant_id"),
+            "expires_at": grant.get("expires_at"),
+        },
+    )
+    if use:
+        set_current_profile(profile_name)
+    result = {
+        "profile": profile_name,
+        "url": server,
+        "app_id": app_info.get("id"),
+        "scopes": app_info.get("scopes"),
+        "expires_at": grant.get("expires_at"),
+        "saved_to": str(path),
+        "current": use,
+    }
+    if as_json:
+        _echo_json(result)
+        return
+    typer.echo(f"Signed in to {server} as profile '{profile_name}' (app {app_info.get('id')}).")
+    typer.echo(f"Scopes: {', '.join(result['scopes'] or [])}")
+    typer.echo(f"Token saved (owner-only) to {path}; it was not printed.")
+    if use:
+        typer.echo("It is now the current profile: `automailic bridge …`, `triage …` and `mcp-serve` use it.")
+    else:
+        typer.echo(f"Use it with AUTOMAILIC_PROFILE={profile_name} or `automailic remote use {profile_name}`.")
+
+
+@remote_app.command("list")
+def remote_list(as_json: bool = typer.Option(False, "--json", help="Machine-readable output.")) -> None:
+    """Saved remote profiles (tokens are never shown, only their last 4 characters)."""
+    profiles = list_profiles()
+    if as_json:
+        _echo_json({"profiles": profiles, "current": current_profile_name() or LOCAL_PROFILE})
+        return
+    current = current_profile_name()
+    typer.echo(f"{'*' if current is None else ' '} {LOCAL_PROFILE:<24} this machine's automailic (saved local config)")
+    for item in profiles:
+        marker = "*" if item["current"] else " "
+        typer.echo(f"{marker} {item['name']:<24} {item['url']}  app {item.get('app_id') or '?'}  …{item['token_hint']}")
+
+
+@remote_app.command("use")
+def remote_use(profile: str = typer.Argument(..., help=f"A profile name, or '{LOCAL_PROFILE}' for this machine's server.")) -> None:
+    """Switch the current profile (what `bridge`, `triage` and `mcp-serve` connect to)."""
+    try:
+        set_current_profile(profile)
+    except ProfileError as exc:
+        _fail(str(exc))
+    if profile.strip().lower() == LOCAL_PROFILE:
+        typer.echo("Now using this machine's automailic.")
+    else:
+        typer.echo(f"Now using profile '{validate_profile_name(profile)}'.")
+
+
+@remote_app.command("status")
+def remote_status(
+    profile: str | None = typer.Argument(None, help="Profile to check (default: the one in effect)."),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output."),
+) -> None:
+    """Check that a profile's server is reachable and its token still works."""
+    try:
+        config = resolve_client_config(profile=profile)
+    except ProfileError as exc:
+        _fail(str(exc))
+        return
+
+    async def run() -> dict[str, Any]:
+        async with BridgeClient(config) as client:
+            return await client.whoami()
+
+    try:
+        who = asyncio.run(run())
+    except BridgeClientError as exc:
+        _fail(f"{config.url}: {exc.message}")
+        return
+    result = {
+        "profile": config.profile or LOCAL_PROFILE,
+        "url": config.url,
+        "token_source": config.token_source,
+        "app": (who.get("app") or {}).get("name"),
+        "app_id": (who.get("app") or {}).get("id"),
+        "scopes": who.get("scopes"),
+        "expires_at": who.get("expires_at"),
+        "server_version": who.get("server_version"),
+    }
+    if as_json:
+        _echo_json(result)
+        return
+    typer.echo(f"OK: {result['url']} (profile {result['profile']}) as {result['app']} [{result['app_id']}]")
+    typer.echo(f"Scopes: {', '.join(result['scopes'] or [])}; token expires {result['expires_at']}")
+
+
+@remote_app.command("logout")
+def remote_logout(
+    profile: str | None = typer.Argument(None, help="Profile to sign out (default: the current one)."),
+    keep_app: bool = typer.Option(False, "--keep-app", help="Only forget it here; don't revoke it on the server."),
+) -> None:
+    """Sign out: revoke this client's app on the server (the token dies at once) and delete the profile."""
+    name = profile or current_profile_name()
+    if not name:
+        _fail("no remote profile is in use; name one (see `automailic remote list`)")
+        return
+    try:
+        name = validate_profile_name(name)
+        if read_profile(name) is None:
+            raise ProfileError(f"no remote profile named {name!r}")
+        config = resolve_client_config(profile=name)
+    except ProfileError as exc:
+        _fail(str(exc))
+        return
+    if not keep_app:
+        try:
+            asyncio.run(self_revoke(config))
+            typer.echo(f"Revoked this client's app on {config.url}.")
+        except BridgeClientError as exc:
+            if exc.status_code == 401:
+                typer.echo("The server no longer accepts this token (already revoked or expired).")
+            else:
+                _fail(
+                    f"couldn't revoke it on {config.url} ({exc.message}); nothing deleted. "
+                    "Retry, or pass --keep-app and revoke it under connected apps in automailic."
+                )
+    delete_profile(name)
+    typer.echo(f"Deleted profile '{name}'.")
