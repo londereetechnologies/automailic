@@ -107,6 +107,9 @@ class AppRegistration(BaseModel):
     tenant_id: str
     name: str
     kind: AppKind = AppKind.CLAUDE_CODE
+    # What the client said it is when it signed in by device code ("cli", "claude_code",
+    # "mobile"…): a display label only, never an authority. None for apps registered directly.
+    client_kind: str | None = None
     scopes: list[str] = Field(default_factory=list)
     # The user the app acts as (its token inherits this user's tenant + mailboxes).
     created_by: str
@@ -159,6 +162,7 @@ class AppRegistry:
         scopes: list[str] | None = None,
         spawn: SpawnConfig | dict[str, Any] | None = None,
         token_ttl: timedelta = DEFAULT_APP_TOKEN_TTL,
+        client_kind: str | None = None,
     ) -> tuple[AppRegistration, str]:
         """Create a registration and mint its token. Returns ``(app, plaintext_token)``."""
         clean_name = " ".join(str(name or "").split())[:80]
@@ -180,6 +184,7 @@ class AppRegistry:
             scopes=resolved_scopes,
             created_by=created_by,
             spawn=spawn_config,
+            client_kind=(" ".join(str(client_kind).split())[:32] or None) if client_kind else None,
         )
         token = await self._mint_app_token(app, ttl=token_ttl)
         await self._save(app)

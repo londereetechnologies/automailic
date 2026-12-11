@@ -60,6 +60,10 @@ _DEFAULT_PRINCIPAL_CHAT = RateLimitConfig(requests=60, window_seconds=60.0)
 _DEFAULT_PRINCIPAL_AUTH  = RateLimitConfig(requests=10, window_seconds=60.0)
 _DEFAULT_IP_CHAT         = RateLimitConfig(requests=120, window_seconds=60.0)
 _DEFAULT_IP_AUTH         = RateLimitConfig(requests=20, window_seconds=60.0)
+# Device sign-in polling (``/api/auth/device/token``): a waiting CLI polls every few seconds for up
+# to 10 minutes, so it gets its own bucket instead of eating the login bucket. The store itself
+# also answers ``slow_down`` to any one device code polled faster than its interval.
+_DEFAULT_IP_DEVICE_POLL  = RateLimitConfig(requests=60, window_seconds=60.0)
 
 # Hard cap on the incoming request body (bytes).  Keeps a single oversized
 # JSON POST from exhausting memory or tying up the async event loop.
@@ -128,8 +132,17 @@ _AUTH_PREFIXES: tuple[str, ...] = (
 )
 
 
+# The person-facing device approval pages: typing codes is guessing codes, so they count as auth.
+_DEVICE_PAGE_PATHS: frozenset[str] = frozenset({"/device", "/device/decide"})
+_DEVICE_POLL_PATH = "/api/auth/device/token"
+
+
 def _endpoint_group(path: str) -> str | None:
     """Return the rate-limit group for a path, or None if not rate-limited."""
+    if path == _DEVICE_POLL_PATH:
+        return "device_poll"
+    if path in _DEVICE_PAGE_PATHS:
+        return "auth"
     if path.startswith(_CHAT_AGENT_PREFIXES):
         return "chat"
     if path.startswith(_AUTH_PREFIXES):
@@ -171,6 +184,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         ip_chat: RateLimitConfig = _DEFAULT_IP_CHAT,
         ip_auth: RateLimitConfig = _DEFAULT_IP_AUTH,
         max_request_bytes: int = _DEFAULT_MAX_REQUEST_BYTES,
+        ip_device_poll: RateLimitConfig = _DEFAULT_IP_DEVICE_POLL,
     ) -> None:
         super().__init__(app)
         self._principal_stores = {
@@ -180,6 +194,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._ip_stores = {
             "chat": _CounterStore(ip_chat),
             "auth": _CounterStore(ip_auth),
+            "device_poll": _CounterStore(ip_device_poll),
         }
         self._max_bytes = max_request_bytes
 
@@ -215,7 +230,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             ip_key = _client_ip(request)
 
             # Per-principal limit (skip when there is no session — IP covers it).
-            if principal_key is not None:
+            if principal_key is not None and group in self._principal_stores:
                 allowed, retry_after = await self._principal_stores[group].check(principal_key, now)
                 if not allowed:
                     return self._rate_limit_response(retry_after, "rate_limit_exceeded_principal")
@@ -253,6 +268,7 @@ def make_rate_limit_middleware_kwargs(
     ip_chat: RateLimitConfig | None = None,
     ip_auth: RateLimitConfig | None = None,
     max_request_bytes: int | None = None,
+    ip_device_poll: RateLimitConfig | None = None,
 ) -> dict:
     """Build keyword-args for RateLimitMiddleware, substituting defaults."""
     return {
@@ -261,4 +277,5 @@ def make_rate_limit_middleware_kwargs(
         "ip_chat": ip_chat or _DEFAULT_IP_CHAT,
         "ip_auth": ip_auth or _DEFAULT_IP_AUTH,
         "max_request_bytes": max_request_bytes if max_request_bytes is not None else _DEFAULT_MAX_REQUEST_BYTES,
+        "ip_device_poll": ip_device_poll or _DEFAULT_IP_DEVICE_POLL,
     }
