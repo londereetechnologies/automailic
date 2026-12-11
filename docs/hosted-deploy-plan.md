@@ -90,9 +90,13 @@ Each one can be reversed, but the rest of the plan assumes it.
 
 ### 4.1 Cells
 
-- **Image:** the containerized branch's image. Pushed to Azure Container Registry, deployed **by
-  digest**, signed (cosign) with an SBOM. Add a Python lock file (`uv lock` or constraints) first,
-  so two builds of one commit are identical.
+- **Image:** the containerized branch's image, built and signed **once** by the release workflow
+  (`.github/workflows/release.yml`, from the customer-hosted session). It is built from a `v*`
+  tag, signed keyless with cosign, and carries an SBOM and build-provenance record. It's
+  published to GHCR and copied to Azure Container Registry with `cosign copy`, which keeps the
+  signatures. Hosted cells and customer-hosted installs run the same signed image and verify
+  the same signer, and are deployed **by digest**. A Python lock file is still needed for
+  builds to be fully reproducible (containerized session: Dockerfile and `pyproject.toml`).
 - **Per cell:** namespace `cell-<slug>`, StatefulSet (1 replica), 8 GiB Premium SSD disk (grows),
   NetworkPolicy (ingress only from the ingress controller; egress to the internet, but not to
   other cells, the control plane, or the instance metadata endpoint), and a workload identity
@@ -186,8 +190,10 @@ One image serves every cell. One pipeline:
 
 1. CI (as today): tests, type check, frontend build, plus a check that the committed bundle is
    current.
-2. On merge to `main`: build, scan, sign, push to ACR, and record the digest as a **release
-   candidate**.
+2. On a `v*` tag: `release.yml` builds, signs and publishes the image. We copy that digest into
+   ACR with `cosign copy` and record it as the **release candidate**. There is no second signing
+   pipeline: a build from `main` would carry a different signer identity, and customer-hosted
+   verification would reject it.
 3. **Ring 0 (our own cell):** deploy at once and run a smoke test: sign-in, mailbox sync, one rule,
    one agent run, a push notification.
 4. **Ring 1 (early-access customers), after 24 h clean in ring 0. Ring 2 (everyone), after 72 h.**
@@ -262,7 +268,7 @@ Caddy in front, proxy mode, a real host name.
 - [ ] AKS cluster (system plus cell node pool), ACR, ingress plus wildcard certificate, Log Analytics.
 - [ ] Helm chart for one cell, and a `provision-cell` script (namespace, key, DNS, chart, wait
       for ready).
-- [ ] Dependency lock, image signing, deploy by digest.
+- [ ] Dependency lock; copy `release.yml`'s signed image into ACR; deploy by digest and verify the signature.
 - [ ] Migration runner, version negotiation, and the shutdown check (§4.6).
 - [ ] Pin Google sign-in to our client ID.
 - [ ] Ring 0 and ring 1 upgrades, run by a script.
@@ -291,8 +297,10 @@ Caddy in front, proxy mode, a real host name.
 - [ ] Confidential cells: confidential node pool (SEV-SNP), Secure Key Release bound to signed
       image digests, a public release log, TLS passthrough, the whole store encrypted per cell
       (Confidential cells session).
-- [ ] Customer-hosted (BYOC) Helm and Terraform for customers who must run it themselves
-      (Customer-hosted offering session).
+- [ ] Customer-hosted (BYOC): Bicep for one VM in the customer's subscription. It has a managed
+      disk, Key Vault, Caddy for TLS, and a start script that refuses an unsigned image. Built
+      by the Customer-hosted offering session, on `claude/zealous-ellis-ebd179`. A BYOC option
+      on AKS can later reuse the phase 1 cell chart with different values.
 - [ ] Native phone apps and the push relay, if the PWA isn't enough.
 
 ## 6. Who owns what
@@ -301,7 +309,7 @@ Caddy in front, proxy mode, a real host name.
 |---|---|
 | Image, compose, proxy mode, `cli.py`, `auth.py` changes, Azure notes | Containerized deployment and cloud migration |
 | Cells on confidential compute, key release, store encryption | Confidential cells (hosted, no operator access) |
-| BYOC packaging (Helm/Terraform) | Customer-hosted offering (BYOC) |
+| Release workflow (signed image, SBOM, provenance); BYOC Bicep for a VM | Customer-hosted offering (BYOC) |
 | Desktop shell, system-browser sign-in, auto-update | Local app desktop conversion |
 | `automailic login`, device-code pairing, bridge tokens | CLI client for remote service access |
 | PWA, device sessions, Web Push, `notify()`, this plan | Mobile app exploration |
