@@ -1,0 +1,56 @@
+# Automailic on the customer's VM: the app, and Caddy in front of it for HTTPS (automatic
+# Let's Encrypt certificate for AUTOMAILIC_HOSTNAME). start.sh supplies the three variables
+# below and the env file; both images are pinned by digest and the app image is
+# signature-checked before this file is used.
+name: automailic
+
+services:
+  automailic:
+    image: ${AUTOMAILIC_IMAGE:?}
+    env_file: /run/automailic/automailic.env
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /srv/automailic/data:/data
+    networks:
+      edge:
+        ipv4_address: 172.31.255.3
+    # Logs stay on this VM (Docker's local driver, rotated). Nothing is shipped anywhere.
+    logging:
+      driver: local
+
+  caddy:
+    image: ${CADDY_IMAGE:?}
+    command: ["caddy", "reverse-proxy", "--from", "${AUTOMAILIC_HOSTNAME:?}", "--to", "automailic:3000"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /config
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /srv/automailic/caddy:/data
+    networks:
+      edge:
+        ipv4_address: 172.31.255.2
+    depends_on:
+      - automailic
+    logging:
+      driver: local
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 172.31.255.0/24
