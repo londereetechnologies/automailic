@@ -119,13 +119,20 @@ module supplies them under those names.
 | DNS | external-dns | Azure DNS | Cloud DNS | Route 53 | any (or Cloudflare everywhere) |
 | Logs and metrics | OpenTelemetry Collector with the allowlist (§4.9) | Azure Monitor | Cloud Logging | CloudWatch | any backend |
 | Control-plane database | Postgres connection string | Azure Database for PostgreSQL | Cloud SQL | RDS | any |
-| Attested key release (phase 4 only) | New `KeyProvider` implementation, one per cloud, behind the existing protocol | Confidential containers + Secure Key Release | Confidential Space + Cloud KMS | Nitro Enclaves + KMS | not offered |
+| Cell root key | A KMS key the provider generates, unwrapped by the cell through a `KeyProvider` (one per cloud). Phase 1: the cell's workload identity may unwrap. Phase 4: only an attested cell may. | Managed HSM (exportable key with a release policy) | Cloud KMS | KMS | `AUTOMAILIC_MASTER_KEY` from the environment |
+| Confidential runtime (phase 4) | **One confidential VM per pod**, with exec and log reads disabled by a measured policy. Node-level confidential VMs are not enough, because the cluster admin can still exec into the pod. | AKS Confidential Containers (Kata/CoCo); ACI confidential containers as the fallback | Confidential Space, one VM per cell (Confidential GKE Nodes are node-level only) | Nitro Enclaves | not offered |
 
 Rules that keep it portable:
 
 - **No cloud SDK in `src/`.** Cloud services reach the app only as environment variables and
-  mounted files. The one planned exception is the phase 4 `KeyProvider`, and it sits behind an
-  interface that already exists (`security/keyprovider.py`).
+  mounted files.
+  - The one exception is the KMS `KeyProvider`, which arrives in phase 1 (see §4.3) behind an
+    interface that already exists (`security/keyprovider.py`).
+  - Phase 4 changes only the key's release policy, not the code path.
+  - It fails closed and never falls back to another key source.
+- **Phase 4 may move cells off Kubernetes on some clouds** (GCP Confidential Space, AWS Nitro).
+  The platform module contract includes the confidential runtime, and the cell image stays the
+  same.
 - **The cell Helm chart names only the neutral building blocks above.** Each cloud has a platform
   module (OpenTofu/Terraform) that creates the cluster and outputs those names. Adding a cloud
   means writing one module, with no change to the chart or the app.
@@ -170,6 +177,10 @@ Rules that keep it portable:
   (decision 5 in §7).
 - **Size (estimate, to measure in phase 1):** 0.25–0.5 vCPU, 512 MiB–1 GiB per cell, so about
   10–15 cells per 4 vCPU / 16 GiB node. Mail volume and RAG indexing decide the real number.
+- **Operate cells without reaching inside them.** Day-2 tasks must not use `kubectl exec`, a
+  debugger, or reads of the pod's files or memory. Phase 4 forbids all three. Diagnose from
+  `/health`, `/ready`, the scrubbed logs and the customer's exported audit log, and fix by
+  restarting or restoring.
 - **Claude Code spawn mode** (the server launching `claude -p` workers) is **off in hosted
   cells** at launch. Queue mode works: the customer's own Claude Code claims tasks over the API.
   Spawn mode comes back later as a separate sandboxed job with the customer's own credential.
@@ -179,9 +190,17 @@ Rules that keep it portable:
 - An ingress controller with a wildcard certificate for `*.<cell-domain>`, routing by host name to
   the cell's service. It is a plain HTTP(S) proxy, so long-lived event streams need
   `proxy-read-timeout` ≥ 1 h and buffering off.
-- WAF and rate limits at the edge, on top of the app's own per-IP and per-principal limits.
-- **Phase 4:** switch to TLS passthrough (route by SNI) with certificates whose private keys exist
-  only in the cell. The client-facing URL doesn't change.
+- **The app's own rate limits are the real ones.** An edge WAF and edge limits are optional
+  extras, and nothing may depend on them. In phase 4 the edge can no longer see requests.
+- **Phase 4: TLS passthrough.** The ingress routes by SNI and never decrypts.
+  - Each cell gets its own ACME certificate, with the private key generated inside the cell
+    (TLS-ALPN-01 works through passthrough). Per-cell origins make this easy.
+  - The wildcard certificate is retired, because whoever holds its key can intercept any cell.
+  - Client IPs reach the app through the PROXY protocol, replacing `X-Forwarded-For` and
+    `AUTOMAILIC_TLS_TERMINATED_BY_PROXY`.
+  - Clients verify the cell's attestation, bound to its TLS public key, using
+    `GET /api/attestation?nonce=…` (Confidential cells session).
+  - The client-facing URL doesn't change.
 
 ### 4.3 Control plane
 
@@ -191,11 +210,20 @@ A small, separate service with its own Postgres. It holds no tenant data.
   identities, not their workspace users.
 - **Cell directory:** `email domain or account → cell URL`. `GET /where?email=…` returns only a
   URL. This is what the desktop app, the CLI and the PWA's "find my server" screen call.
-- **Provisioner:** creates the namespace, the master-key secret in the provider's secret store
-  (freshly generated; the provisioner's role can write secrets but not read them), the DNS
-  record and the StatefulSet, then waits for `/ready`. Destroying a cell takes a final encrypted backup, then
-  deletes the disk and the key.
-- **Release rings:** which image digest each cell runs (§4.6).
+  - Hits and misses get the same response shape and timing, and the same rate limit, so it can't
+    be used to list our customers.
+- **Provisioner:** creates the namespace, the DNS record, the StatefulSet and the cell's **root
+  key**, then waits for `/ready`.
+  - The root key is created inside the provider's KMS or HSM. It is never generated as bytes by
+    our code or written as a secret.
+  - The cell unwraps it at startup through the KMS `KeyProvider`.
+  - In phases 1–3 the cell's workload identity holds the unwrap permission. In phase 4 nothing
+    does: the key's release policy admits only an attested cell, so the change is to the policy
+    alone.
+- **Destroying a cell:** take a final backup encrypted to the customer's recovery passphrase,
+  never to a key we hold. Then delete the disk and schedule the key for deletion.
+- **Release rings:** which image digest each cell runs, and (phase 4) which image/policy hashes
+  the key release policy allows (§4.6).
 - **Later:** the desktop auto-update feed (static, signed), a status page, and the native push
   relay (§4.5).
 
@@ -234,8 +262,9 @@ before editing.
 
 ### 4.5 Notifications
 
-- **Web Push from the cell** (phase 2). Each cell gets its own VAPID key pair (private key in the
-  vault). Devices register their push subscription with the cell. Alerts go straight from the
+- **Web Push from the cell** (phase 2). Each cell gets its own VAPID key pair, with the private
+  key in the cell's own vault. It never goes near the control plane. VAPID only identifies the
+  sender; the payload itself is encrypted end to end. Devices register their push subscription with the cell. Alerts go straight from the
   cell to the browser's push service, encrypted end to end by the Web Push protocol. This covers
   Android, desktop browsers and installed iOS apps (16.4+). The phone's service worker already
   has the `push` and `notificationclick` handlers. A per-device setting controls detail: "a reply
@@ -243,8 +272,11 @@ before editing.
 - **Desktop app:** native notifications from the open event stream, through the same `notify()`
   interface.
 - **Native phone apps (phase 4, only if needed):** APNs/FCM need credentials we hold, so they go
-  through a control-plane relay that forwards **opaque, already-encrypted** payloads. It's the
-  only reason for the control plane to touch the alert path.
+  through a control-plane relay that forwards **opaque, already-encrypted** payloads.
+  - The device generates its own key pair and registers the public key with the cell.
+  - A notification service extension on the device decrypts the payload.
+  - The relay sees only ciphertext. It's the only reason for the control plane to touch the alert
+    path.
 
 ### 4.6 Releases
 
@@ -259,6 +291,10 @@ One image serves every cell. One pipeline:
 3. **Ring 0 (our own cell):** deploy at once and run a smoke test: sign-in, mailbox sync, one rule,
    one agent run, a push notification.
 4. **Ring 1 (early-access customers), after 24 h clean in ring 0. Ring 2 (everyone), after 72 h.**
+   The ring automation has a **key-policy step** before each ring, empty until phase 4. In phase 4
+   it publishes the release to the public log, then adds the image/policy hash to the key release
+   policy. Every policy change is logged publicly too: if we could change the policy quietly,
+   the log would mean nothing.
 5. **Per-cell upgrade:** take a disk snapshot, change the digest, wait for `/ready`, run the smoke
    checks. If they fail, roll back to the previous digest and restore the snapshot. Each upgrade
    is roughly 10–30 s of downtime. Mail that arrives meanwhile waits at the provider and is caught
@@ -293,20 +329,28 @@ One image serves every cell. One pipeline:
 ### 4.8 Data safety
 
 - **Disk snapshots** (`cell-snap`) every day and before every upgrade, kept 14 days, encrypted
-  with the provider's customer-managed disk keys. Note: only secrets are app-encrypted today; mail rows are plaintext in
-  SQLite. Encrypting the whole store per cell is phase 4 work.
+  with the provider's customer-managed disk keys.
+  - Only secrets are app-encrypted today; mail rows are plaintext in SQLite.
+  - Encrypting the whole store per cell is phase 4 work. Snapshots taken in phases 1–3 are
+    deleted at the phase 4 cutover.
 - **Customer-held backups:** the existing recovery-passphrase backup, offered in Settings, which
   we can never open.
-- **Restore rehearsal** each quarter, and before phase 1 opens: restore a cell from a snapshot
-  into a fresh namespace, using the key from `cell-secrets`, and confirm `/ready` and the mail cursors.
+- **Restore rehearsal** each quarter, and before phase 1 opens: **boot a fresh cell from the
+  snapshot and let it unlock itself** through its own `KeyProvider`. Then confirm `/ready` and the
+  mail cursors. Never mount a snapshot on an operator machine with the key; phase 4 rules that
+  out, so the procedure must not depend on it.
 - **Mail-provider pushes:** Graph webhooks go straight to the cell's URL. Gmail push needs a
-  Pub/Sub topic in a Google project we own, pushing to the cell.
+  Pub/Sub topic in a Google project we own, pushing to the cell. That shows us mailbox addresses
+  and history IDs (metadata, not content). It goes in the launch disclosures.
 
 ### 4.9 Observability
 
-- Container logs and metrics go through the OpenTelemetry Collector to the provider's log
-  service (or any backend), with an **allowlist**: status codes,
-  timings, queue depth, watcher lag, error *types*. No subjects, addresses, bodies or prompts.
+- **The cell's stdout is already scrubbed.** The cluster captures stdout from every pod, so the
+  filtering has to happen in the app. The allowlist exporter in `logging_config.py` (being
+  built by the Confidential cells session) emits only status codes, timings, queue depth,
+  watcher lag and error *types*. No subjects, addresses, bodies or prompts. There is one
+  exporter, not a second one at the collector.
+- The OpenTelemetry Collector ships that stream to the provider's log service or any backend.
   The audit log stays in the cell, exportable by the customer.
 - Alerts: cell not ready for over 5 min, mail watcher lag over 15 min, disk over 80 %, certificate
   expiry, a failed upgrade.
@@ -334,8 +378,10 @@ specific to one cloud.
       cluster (system plus cell node pool), a registry, `cell-disk`, `cell-snap`,
       `cell-secrets`, workload identity, ingress, cert-manager, external-dns and the
       OpenTelemetry Collector.
-- [ ] A provider-neutral Helm chart for one cell, and a `provision-cell` script (namespace, key,
-      DNS, chart, wait for ready).
+- [ ] A provider-neutral Helm chart for one cell, and a `provision-cell` script (namespace, KMS
+      root key, DNS, chart, wait for ready).
+- [ ] KMS `KeyProvider` for the first provider: the cell unwraps a KMS-generated root through its
+      workload identity, and fails closed (§4.3).
 - [ ] Run the chart's conformance test on kind in CI.
 - [ ] Strip AWS and GCP credentials from worker processes, and block the metadata range in the
       NetworkPolicy (§4.0).
@@ -367,9 +413,19 @@ specific to one cloud.
 
 ### Phase 4: the stronger promise
 
-- [ ] Confidential cells: confidential nodes (SEV-SNP/TDX), with keys released only to attested,
-      signed image digests, which needs one `KeyProvider` per cloud (§4.0). Also a public release
-      log, TLS passthrough, and the whole store encrypted per cell (Confidential cells session).
+- [ ] Confidential cells (Confidential cells session):
+      - a pod-level confidential runtime (§4.0); check the provider's GA status before committing;
+      - key release bound to the measured policy hash, not just the image digest;
+      - a public release log;
+      - TLS passthrough with per-cell certificates (§4.2);
+      - the whole store encrypted per cell.
+- [ ] **Cutover rotates keys; re-wrapping is not enough.** In phases 1–3 we could have unwrapped
+      any tenant's data key, so each cell, inside its attested runtime:
+      - mints a fresh data key and re-encrypts the store under a new store key;
+      - deletes every phase 1–3 snapshot and the old root key.
+
+      Customers are told that data from before phase 4 was within our reach, and are asked to
+      rotate their mail and model credentials.
 - [ ] Customer-hosted (BYOC): Bicep for one VM in the customer's subscription. It has a managed
       disk, Key Vault, Caddy for TLS, and a start script that refuses an unsigned image. Built
       by the Customer-hosted offering session, on `claude/zealous-ellis-ebd179`. Templates for
@@ -385,7 +441,7 @@ specific to one cloud.
 | Area | Session |
 |---|---|
 | Image, compose, proxy mode, `cli.py`, `auth.py` changes, worker env stripping | Containerized deployment and cloud migration |
-| Cells on confidential compute, key release, store encryption | Confidential cells (hosted, no operator access) |
+| Cells on confidential compute, key release, store encryption, `/api/attestation`, the log allowlist exporter in `logging_config.py` | Confidential cells (hosted, no operator access) |
 | Release workflow (signed image, SBOM, provenance); BYOC Bicep for a VM | Customer-hosted offering (BYOC) |
 | Desktop shell, system-browser sign-in, auto-update | Local app desktop conversion |
 | `automailic login`, device-code pairing, bridge tokens | CLI client for remote service access |
@@ -407,5 +463,8 @@ specific to one cloud.
 3. **The launch claim.** Is "encrypted and isolated" enough to take paying customers, or does
    hosting wait for confidential cells?
 4. **Phase order.** Do phases 1 and 2 run in parallel, or devices first for our own use?
-5. **Model keys.** Do customers bring their own model key, or do we supply one (billed, with a
-   zero-retention provider)?
+5. **Model keys.** Do customers bring their own model key, or do we supply one (billed)?
+   - If we supply it, prompts are processed under our provider account, and some provider
+     consoles show request logs. That is a back door to customer content.
+   - So a platform key needs an organization with zero data retention and request logging
+     turned off. Otherwise customers bring their own key.
