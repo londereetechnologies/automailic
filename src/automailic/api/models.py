@@ -53,6 +53,15 @@ class ApiSettings(ApiModel):
     # Seconds between mail-watch polls (None: the supervisor's 30 s). A live push
     # subscription slows the poll to its safety-net cadence (docs/mail-push.md).
     mail_watch_poll_seconds: float | None = Field(default=None, ge=10)
+    # TLS is terminated by a reverse proxy / cloud ingress that forwards plain HTTP: the
+    # session + CSRF cookies are marked Secure regardless of the hop's scheme, so they never
+    # depend on X-Forwarded-Proto being trusted correctly.
+    force_secure_cookies: bool = False
+    # An Entra app registration operators sign in with, independent of any mailbox (so a
+    # fresh server-mode deployment has a first sign-in path). Sign-in is pinned to this one
+    # directory (tenant) ID and application (client) ID.
+    entra_sign_in_client_id: str | None = None
+    entra_sign_in_tenant_id: str | None = None
 
 class SecureInputProvisionRequest(ApiModel):
     value: str
