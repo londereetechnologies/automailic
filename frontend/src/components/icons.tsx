@@ -210,3 +210,32 @@ export function PersonIcon(props: SVGProps<SVGSVGElement>) {
 export function RefreshIcon(props: SVGProps<SVGSVGElement>) {
   return <Stroke {...props}><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5" /><path d="M20 4v4.5h-4.5" /></Stroke>;
 }
+
+// --- thread actions --- the open thread's toolbar (archive, trash, read, star, move).
+export function ArchiveIcon(props: SVGProps<SVGSVGElement>) {
+  return <Stroke {...props}><rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8" /><path d="M10 12h4" /></Stroke>;
+}
+
+export function TrashIcon(props: SVGProps<SVGSVGElement>) {
+  return <Stroke {...props}><path d="M4 7h16" /><path d="M10 4h4" /><path d="M6 7l1 12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-12" /><path d="M10 11v5M14 11v5" /></Stroke>;
+}
+
+// A closed envelope — mark the thread unread (or, with a dot, read).
+export function EnvelopeIcon(props: SVGProps<SVGSVGElement>) {
+  return <Stroke {...props}><rect x="3" y="5" width="18" height="14" rx="1.5" /><path d="M3.5 6.5L12 13l8.5-6.5" /></Stroke>;
+}
+
+// An opened envelope — mark the thread read.
+export function EnvelopeOpenIcon(props: SVGProps<SVGSVGElement>) {
+  return <Stroke {...props}><path d="M3 10l9-6 9 6v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" /><path d="M3.5 10.5L12 16l8.5-5.5" /></Stroke>;
+}
+
+// A five-point star; pass fill="currentColor" for a starred (flagged) message.
+export function StarIcon(props: SVGProps<SVGSVGElement>) {
+  return <Stroke {...props}><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z" /></Stroke>;
+}
+
+// A folder with an arrow into it — "Move to…".
+export function FolderMoveIcon(props: SVGProps<SVGSVGElement>) {
+  return <Stroke {...props}><path d="M3 7a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" /><path d="M10 13.5h6M13.5 11l2.5 2.5-2.5 2.5" /></Stroke>;
+}
