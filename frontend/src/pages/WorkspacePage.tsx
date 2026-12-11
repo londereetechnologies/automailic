@@ -21,6 +21,7 @@ import { ThreadPeek } from "@/features/mail/ThreadPeek";
 import { ThreadPreviewRow } from "@/features/mail/ThreadPreviewRow";
 import { groupThreads, type MailThread } from "@/features/mail/threads";
 import { MailSyncButton } from "@/features/mail/MailSyncButton";
+import { MailListSearch } from "@/features/mail/MailListSearch";
 import {
   FolderViewControls,
   LoadMoreSentinel,
@@ -141,6 +142,12 @@ function folderListKey(mailboxId: string, folderId: string, view: FolderView): s
   return `${mailboxId}\u0000${folderId}\u0000${folderViewQuery(view)}`;
 }
 
+// The list request's query: the folder view, plus the keyword search when there is one.
+// Searched lists are never cached (see loadFolderList), so they can't stand in for a folder.
+function folderListQuery(view: FolderView, search: string): string {
+  return search ? `${folderViewQuery(view)}&q=${encodeURIComponent(search)}` : folderViewQuery(view);
+}
+
 function rememberFolderList(key: string, entry: CachedFolderList): void {
   folderListCache.delete(key);
   folderListCache.set(key, entry);
@@ -206,6 +213,8 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
   // How many messages the open folder holds under the current filters (server-reported;
   // null when the provider can't say), the sort/hide choices, and the program's tag names.
   const [messagesTotal, setMessagesTotal] = useState<number | null>(null);
+  // The keyword search applied to the open folder's list ("" for none).
+  const [mailSearch, setMailSearch] = useState("");
   // Keep the cached copy of the open folder current: streamed previews, pages loaded by
   // scrolling and rows marked read all show when the folder is reopened.
   useEffect(() => {
@@ -658,6 +667,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     if (mailboxId === activeMailbox?.mailbox_id) return;
     setSelectedMailboxId(mailboxId);
     setCurrentFolder(null);
+    setMailSearch("");
     setOpenThreadKey(null);
     setMessages([]);
     setActiveConversation(null);
@@ -673,7 +683,8 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     if (!mailboxId) return;
     setCurrentFolder({ id: node.id, name: node.name });
     setOpenThreadKey(null);
-    await loadFolderList(mailboxId, node.id, folderView);
+    setMailSearch("");
+    await loadFolderList(mailboxId, node.id, folderView, "");
   }
 
   // Fill in previews for rows that have none yet, as the server reads them (a few at a time,
@@ -709,15 +720,16 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     });
   }
 
-  // Load the first page of a folder with the given view, replacing the list.
-  async function loadFolderList(mailboxId: string, folderId: string, view: FolderView) {
+  // Load the first page of a folder with the given view (and keyword search), replacing the list.
+  async function loadFolderList(mailboxId: string, folderId: string, view: FolderView, search = mailSearch) {
     const request = ++listRequestRef.current;
     previewAbortRef.current?.abort();
     previewAbortRef.current = null;
     const key = folderListKey(mailboxId, folderId, view);
-    folderListKeyRef.current = key;
+    // Search results stay out of the folder cache: a null key keeps them from being stored.
+    folderListKeyRef.current = search ? null : key;
     // A folder opened recently shows what it had straight away; the fetch below refreshes it.
-    const cached = folderListCache.get(key);
+    const cached = search ? undefined : folderListCache.get(key);
     setMessages(cached?.messages ?? []);
     setMessagesTotal(cached?.total ?? null);
     setMessagesNextCursor(cached?.nextCursor ?? null);
@@ -725,7 +737,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     setMessagesLoading(!cached);
     try {
       const payload = await apiRequest<{ messages: MailMessageSummary[]; next_cursor?: string | null; total?: number | null }>(
-        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(folderId)}&${folderViewQuery(view)}`,
+        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(folderId)}&${folderListQuery(view, search)}`,
         { tenantId },
       );
       if (request !== listRequestRef.current) return;
@@ -762,6 +774,11 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     }
   }
 
+  function searchMail(search: string) {
+    setMailSearch(search);
+    if (currentMailboxId && currentFolder) void loadFolderList(currentMailboxId, currentFolder.id, folderView, search);
+  }
+
   function changeFolderView(next: FolderView) {
     setFolderView(next);
     saveFolderView(next);
@@ -779,7 +796,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     setMessagesLoadingMore(true);
     try {
       const payload = await apiRequest<{ messages: MailMessageSummary[]; next_cursor?: string | null }>(
-        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(currentFolder.id)}&${folderViewQuery(folderView)}&cursor=${encodeURIComponent(messagesNextCursor)}`,
+        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(currentFolder.id)}&${folderListQuery(folderView, mailSearch)}&cursor=${encodeURIComponent(messagesNextCursor)}`,
         { tenantId },
       );
       if (request !== listRequestRef.current) return;
@@ -803,7 +820,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     const pageSize = Math.min(200, Math.max(50, messages.length));
     try {
       const payload = await apiRequest<{ messages: MailMessageSummary[]; next_cursor?: string | null; total?: number | null }>(
-        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(currentFolder.id)}&${folderViewQuery(folderView)}&page_size=${pageSize}${fresh ? "&fresh=true" : ""}`,
+        `/api/mail/${encodeURIComponent(mailboxId)}/messages?folder=${encodeURIComponent(currentFolder.id)}&${folderListQuery(folderView, mailSearch)}&page_size=${pageSize}${fresh ? "&fresh=true" : ""}`,
         { tenantId },
       );
       if (request !== listRequestRef.current) return;
@@ -1979,11 +1996,27 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
                   </span>
                 </div>
               </div>
+              <div className="border-b border-stone-200 px-5 py-2">
+                <MailListSearch value={mailSearch} folderName={currentFolder.name} onSearch={searchMail} />
+              </div>
               <div ref={listScrollRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-y-contain">
                 {messagesLoading ? (
                   <SkeletonList variant="list" rows={5} slow={messagesSlow} />
                 ) : messagesError ? (
                   <p className="px-5 py-3 text-xs text-red-500" title={messagesError}>{messagesError}</p>
+                ) : !threads.length && mailSearch ? (
+                  <div className="px-5 py-6 text-center text-xs text-stone-500">
+                    <p>
+                      Nothing in {currentFolder.name} matches <span className="font-medium text-stone-700">“{mailSearch}”</span>.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => searchMail("")}
+                      className="mt-2 font-medium text-[var(--ac-accent)] hover:underline"
+                    >
+                      Clear search
+                    </button>
+                  </div>
                 ) : !threads.length ? (
                   <p className="px-5 py-3 text-xs text-stone-400">No messages in this folder.</p>
                 ) : (
