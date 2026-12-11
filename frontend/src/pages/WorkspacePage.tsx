@@ -21,6 +21,7 @@ import { ThreadPeek } from "@/features/mail/ThreadPeek";
 import { ThreadPreviewRow } from "@/features/mail/ThreadPreviewRow";
 import { groupThreads, type MailThread } from "@/features/mail/threads";
 import { MailSyncButton } from "@/features/mail/MailSyncButton";
+import { flattenFolders, folderSubtreeIds } from "@/features/mail/folderActions";
 import {
   FolderViewControls,
   LoadMoreSentinel,
@@ -822,6 +823,75 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
       moved === 1 ? `Moved to ${target.name}.` : `Moved ${moved} messages to ${target.name}.`,
       "info",
     );
+  }
+
+  // --- Folder management (sidebar): create, rename, delete. Each throws the server's refusal
+  // so the sidebar can show it in place; the tree reloads after a change.
+  function forgetCachedFolderLists(mailboxId: string, folderIds: Iterable<string>) {
+    const gone = new Set(folderIds);
+    for (const key of [...folderListCache.keys()]) {
+      const [cachedMailbox, cachedFolder] = key.split("\u0000");
+      if (cachedMailbox === mailboxId && gone.has(cachedFolder)) folderListCache.delete(key);
+    }
+  }
+
+  async function createFolder(name: string, parent: FolderNode | null) {
+    const mailboxId = currentMailboxId;
+    if (!mailboxId) return;
+    await apiRequest(`/api/mail/${encodeURIComponent(mailboxId)}/folders`, {
+      method: "POST",
+      tenantId,
+      body: { name, parent_id: parent?.id ?? null },
+    });
+    await loadFolders(mailboxId);
+    pushToast(parent ? `Created ${name} in ${parent.name}.` : `Created ${name}.`, "info");
+  }
+
+  async function renameFolder(node: FolderNode, name: string) {
+    const mailboxId = currentMailboxId;
+    if (!mailboxId) return;
+    const result = await apiRequest<{ folder_id: string }>(
+      `/api/mail/${encodeURIComponent(mailboxId)}/folders/${encodeURIComponent(node.id)}`,
+      { method: "PATCH", tenantId, body: { name } },
+    );
+    const affected = folderSubtreeIds(node);
+    forgetCachedFolderLists(mailboxId, affected);
+    const tree = await loadFolders(mailboxId);
+    pushToast(`Renamed ${node.name} to ${name}.`, "info");
+    // The open folder was this one or inside it: follow it to its new name (IMAP, Gmail and
+    // the sandbox address folders by path, so the id changes with the name; Outlook's not).
+    const open = currentFolder;
+    if (!open || !affected.includes(open.id)) return;
+    const movedId = result.folder_id === node.id ? open.id : result.folder_id + open.id.slice(node.id.length);
+    const target = flattenFolders(tree).find((n) => n.id === movedId);
+    if (!target) return void openFallbackFolder(mailboxId, tree);
+    if (target.id === open.id) setCurrentFolder({ id: target.id, name: target.name });
+    else void selectFolder(target, mailboxId);
+  }
+
+  async function deleteFolder(node: FolderNode) {
+    const mailboxId = currentMailboxId;
+    if (!mailboxId) return;
+    await apiRequest(`/api/mail/${encodeURIComponent(mailboxId)}/folders/${encodeURIComponent(node.id)}`, {
+      method: "DELETE",
+      tenantId,
+    });
+    const affected = folderSubtreeIds(node);
+    forgetCachedFolderLists(mailboxId, affected);
+    const tree = await loadFolders(mailboxId);
+    pushToast(`Deleted ${node.name}.`, "info");
+    // The open folder is gone: show the Inbox instead.
+    if (currentFolder && affected.includes(currentFolder.id)) openFallbackFolder(mailboxId, tree);
+  }
+
+  function openFallbackFolder(mailboxId: string, tree: FolderNode[]) {
+    const flat = flattenFolders(tree);
+    const inbox = flat.find((n) => n.name.toLowerCase() === "inbox") ?? flat[0];
+    if (inbox) void selectFolder(inbox, mailboxId);
+    else {
+      setCurrentFolder(null);
+      setMessages([]);
+    }
   }
 
   function changeFolderView(next: FolderView) {
@@ -1719,6 +1789,10 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
           void selectFolder(node);
         }}
         onDropMessages={(node, ids) => void moveMessagesToFolder(node, ids)}
+        mailProvider={activeMailbox?.provider ?? null}
+        onCreateFolder={createFolder}
+        onRenameFolder={renameFolder}
+        onDeleteFolder={deleteFolder}
       />
 
       {/* Main pane */}
