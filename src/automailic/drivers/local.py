@@ -1479,27 +1479,31 @@ class LocalMailDriver(AsyncEmailDriver):
         index = await self._index()
         return _normalized_flags(self._mailbox._record(index, provider_message_id).get("flags"))
 
-    async def move_message(self, mailbox_id: str, provider_message_id: str, target_folder: str) -> None:
+    async def move_message(self, mailbox_id: str, provider_message_id: str, target_folder: str) -> str | None:
+        """Move one message; its id doesn't change here, so that is the id returned."""
         self._ensure_mailbox(mailbox_id)
         await self._index()
         await self._mailbox.amutate(lambda index: self._mailbox.move(index, provider_message_id, target_folder))
+        return provider_message_id
 
-    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
-        await self.move_message(mailbox_id, provider_message_id, ARCHIVE)
+    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> str | None:
+        return await self.move_message(mailbox_id, provider_message_id, ARCHIVE)
 
-    async def delete_message(self, mailbox_id: str, provider_message_id: str, permanent: bool = False) -> None:
-        """Move to Deleted; deleting from Deleted (or ``permanent=True``) removes it for good."""
+    async def delete_message(self, mailbox_id: str, provider_message_id: str, permanent: bool = False) -> str | None:
+        """Move to Deleted; deleting from Deleted (or ``permanent=True``) removes it for good.
+        Returns the message's id in Deleted, or None when it is gone."""
         self._ensure_mailbox(mailbox_id)
         await self._index()
 
-        def operation(index: dict[str, Any]) -> None:
+        def operation(index: dict[str, Any]) -> str | None:
             record = self._mailbox._record(index, provider_message_id)
             if permanent or record["folder"] == DELETED:
                 self._mailbox.remove(index, provider_message_id)
-            else:
-                self._mailbox.move(index, provider_message_id, DELETED)
+                return None
+            self._mailbox.move(index, provider_message_id, DELETED)
+            return provider_message_id
 
-        await self._mailbox.amutate(operation)
+        return await self._mailbox.amutate(operation)
 
     async def add_labels(self, mailbox_id: str, provider_message_id: str, labels: list[str]) -> None:
         self._ensure_mailbox(mailbox_id)
