@@ -75,6 +75,7 @@ MAIL_READ_ROUTES: list[tuple[str, dict[str, str]]] = [
     ("/api/mail/{mailbox}/messages/provider-msg-1", {}),
     ("/api/mail/{mailbox}/messages/provider-msg-1/body", {}),
     ("/api/mail/{mailbox}/messages/provider-msg-1/headers", {}),
+    ("/api/mail/{mailbox}/messages/provider-msg-1/reply-recipients", {"all": "true"}),
     ("/api/mail/{mailbox}/messages/provider-msg-1/conversation", {}),
     ("/api/mail/{mailbox}/messages/provider-msg-1/attachments", {}),
     ("/api/mail/{mailbox}/messages/provider-msg-1/attachments/att-1", {"tenant": TENANT}),
