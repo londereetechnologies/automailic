@@ -35,18 +35,19 @@ issuer=$(tag automailic-signer-oidc-issuer)
 caddy_image=$(tag automailic-caddy-image)
 hostname=$(tag automailic-hostname)
 vault=$(tag automailic-key-vault)
-identity_client_id=$(tag automailic-identity-client-id)
+identity_resource_id=$(tag automailic-identity-resource-id)
 
 [[ "$image" == *@sha256:* ]] || die "automailic-image must be pinned by digest (…@sha256:…), got '$image'"
 [[ "$caddy_image" == *@sha256:* ]] || die "automailic-caddy-image must be pinned by digest, got '$caddy_image'"
 [[ -n "$signer" && -n "$issuer" ]] || die "signer identity tags are missing"
-[[ -n "$hostname" && -n "$vault" && -n "$identity_client_id" ]] || die "hostname, key vault or identity tag is missing"
+[[ -n "$hostname" && -n "$vault" && -n "$identity_resource_id" ]] || die "hostname, key vault or identity tag is missing"
+identity_param=$(jq -rn --arg id "$identity_resource_id" '$id | @uri')
 
 # --- Key Vault (managed identity). A new role assignment can take a few minutes to apply, so
 # retry 403s for a while on first boot.
 vault_token() {
   curl -fsS -H Metadata:true \
-    "$IMDS/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net&client_id=${identity_client_id}" \
+    "$IMDS/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net&msi_res_id=${identity_param}" \
     | jq -r .access_token
 }
 

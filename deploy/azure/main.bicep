@@ -335,7 +335,8 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
     'automailic-caddy-image': caddyImage
     'automailic-hostname': hostname
     'automailic-key-vault': vault.name
-    'automailic-identity-client-id': identity.properties.clientId
+    // The resource ID (known before deployment; tags can't use the client ID, which isn't).
+    'automailic-identity-resource-id': identity.id
     'automailic-entra-tenant-id': entraTenantId
     'automailic-entra-client-id': entraClientId
     'automailic-owner-email': ownerEmail
