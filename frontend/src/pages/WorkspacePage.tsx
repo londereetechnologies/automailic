@@ -765,6 +765,68 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     }
   }
 
+  // Mail dragged from the list onto a sidebar folder: move those messages there. The rows
+  // leave the list at once; any the server couldn't move come back, with a toast.
+  async function moveMessagesToFolder(target: FolderNode, ids: string[]) {
+    const mailboxId = currentMailboxId;
+    const source = currentFolder;
+    if (!mailboxId || !source || target.id === source.id) return;
+    const wanted = new Set(ids);
+    const moving = messages.filter((m) => wanted.has(m.provider_message_id));
+    if (!moving.length) return;
+    const request = listRequestRef.current;
+    const movingIds = new Set(moving.map((m) => m.provider_message_id));
+    setMessages((prev) => prev.filter((m) => !movingIds.has(m.provider_message_id)));
+    setMessagesTotal((total) => (total == null ? total : Math.max(0, total - moving.length)));
+
+    const results = await Promise.allSettled(
+      moving.map((m) =>
+        apiRequest(
+          `/api/mail/${encodeURIComponent(mailboxId)}/messages/${encodeURIComponent(m.provider_message_id)}/move`,
+          { method: "POST", tenantId, body: { folder: target.id } },
+        ),
+      ),
+    );
+    const failed = moving.filter((_, i) => results[i].status === "rejected");
+    const moved = moving.length - failed.length;
+
+    // The destination's cached list is stale now (the source's follows `messages`).
+    for (const key of [...folderListCache.keys()]) {
+      const [cachedMailbox, cachedFolder] = key.split("\u0000");
+      if (cachedMailbox === mailboxId && cachedFolder === target.id) folderListCache.delete(key);
+    }
+    if (moved) void loadFolders(mailboxId);
+
+    if (failed.length) {
+      // Put the rows back only if the user is still on the folder they came from.
+      if (request === listRequestRef.current) {
+        setMessages((prev) => {
+          const present = new Set(prev.map((m) => m.provider_message_id));
+          const restored = [...prev, ...failed.filter((m) => !present.has(m.provider_message_id))];
+          // The list is newest-first; keep it that way.
+          return restored.sort(
+            (a, b) =>
+              Date.parse(b.received_at || b.date || b.created_at || "") -
+              Date.parse(a.received_at || a.date || a.created_at || ""),
+          );
+        });
+        setMessagesTotal((total) => (total == null ? total : total + failed.length));
+      }
+      const reason = results.find((r): r is PromiseRejectedResult => r.status === "rejected")?.reason;
+      const detail = reason instanceof Error && reason.message ? `: ${reason.message}` : ".";
+      pushToast(
+        moved
+          ? `Moved ${moved} of ${moving.length} messages to ${target.name}; the rest couldn't be moved${detail}`
+          : `Couldn't move to ${target.name}${detail}`,
+      );
+      return;
+    }
+    pushToast(
+      moved === 1 ? `Moved to ${target.name}.` : `Moved ${moved} messages to ${target.name}.`,
+      "info",
+    );
+  }
+
   function changeFolderView(next: FolderView) {
     setFolderView(next);
     saveFolderView(next);
@@ -1659,6 +1721,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
           setSidebarOpen(false);
           void selectFolder(node);
         }}
+        onDropMessages={(node, ids) => void moveMessagesToFolder(node, ids)}
       />
 
       {/* Main pane */}
@@ -1998,6 +2061,8 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
                       // During a close transition, the row matching the thread being closed
                       // carries the shared morph name so the header morphs back into it (G4).
                       morph={thread.key === morphThreadKey}
+                      // Drag onto a sidebar folder to move the thread (desktop; touch has no HTML5 drag).
+                      draggable={!isMobile}
                       // Stash the list scroll offset before the thread takes over, so
                       // collapsing back restores the user's place (see useLayoutEffect).
                       onClick={() => {

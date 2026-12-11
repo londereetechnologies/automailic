@@ -1,6 +1,7 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 
 import { PaperclipIcon } from "@/components/icons";
+import { startMailDrag } from "@/features/mail/dragMail";
 import { SenderAvatar, StatusDot, deriveThreadStatus } from "@/features/mail/StatusDot";
 import type { MailThread } from "@/features/mail/threads";
 import { formatListDate, senderAvatar, senderDisplay } from "@/lib/format";
@@ -15,6 +16,7 @@ export function ThreadPreviewRow({
   dimmed,
   onClick,
   morph,
+  draggable = false,
 }: {
   thread: MailThread;
   dimmed: boolean;
@@ -22,6 +24,8 @@ export function ThreadPreviewRow({
   // When true, this row carries the shared morph name so a closing thread header morphs
   // back into it (T07.G4, reverse of the open morph).
   morph?: boolean;
+  // Drag the row onto a sidebar folder to move the thread there (see dragMail.ts).
+  draggable?: boolean;
 }) {
   const m = thread.latest;
   const status = deriveThreadStatus(thread.unread, m.conversation);
@@ -56,14 +60,27 @@ export function ThreadPreviewRow({
     onClick();
   }
 
+  const [dragging, setDragging] = useState(false);
+
   return (
     <button
       ref={rowRef}
       type="button"
       onClick={handleOpen}
+      draggable={draggable}
+      onDragStart={(e) => {
+        const count = thread.messages.length;
+        startMailDrag(
+          e,
+          { ids: thread.messages.map((msg) => msg.provider_message_id) },
+          count > 1 ? `${m.subject || "(no subject)"} · ${count} messages` : m.subject || "(no subject)",
+        );
+        setDragging(true);
+      }}
+      onDragEnd={() => setDragging(false)}
       style={{ boxShadow: `inset 2px 0 0 0 ${edge}`, viewTransitionName: morph ? "ac-thread-card" : undefined }}
       className={`flex w-full items-start gap-3 border-b border-stone-100 px-4 py-3 text-left transition hover:bg-stone-50 ${
-        dimmed ? "opacity-60" : ""
+        dimmed || dragging ? "opacity-60" : ""
       }`}
     >
       <StatusDot status={status} className="mt-2.5" />

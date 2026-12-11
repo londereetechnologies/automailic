@@ -1,4 +1,7 @@
+import { useState, type DragEvent } from "react";
+
 import { AccountSwitcher } from "@/features/mail/AccountSwitcher";
+import { isMailDrag, readMailDrag } from "@/features/mail/dragMail";
 import { PlugIcon, PlusIcon, RulesIcon } from "@/components/icons";
 import type { ConversationSummary, FolderNode, MailboxSummary } from "@/lib/types";
 
@@ -33,6 +36,7 @@ export function WorkspaceSidebar({
   folderError,
   currentFolderId,
   onSelectFolder,
+  onDropMessages,
 }: {
   open: boolean;
   onClose: () => void;
@@ -57,6 +61,8 @@ export function WorkspaceSidebar({
   folderError: string | null;
   currentFolderId: string | null;
   onSelectFolder: (node: FolderNode) => void;
+  // Mail dragged from the list and dropped on a folder: move those messages there.
+  onDropMessages?: (node: FolderNode, ids: string[]) => void;
 }) {
   return (
     <>
@@ -143,6 +149,8 @@ export function WorkspaceSidebar({
                 // (but remembered in the session for restore on dismiss).
                 selectedId={searchActive ? null : currentFolderId}
                 onSelect={onSelectFolder}
+                sourceFolderId={currentFolderId}
+                onDropMessages={onDropMessages}
               />
             )
           ) : (
@@ -223,11 +231,16 @@ function FolderTreeNodes({
   depth,
   selectedId,
   onSelect,
+  sourceFolderId,
+  onDropMessages,
 }: {
   nodes: FolderNode[];
   depth: number;
   selectedId: string | null;
   onSelect: (node: FolderNode) => void;
+  // The folder the list shows — dragged mail is already there, so it is not a target.
+  sourceFolderId: string | null;
+  onDropMessages?: (node: FolderNode, ids: string[]) => void;
 }) {
   if (!nodes.length && depth === 0) {
     return <p className="px-3 py-2 text-xs text-stone-400">No folders.</p>;
@@ -236,34 +249,89 @@ function FolderTreeNodes({
     <>
       {nodes.map((node) => (
         <div key={node.id}>
-          <button
-            type="button"
-            onClick={() => onSelect(node)}
-            className={`flex min-h-11 w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-sm md:min-h-0 ${
-              node.id === selectedId
-                ? "bg-white font-medium text-stone-900 shadow-sm"
-                : "text-stone-600 hover:bg-white/70"
-            }`}
-            style={{ paddingLeft: `${12 + depth * 14}px` }}
-          >
-            <span className="truncate">{node.name}</span>
-            <span
-              className="ml-2 flex shrink-0 items-center gap-1.5 text-xs"
-              title={`${node.unread ?? 0} unread · ${node.total ?? 0} total`}
-            >
-              {node.unread ? (
-                <span className="rounded-full bg-[var(--ac-accent)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--ac-accent-contrast)]">
-                  {node.unread}
-                </span>
-              ) : null}
-              {node.total ? <span className="text-stone-400">{node.total}</span> : null}
-            </span>
-          </button>
+          <FolderRow
+            node={node}
+            depth={depth}
+            selected={node.id === selectedId}
+            onSelect={onSelect}
+            onDropMessages={node.id !== sourceFolderId ? onDropMessages : undefined}
+          />
           {node.children?.length ? (
-            <FolderTreeNodes nodes={node.children} depth={depth + 1} selectedId={selectedId} onSelect={onSelect} />
+            <FolderTreeNodes
+              nodes={node.children}
+              depth={depth + 1}
+              selectedId={selectedId}
+              onSelect={onSelect}
+              sourceFolderId={sourceFolderId}
+              onDropMessages={onDropMessages}
+            />
           ) : null}
         </div>
       ))}
     </>
+  );
+}
+
+function FolderRow({
+  node,
+  depth,
+  selected,
+  onSelect,
+  onDropMessages,
+}: {
+  node: FolderNode;
+  depth: number;
+  selected: boolean;
+  onSelect: (node: FolderNode) => void;
+  // Unset: this folder doesn't take drops (it's the one the mail is in).
+  onDropMessages?: (node: FolderNode, ids: string[]) => void;
+}) {
+  // A mail drag is hovering this folder: ring it as the drop target.
+  const [dropping, setDropping] = useState(false);
+  const accepts = (e: DragEvent) => Boolean(onDropMessages) && isMailDrag(e);
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(node)}
+      onDragOver={(e) => {
+        if (!accepts(e)) return;
+        e.preventDefault(); // marks this element a valid drop target
+        e.dataTransfer.dropEffect = "move";
+        if (!dropping) setDropping(true);
+      }}
+      onDragLeave={(e) => {
+        // Moving onto a child span fires dragleave on the row: ignore that.
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+      }}
+      onDrop={(e) => {
+        setDropping(false);
+        if (!accepts(e)) return;
+        e.preventDefault();
+        const payload = readMailDrag(e);
+        if (payload) onDropMessages?.(node, payload.ids);
+      }}
+      className={`flex min-h-11 w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-sm md:min-h-0 ${
+        dropping
+          ? "bg-white text-stone-900 ring-2 ring-[var(--ac-accent)]"
+          : selected
+            ? "bg-white font-medium text-stone-900 shadow-sm"
+            : "text-stone-600 hover:bg-white/70"
+      }`}
+      style={{ paddingLeft: `${12 + depth * 14}px` }}
+    >
+      <span className="truncate">{node.name}</span>
+      <span
+        className="ml-2 flex shrink-0 items-center gap-1.5 text-xs"
+        title={`${node.unread ?? 0} unread · ${node.total ?? 0} total`}
+      >
+        {node.unread ? (
+          <span className="rounded-full bg-[var(--ac-accent)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--ac-accent-contrast)]">
+            {node.unread}
+          </span>
+        ) : null}
+        {node.total ? <span className="text-stone-400">{node.total}</span> : null}
+      </span>
+    </button>
   );
 }
