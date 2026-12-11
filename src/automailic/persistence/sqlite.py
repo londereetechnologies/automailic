@@ -14,6 +14,7 @@ from typing import Any, Iterable, TypeVar
 
 from pydantic import BaseModel
 
+from automailic.persistence.connect import OPERATIONAL_ERRORS, connect_sqlite
 from automailic.domain import (
     AgentRunRecord,
     ArtifactRecord,
@@ -53,8 +54,7 @@ class SQLitePersistenceDriver(PersistenceDriver):
         self._db_path = str(db_path)
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(self._db_path, check_same_thread=False)
-        self._connection.row_factory = sqlite3.Row
+        self._connection = connect_sqlite(self._db_path)
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.execute("PRAGMA journal_mode = WAL")
         self._lock = RLock()
@@ -324,7 +324,7 @@ class SQLitePersistenceDriver(PersistenceDriver):
                 );
                 """
             )
-        except sqlite3.OperationalError:
+        except OPERATIONAL_ERRORS:
             return False
         with self._transaction_context(immediate=True):
             # Backfill rows the shadow table doesn't know about yet (first open after
@@ -510,7 +510,7 @@ class SQLitePersistenceDriver(PersistenceDriver):
         )
         try:
             return self._fetch_models(query, (expression, tenant_id, *base_params, limit), MessageRecord)
-        except sqlite3.OperationalError:
+        except OPERATIONAL_ERRORS:
             return None
 
     def _encode_json(self, value: Any) -> str:

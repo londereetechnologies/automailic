@@ -24,7 +24,7 @@ from automailic._legacy import LEGACY_NAME, prefer_existing
 from automailic.agent_runtime import AgentExecutionStatus
 from automailic.branding import DEFAULT_BRANDING
 from automailic.api import ApiSettings, create_app
-from automailic.logging_config import configure_logging
+from automailic.logging_config import configure_logging, uvicorn_launch_log_config
 from automailic.bootstrap import RuntimeServices, build_runtime_services, refresh_agent_runtime
 from automailic.conversation_manager import WakeTrigger
 from automailic.authz import stub_owner_roles
@@ -772,6 +772,7 @@ def launch_server(
             # the trusted proxy, not any peer (the old "*" was spoofable).
             proxy_headers=True,
             forwarded_allow_ips=config.forwarded_allow_ips,
+            log_config=uvicorn_launch_log_config(log_level),  # scrubbed JSON in hosted cells
         )
     finally:
         close_runtime(runtime)

@@ -12,6 +12,10 @@ Tiers, resolved by ``resolve_key_provider`` in this order:
    read on every start so the daemon self-unlocks unattended.
 4. **In-memory** — ephemeral, for ``:memory:`` / Postgres / tests.
 
+Ahead of all four, ``AUTOMAILIC_KEY_PROVIDER=<remote backend>`` (e.g. ``azure-skr``) selects an
+attestation-gated remote key release for confidential cells (``security/key_release.py``). It
+fails closed and never falls through to the tiers below.
+
 All four satisfy the same ``KeyProvider`` protocol; the DEK and everything above are unchanged.
 """
 
@@ -152,7 +156,25 @@ class KeychainKeyProvider:
 
 
 def resolve_key_provider(db_path: str | None) -> KeyProvider:
-    """Pick the operational root tier (see module docstring for the order)."""
+    """Pick the operational root tier (see module docstring for the order).
+
+    A remote, attestation-gated backend (``AUTOMAILIC_KEY_PROVIDER=azure-skr``, see
+    ``security/key_release.py``) takes precedence over every tier and **fails closed**: a missing
+    or contradictory config raises instead of falling back to env, keychain, file or memory.
+    """
+    selected = os.environ.get(KEY_PROVIDER_ENV)
+    if selected:
+        from automailic.security.key_release import build_remote_key_provider, key_release_backends
+
+        if selected in key_release_backends():
+            if os.environ.get(MASTER_KEY_ENV):
+                from automailic.security.key_release import KeyReleaseConfigError
+
+                raise KeyReleaseConfigError(
+                    f"{KEY_PROVIDER_ENV}={selected} and {MASTER_KEY_ENV} are both set; an attested "
+                    f"root must not be shadowed by an injected one. Unset {MASTER_KEY_ENV}."
+                )
+            return build_remote_key_provider(selected)
     encoded = os.environ.get(MASTER_KEY_ENV)
     if encoded:
         return EnvKeyProvider(encoded)

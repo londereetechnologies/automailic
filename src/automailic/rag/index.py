@@ -28,6 +28,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from automailic.persistence.connect import connect_sqlite
+
 # Corpus discriminators (kept as plain strings so user skills can extend source_type
 # without a platform enum change — substrate, not application).
 KIND_MESSAGE = "message"
@@ -138,8 +140,7 @@ class SqliteVectorIndex:
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self._db_path = str(db_path)
         self._lock = threading.Lock()
-        self._connection = sqlite3.connect(self._db_path, check_same_thread=False)
-        self._connection.row_factory = sqlite3.Row
+        self._connection = connect_sqlite(self._db_path)
         self._connection.execute("PRAGMA journal_mode = WAL")
         self._connection.executescript(_SCHEMA)
         self._connection.commit()
