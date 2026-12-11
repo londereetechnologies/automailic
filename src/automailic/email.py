@@ -8,7 +8,9 @@ from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from automailic.snippets import clean_snippet
 
 
 def utc_now() -> datetime:
@@ -96,6 +98,12 @@ class MessageListItem(EmailModel):
     labels: list[str] = Field(default_factory=list)
     has_attachments: bool = False
     attachment_count: int = 0
+
+    @field_validator("snippet")
+    @classmethod
+    def _snippet_is_plain_text(cls, value: str | None) -> str | None:
+        # Shown verbatim in lists; also repairs snippets stored with markup.
+        return clean_snippet(value)
 
 
 class RawMessage(EmailModel):
@@ -681,10 +689,24 @@ class ThreadedAsyncEmailDriver:
         if not callable(attribute):
             return attribute
 
-        async def invoke(*args: Any, **kwargs: Any) -> Any:
-            return await asyncio.to_thread(attribute, *args, **kwargs)
+        # A driver whose calls share connection state (IMAP's selected folder) exposes a
+        # ``serial_lock``; hold it across the call so worker threads never interleave.
+        lock = getattr(self._driver, "serial_lock", None)
+        if lock is None:
 
-        return invoke
+            async def invoke(*args: Any, **kwargs: Any) -> Any:
+                return await asyncio.to_thread(attribute, *args, **kwargs)
+
+            return invoke
+
+        def locked(*args: Any, **kwargs: Any) -> Any:
+            with lock:
+                return attribute(*args, **kwargs)
+
+        async def invoke_locked(*args: Any, **kwargs: Any) -> Any:
+            return await asyncio.to_thread(locked, *args, **kwargs)
+
+        return invoke_locked
 
 
 def ensure_async_email_driver(driver: EmailDriver | AsyncEmailDriver) -> AsyncEmailDriver:

@@ -20,6 +20,26 @@ from automailic.drivers.imap_smtp import (
 from automailic.email import CredentialBundle, OutboundAttachment, OutboundMessage
 
 
+class ImapParseError(Exception):
+    """What a real server answers (BAD) to a mailbox argument it cannot parse."""
+
+
+def _wire_mailbox(arg: str) -> str:
+    """Parse a mailbox argument the way a server does: a quoted string or a bare atom.
+
+    Like Gmail, an unquoted name containing a space or quote is a parse error; that is
+    the bug the driver's quoting fixes, so the fake must not paper over it.
+    """
+    if len(arg) >= 2 and arg.startswith('"') and arg.endswith('"'):
+        out, chars = [], iter(arg[1:-1])
+        for char in chars:
+            out.append(next(chars) if char == "\\" else char)
+        return "".join(out)
+    if any(char in arg for char in ' "(){'):
+        raise ImapParseError(arg)
+    return arg
+
+
 class FakeImapClient:
     def __init__(self, mailboxes: dict[str, list[dict[str, object]]]) -> None:
         self.mailboxes: dict[str, list[dict[str, object]]] = deepcopy(mailboxes)
@@ -44,28 +64,51 @@ class FakeImapClient:
     def list(self) -> tuple[str, list[bytes]]:
         return (
             "OK",
-            [f'(\\HasNoChildren) "/" "{name}"'.encode("utf-8") for name in self.mailboxes],
+            [
+                ('(\\HasNoChildren) "/" "' + name.replace("\\", "\\\\").replace('"', '\\"') + '"').encode("utf-8")
+                for name in self.mailboxes
+            ],
         )
 
     def select(self, folder: str, readonly: bool = False) -> tuple[str, list[bytes]]:
+        try:
+            folder = _wire_mailbox(folder)
+        except ImapParseError:
+            return "BAD", [b"Could not parse command"]
         if folder not in self.mailboxes:
             return "NO", [b"[NONEXISTENT] no such mailbox"]
         self.selected_folder = folder
         return "OK", [str(len(self.mailboxes[folder])).encode("ascii")]
 
     def create(self, name: str) -> tuple[str, list[bytes]]:
+        try:
+            name = _wire_mailbox(name)
+        except ImapParseError:
+            return "BAD", [b"Could not parse command"]
         self.mailboxes.setdefault(name, [])
         return "OK", [b"CREATE completed"]
 
     def delete(self, name: str) -> tuple[str, list[bytes]]:
+        try:
+            name = _wire_mailbox(name)
+        except ImapParseError:
+            return "BAD", [b"Could not parse command"]
         self.mailboxes.pop(name, None)
         return "OK", [b"DELETE completed"]
 
     def rename(self, old_name: str, new_name: str) -> tuple[str, list[bytes]]:
+        try:
+            old_name, new_name = _wire_mailbox(old_name), _wire_mailbox(new_name)
+        except ImapParseError:
+            return "BAD", [b"Could not parse command"]
         self.mailboxes[new_name] = self.mailboxes.pop(old_name, [])
         return "OK", [b"RENAME completed"]
 
     def append(self, folder: str, flags: str, date_time: datetime, message_bytes: bytes) -> tuple[str, list[bytes]]:
+        try:
+            folder = _wire_mailbox(folder)
+        except ImapParseError:
+            return "BAD", [b"Could not parse command"]
         entries = self.mailboxes.setdefault(folder, [])
         new_uid = str(len(entries) + 1)
         entries.append({"uid": new_uid, "raw": message_bytes, "flags": [r"\Draft"]})
@@ -99,6 +142,16 @@ class FakeImapClient:
             query = str(args[1])
             if query == "(FLAGS)":
                 return "OK", [f'{uid} (FLAGS ({flags}))'.encode("utf-8")]
+            if "PEEK" not in query.upper() and ("RFC822" in query.upper() or "BODY[" in query.upper()):
+                # Real servers set \Seen on a non-PEEK body fetch.
+                if r"\Seen" not in entry["flags"]:
+                    entry["flags"].append(r"\Seen")
+                flags = " ".join(entry["flags"])
+            if "HEADER.FIELDS" in query.upper():
+                header_end = entry["raw"].find(b"\r\n\r\n")
+                header_end = entry["raw"].find(b"\n\n") if header_end < 0 else header_end
+                headers = entry["raw"][: header_end if header_end >= 0 else len(entry["raw"])]
+                return "OK", [(f"{uid} (BODY[HEADER] {{{len(headers)}}})".encode("utf-8"), headers)]
             return (
                 "OK",
                 [
@@ -123,7 +176,10 @@ class FakeImapClient:
             return "OK", [f'{uid} (FLAGS ({" ".join(entry["flags"])}))'.encode("utf-8")]
         if command == "COPY":
             uid = str(args[0])
-            target_folder = str(args[1])
+            try:
+                target_folder = _wire_mailbox(str(args[1]))
+            except ImapParseError:
+                return "BAD", [b"Could not parse command"]
             entry = self._find_entry(uid)
             if entry is None:
                 return "NO", [b"[NONEXISTENT] no such message"]
@@ -323,6 +379,109 @@ def test_imap_smtp_driver_creates_renames_and_deletes_folder() -> None:
     nested = driver.create_folder("mailbox_1", "2026", parent_id="Archive")
     assert nested == "Archive/2026"
     assert "Archive/2026" in fake_imap.mailboxes
+
+
+def _gmail_driver() -> tuple[ImapSmtpDriver, FakeImapClient, FakeSmtpClient]:
+    """A driver wired to Gmail's folder names (spaces and brackets), as the Gmail skill sets it up."""
+    fake_imap = FakeImapClient(
+        {
+            "INBOX": [
+                {
+                    "uid": "1",
+                    "raw": sample_message_bytes("Recruiter intro", "Are you open to a new role?"),
+                    "flags": [],
+                }
+            ],
+            "[Gmail]/Drafts": [],
+            "[Gmail]/All Mail": [],
+            "[Gmail]/Trash": [],
+            "[Gmail]/Sent Mail": [],
+        }
+    )
+    fake_smtp = FakeSmtpClient()
+    driver = ImapSmtpDriver(
+        ImapSmtpDriverConfig(
+            mailbox_id="mailbox_1",
+            email_address="me@gmail.com",
+            imap=ImapEndpoint(host="imap.gmail.com", port=993),
+            smtp=SmtpEndpoint(host="smtp.gmail.com", port=465),
+            drafts_folder="[Gmail]/Drafts",
+            sent_folder="[Gmail]/Sent Mail",
+            archive_folder="[Gmail]/All Mail",
+            trash_folder="[Gmail]/Trash",
+        ),
+        imap_factory=lambda endpoint: fake_imap,
+        smtp_factory=lambda endpoint: fake_smtp,
+    )
+    driver.connect(CredentialBundle(kind="password", values={"password": "app-password"}))
+    return driver, fake_imap, fake_smtp
+
+
+def test_folder_names_with_spaces_are_quoted_on_the_wire() -> None:
+    """Regression: imaplib sends arguments verbatim, so "Job Offers" reached Gmail unquoted
+    and failed with "BAD Could not parse command"."""
+    driver, fake_imap, _ = _gmail_driver()
+
+    assert driver.create_folder("mailbox_1", "Job Offers") == "Job Offers"
+    assert "Job Offers" in fake_imap.mailboxes
+
+    message_id = driver.list_messages("mailbox_1")[0].provider_message_id
+    driver.move_message("mailbox_1", message_id, "Job Offers")
+    moved = driver.list_messages("mailbox_1", folder="Job Offers")
+    assert [item.subject for item in moved] == ["Recruiter intro"]
+    assert moved[0].provider_message_id.startswith("Job Offers:")
+
+    driver.rename_folder("mailbox_1", "Job Offers", "Recruiting Leads")
+    assert "Recruiting Leads" in fake_imap.mailboxes and "Job Offers" not in fake_imap.mailboxes
+    driver.delete_folder("mailbox_1", "Recruiting Leads")
+    assert "Recruiting Leads" not in fake_imap.mailboxes
+
+
+def test_gmail_system_folders_work_for_archive_drafts_and_trash() -> None:
+    driver, fake_imap, _ = _gmail_driver()
+
+    message_id = driver.list_messages("mailbox_1")[0].provider_message_id
+    driver.archive_message("mailbox_1", message_id)
+    assert fake_imap.mailboxes["INBOX"] == []
+    archived = driver.list_messages("mailbox_1", folder="[Gmail]/All Mail")
+    assert len(archived) == 1
+
+    draft_id = driver.create_draft(
+        "mailbox_1", OutboundMessage(to=["recruiter@example.com"], subject="Re: intro", text_body="Thanks!")
+    )
+    assert draft_id.startswith("[Gmail]/Drafts:")
+    assert len(fake_imap.mailboxes["[Gmail]/Drafts"]) == 1
+
+    driver.delete_message("mailbox_1", archived[0].provider_message_id)
+    assert len(fake_imap.mailboxes["[Gmail]/Trash"]) == 1
+
+
+def test_non_ascii_folder_names_use_modified_utf7_and_list_back_decoded() -> None:
+    driver, fake_imap, _ = _gmail_driver()
+
+    driver.create_folder("mailbox_1", "Reçus & Factures")
+    # Stored on the server in modified UTF-7 (RFC 3501 §5.1.3), shown to people decoded.
+    assert "Re&AOc-us &- Factures" in fake_imap.mailboxes
+    assert "Reçus & Factures" in driver.list_folders("mailbox_1")
+    assert driver.list_messages("mailbox_1", folder="Reçus & Factures") == []
+
+
+def test_mailbox_name_encoding_matches_rfc3501_example() -> None:
+    from automailic.drivers.imap_smtp import _decode_mailbox_name, _encode_mailbox_name, _mailbox_arg
+
+    assert _encode_mailbox_name("~peter/mail/台北/日本語") == "~peter/mail/&U,BTFw-/&ZeVnLIqe-"
+    for name in ("INBOX", "[Gmail]/All Mail", "Orders & Tracking", "日本語", "Box 📦"):
+        assert _decode_mailbox_name(_encode_mailbox_name(name)) == name
+    assert _mailbox_arg('a"b\\c') == '"a\\"b\\\\c"'
+
+
+def test_list_folders_parses_quoted_escaped_and_bare_names() -> None:
+    from automailic.drivers.imap_smtp import _parse_list_mailbox_name
+
+    assert _parse_list_mailbox_name(b'(\\HasNoChildren) "/" "[Gmail]/All Mail"') == "[Gmail]/All Mail"
+    assert _parse_list_mailbox_name(b'(\\HasNoChildren) "/" Work') == "Work"
+    assert _parse_list_mailbox_name(b'(\\HasNoChildren) "/" "say \\"hi\\""') == 'say "hi"'
+    assert _parse_list_mailbox_name((b'(\\HasNoChildren) "/" {9}', b"Re&AOc-us")) == "Reçus"
 
 
 def test_imap_smtp_driver_lists_messages_parses_content_and_sends() -> None:
@@ -536,10 +695,10 @@ def test_poll_changes_cursor_correct_after_idle_wake() -> None:
     """
     driver, fake_imap, _ = make_idle_driver(support_idle=True)
 
-    # Baseline: empty inbox — no events, cursor stays None.
+    # Priming round on an empty inbox: no events, baseline cursor at UID 0.
     result0 = driver.poll_changes("mailbox_idle")
     assert result0.events == []
-    assert result0.cursor is None
+    assert result0.cursor == "0"
 
     # Simulate an IDLE wake: inject EXISTS, then have idle_wait return True.
     fake_imap.inject_exists()

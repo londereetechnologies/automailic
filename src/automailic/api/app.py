@@ -20,7 +20,7 @@ from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
+from automailic.api.host_guard import HostOriginGuard, PathScopedCORS
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -311,13 +311,6 @@ def create_app(
     resolved_settings = settings or ApiSettings()
     async_persistence = ensure_async_persistence(runtime.persistence)
     async_driver_manager = ensure_async_driver_manager(runtime.driver_manager)
-    plugin_service = PluginApiService(
-        async_persistence,
-        runtime.conversation_manager,
-        async_driver_manager,
-        server_version=resolved_settings.version,
-    )
-
     # Session auth that inherits identity from the mail server (see automailic.auth).
     # `identity_verifiers` is injectable so tests can supply a fake provider; in
     # production we verify Microsoft sign-ins against Graph /me. Google slots in here.
@@ -326,6 +319,13 @@ def create_app(
         "microsoft": MicrosoftGraphVerifier(HttpxAsyncClient()),
         "google": GoogleIdentityVerifier(HttpxAsyncClient()),
     }
+    plugin_service = PluginApiService(
+        async_persistence,
+        runtime.conversation_manager,
+        async_driver_manager,
+        server_version=resolved_settings.version,
+        identity_verifiers=resolved_verifiers,
+    )
     app_auth_service = AppAuthService(async_persistence, app_session_service, resolved_verifiers)
 
     # Domain 13 — the process-wide cross-conversation alert store, publishing onto the shared
@@ -415,22 +415,21 @@ def create_app(
     mount_ui_assets(app)
     app.include_router(ui_router)
 
-    # Build the effective CORS origin list: start with any explicitly configured
-    # origins, then merge the well-known plugin embedding origins when
-    # plugin_cors_enabled is set.  We use dict.fromkeys to deduplicate while
-    # preserving order (explicit origins first).
-    _effective_cors_origins = list(
+    # CORS is path-scoped: the operator's explicit origins apply everywhere, while the
+    # well-known plugin embedding origins (Outlook, Gmail, local plugin dev servers) only
+    # reach /api/plugin/* — the bearer-token surface they exist for. Giving them
+    # credentialed reach into the whole API would let any page on those origins read it.
+    _plugin_cors_origins = list(
         dict.fromkeys(
             [*resolved_settings.cors_allow_origins, *(PLUGIN_EMBED_ORIGINS if resolved_settings.plugin_cors_enabled else [])]
         )
     )
-    if _effective_cors_origins:
+    _effective_cors_origins = _plugin_cors_origins  # exposed on deps (union of both policies)
+    if _plugin_cors_origins or resolved_settings.cors_allow_origins:
         app.add_middleware(
-            CORSMiddleware,
-            allow_origins=_effective_cors_origins,
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            PathScopedCORS,
+            plugin_origins=_plugin_cors_origins,
+            general_origins=list(resolved_settings.cors_allow_origins),
         )
 
     @app.middleware("http")
@@ -695,6 +694,8 @@ def create_app(
             "important": mail_fields.important if mail_fields is not None else False,
             "primary_participant": mail_fields.primary_participant if mail_fields is not None else None,
             "snippet": mail_fields.snippet if mail_fields is not None else None,
+            "summary": mail_fields.summary if mail_fields is not None else None,
+            "brief": mail_fields.brief if mail_fields is not None else None,
             "cursor": encode_cursor(conversation.last_activity_at, conversation.id),
             "admin_mode": conversation.metadata.get("admin_mode"),
             "conversation_type": conversation.metadata.get("conversation_type"),
@@ -944,6 +945,7 @@ def create_app(
             message,
             attachment_fetcher=_make_attachment_fetcher(driver, mailbox_id, message.provider_message_id),
             background_wake=True,  # opening a message never waits on an agent turn
+            tenant_id=tenant_id,
         )
         stored = await runtime.conversation_manager.get_conversation(tenant_id, ingestion.conversation_id)
         return stored, ingestion.created, ingestion.wake_requested
@@ -1010,6 +1012,7 @@ def create_app(
                 raw_message,
                 attachment_fetcher=_make_attachment_fetcher(driver, mailbox_id, raw_message.provider_message_id),
                 background_wake=True,  # opening a thread never waits on an agent turn
+                tenant_id=tenant_id,
             )
 
         # The opened message now belongs to the keyed conversation; return that.
@@ -1023,12 +1026,21 @@ def create_app(
         return conversation
 
     async def summarize_message_list_item(tenant_id: str, mailbox_id: str, item) -> dict[str, object]:
-        conversation = await find_message_conversation(
-            tenant_id,
-            mailbox_id,
-            item.provider_message_id,
+        # The folder listing comes from the provider; the stored copy (when ingested)
+        # carries the conversation and the model-written summary/brief.
+        mailbox = await async_persistence.get_mailbox(tenant_id, mailbox_id)
+        record = await runtime.conversation_manager.get_message_by_provider_id(
+            tenant_id, mailbox.provider, item.provider_message_id
         )
+        conversation = None
+        if record is not None:
+            try:
+                conversation = await async_persistence.get_conversation(tenant_id, record.conversation_id)
+            except PersistenceNotFoundError:
+                conversation = None
         payload = item.model_dump(mode="json")
+        payload["summary"] = record.summary if record is not None else None
+        payload["brief"] = record.brief if record is not None else None
         payload["conversation"] = await summarize_conversation(conversation) if conversation is not None else None
         return payload
 
@@ -1432,19 +1444,29 @@ def create_app(
             return InvitationService(async_persistence.sync_driver)
         return InvitationService(async_persistence)
 
-    def _actor_roles_from_request(request: Request) -> list[str]:
-        """Extract the acting user's roles from the request state (best-effort).
+    async def _actor_roles_from_request(request: Request, tenant_id: str) -> list[str]:
+        """The acting user's roles for an org-admin decision.
 
-        In the current single-user local mode there is no authenticated user;
-        fall back to an empty role list, which means only the API caller
-        supplying ``X-Actor-Roles`` (a trusted internal header) can perform
-        admin operations.  A real auth layer would set this from a JWT/session.
+        With a session the roles are read live from the session user's record (an app
+        token never carries role reach) and any ``X-Actor-Roles`` header is ignored — a
+        signed-in member must not be able to claim org_admin by sending a header. Only the
+        trusted local host (no session, where every route is already open to the caller)
+        may state its roles with ``X-Actor-Roles``.
         """
-        # Support an explicit trusted header for test / integration scenarios.
+        from automailic.visibility import live_roles  # noqa: PLC0415
+
+        session = getattr(request.state, "session_record", None)
+        if session is not None:
+            if getattr(session, "app_id", None):
+                return []
+            return await live_roles(async_persistence, tenant_id, session.user_id)
         roles_header = request.headers.get("X-Actor-Roles", "")
-        if roles_header:
-            return [r.strip() for r in roles_header.split(",") if r.strip()]
-        return []
+        return [r.strip() for r in roles_header.split(",") if r.strip()]
+
+    def _actor_user_id_from_request(request: Request, header_value: str) -> str:
+        """The session user when signed in; the trusted host may name itself by header."""
+        session = getattr(request.state, "session_record", None)
+        return session.user_id if session is not None else header_value
 
 
     deps = SimpleNamespace(
@@ -1453,6 +1475,7 @@ def create_app(
         _acting_user_id=_acting_user_id,
         _actor_id=_actor_id,
         _actor_roles_from_request=_actor_roles_from_request,
+        _actor_user_id_from_request=_actor_user_id_from_request,
         _append_manual_event=_append_manual_event,
         _conversation_actor_id=_conversation_actor_id,
         _create_draft_conversation=_create_draft_conversation,
@@ -1553,6 +1576,19 @@ def create_app(
         tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
     ) -> dict[str, object]:
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        # The export holds every user's decisions: org admins only (the trusted host keeps access).
+        from automailic.api.visibility import ConversationVisibility  # noqa: PLC0415
+
+        await ConversationVisibility(deps).require_org_admin(request, resolved_tenant_id)
         return {"records": _audit.get_writer().export(resolved_tenant_id)}
 
+    # Outermost layer (added last so it wraps everything, WebSockets included): pin the
+    # Host header to this machine on the trusted local host (DNS-rebinding defence) and
+    # refuse cross-site unsafe requests in every mode. See automailic.api.host_guard.
+    app.add_middleware(
+        HostOriginGuard,
+        enforce_host=not resolved_settings.require_session,
+        allowed_hosts=list(resolved_settings.allowed_hosts),
+        allowed_origins=list(resolved_settings.cors_allow_origins),
+    )
     return app

@@ -22,8 +22,9 @@ class CrudMixin:
         message_record: MessageRecord,
         rule_evaluation: RuleEvaluationResult | None = None,
         dispatch_wake: bool = True,
+        tenant_id: str | None = None,
     ) -> ConversationRecord:
-        mailbox = await self._resolve_mailbox(mailbox_id)
+        mailbox = await self._resolve_mailbox(mailbox_id, tenant_id=tenant_id)
         try:
             return await self._persistence.get_conversation(mailbox.tenant_id, initial_email_event.conversation_id)
         except PersistenceNotFoundError:
@@ -105,28 +106,33 @@ class CrudMixin:
     async def get_conversation_by_provider_id(
         self, tenant_id: str, provider: str, provider_id: str
     ) -> ConversationRecord | None:
+        message = await self.get_message_by_provider_id(tenant_id, provider, provider_id)
+        if message is None:
+            return None
+        try:
+            return await self._persistence.get_conversation(tenant_id, message.conversation_id)
+        except PersistenceNotFoundError:
+            return None
+
+    async def get_message_by_provider_id(
+        self, tenant_id: str, provider: str, provider_id: str
+    ) -> MessageRecord | None:
+        """The stored message a provider's message id refers to, or None if not ingested."""
         # Indexed path (SQLite keeps a provider-ref index); the scan below is only for
         # drivers without it.
         finder = getattr(self._persistence, "find_message_by_provider_ref", None)
         if finder is not None:
             try:
-                message = await finder(tenant_id, provider, provider_id)
+                return await finder(tenant_id, provider, provider_id)
             except (AttributeError, NotImplementedError):
-                message = None
-            else:
-                if message is None:
-                    return None
-                try:
-                    return await self._persistence.get_conversation(tenant_id, message.conversation_id)
-                except PersistenceNotFoundError:
-                    return None
+                pass
         for conversation in await self._persistence.list_conversations(tenant_id):
             for message in await self._persistence.list_messages_by_conversation(tenant_id, conversation.id):
                 if any(
                     ref.provider == provider and ref.provider_message_id == provider_id
                     for ref in message.provider_refs
                 ):
-                    return conversation
+                    return message
         return None
 
     async def list_conversations(

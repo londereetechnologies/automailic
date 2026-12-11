@@ -69,8 +69,12 @@ def test_folder_discovery_is_visible_on_the_config_surface(tmp_path) -> None:
         for tool in asyncio.run(runtime.tool_registry.get_tools_for_conversation("tenant_a", conversation_id))
     }
     assert "email.list_folders" in names
-    # The mail *action* family stays off the config surface.
+    # A route step often needs a folder that doesn't exist yet ("file family mail in a
+    # Family folder"); without this the agent told the user to make it by hand in Gmail.
+    assert "email.create_folder" in names
+    # The mail *action* family, and deleting folders, stay off the config surface.
     assert "email.move" not in names and "email.compose" not in names
+    assert "email.delete_folder" not in names
 
 
 def test_rule_create_refuses_unknown_route_folder(tmp_path) -> None:
@@ -212,3 +216,18 @@ def test_list_folders_from_the_chat_surface_targets_the_real_mailbox(tmp_path) -
     outcome = asyncio.run(runtime.tool_registry.invoke_tool(conversation_id, "run_1", "email.list_folders", {}))
     assert outcome.result is not None, outcome
     assert "Archive" in outcome.result.data["folders"]
+
+
+def test_create_folder_from_the_chat_surface_creates_it_in_the_real_mailbox(tmp_path) -> None:
+    """Asked to file mail into a folder that doesn't exist yet, the config/chat agent must
+    be able to create it in the user's real mailbox, then route to it."""
+    runtime, _, _ = seed_setup_runtime(tmp_path, admin_mode=False)
+    _give_mailbox_credentials(runtime)
+    conversation_id = _system_conversation(runtime)
+    outcome = asyncio.run(
+        runtime.tool_registry.invoke_tool(conversation_id, "run_1", "email.create_folder", {"name": "Family"})
+    )
+    assert outcome.result is not None, outcome
+    assert outcome.result.data["name"] == "Family"
+    listed = asyncio.run(runtime.tool_registry.invoke_tool(conversation_id, "run_2", "email.list_folders", {}))
+    assert "Family" in listed.result.data["folders"]

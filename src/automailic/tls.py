@@ -121,7 +121,8 @@ LOCAL_CA_DIR_ENV = "AUTOMAILIC_LOCAL_CA_DIR"
 #: "off" never runs ``security`` / ``certutil`` (the test suite sets it).
 OS_COMMANDS_ENV = "AUTOMAILIC_TLS_OS_COMMANDS"
 #: Bind hosts the managed certificate covers; any other bind keeps a plain self-signed one.
-LOOPBACK_BIND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", ""})
+#: ("" is deliberately absent: an empty bind host listens on every interface.)
+LOOPBACK_BIND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 CA_SCOPE = ("localhost", "127.0.0.1", "::1")
 _FIREFOX = (
     "Firefox keeps its own list: Settings > Privacy & Security > Certificates > View Certificates > "

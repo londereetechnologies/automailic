@@ -111,6 +111,17 @@ def register(app, deps):
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         if deps.runtime.rules_engine is None:
             raise HTTPException(status_code=503, detail="rules engine not configured")
+        # Only a watch, and only the caller's own: this route must not become a back door
+        # for deleting arbitrary rules (org-wide steps, other users' watches), which the
+        # /api/rules route guards with visibility + program-writer checks.
+        session = getattr(request.state, "session_record", None)
+        user_id = session.user_id if session is not None else await deps._acting_user_id(resolved_tenant_id)
+        try:
+            rule = await deps.runtime.rules_engine.get_rule(resolved_tenant_id, watch_id)
+        except Exception:  # noqa: BLE001 - unknown id (backend-specific not-found)
+            rule = None
+        if rule is None or "watch" not in rule.tags or f"user:{user_id}" not in rule.tags:
+            raise HTTPException(status_code=404, detail="watch not found")
         deleted = await deps.runtime.rules_engine.delete_rule(resolved_tenant_id, watch_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="watch not found")

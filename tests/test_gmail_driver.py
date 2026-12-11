@@ -398,8 +398,8 @@ def test_gmail_poll_changes_cursor_never_regresses() -> None:
     assert result.events == []
 
 
-def test_gmail_poll_changes_pagination_sets_fully_drained_false() -> None:
-    """T01.5: nextPageToken in /history response sets fully_drained=False."""
+def _paginated_history_driver():
+    """A driver whose /history answers in two pages (page 2 only with pageToken)."""
 
     class PaginatedHistoryFake(FakeGmailHttpClient):
         """Returns a nextPageToken on the first /history call."""
@@ -408,7 +408,8 @@ def test_gmail_poll_changes_pagination_sets_fully_drained_false() -> None:
             path = url.split("/gmail/v1/users/me", 1)[-1]
             if path == "/history" and method == "GET":
                 self.history_polls += 1
-                if self.history_polls == 1:
+                self.page_tokens = [*getattr(self, "page_tokens", []), (params or {}).get("pageToken")]
+                if not (params or {}).get("pageToken"):
                     # First page: one event + a nextPageToken.
                     self.messages["gm_2"] = gmail_payload(
                         "gm_2",
@@ -423,7 +424,7 @@ def test_gmail_poll_changes_pagination_sets_fully_drained_false() -> None:
                         json_body={
                             "historyId": "20",
                             "nextPageToken": "tok_page2",
-                            "history": [{"messagesAdded": [{"message": {"id": "gm_2"}}]}],
+                            "history": [{"id": "15", "messagesAdded": [{"message": {"id": "gm_2"}}]}],
                         },
                     )
                 # Second page: more events, no token.
@@ -439,7 +440,7 @@ def test_gmail_poll_changes_pagination_sets_fully_drained_false() -> None:
                     200,
                     json_body={
                         "historyId": "21",
-                        "history": [{"messagesAdded": [{"message": {"id": "gm_3"}}]}],
+                        "history": [{"id": "18", "messagesAdded": [{"message": {"id": "gm_3"}}]}],
                     },
                 )
             return await super().request(method, url, headers=headers, params=params, json_body=json_body, data=data)
@@ -450,20 +451,29 @@ def test_gmail_poll_changes_pagination_sets_fully_drained_false() -> None:
         sleep_func=_noop_sleep,
     )
     run(driver.connect(CredentialBundle(kind="oauth2", values={"access_token": "token"})))
+    return driver
 
-    # First call — the fake returns a nextPageToken.
+
+def test_gmail_poll_changes_walks_every_history_page() -> None:
+    """One poll drains all pages; the cursor reaches the head only after the last page
+    (jumping to page 1's historyId used to skip everything on page 2)."""
+    driver = _paginated_history_driver()
+    result = run(driver.poll_changes("mailbox_gmail", since_state="10"))
+    assert [event.provider_message_id for event in result.events] == ["gm_2", "gm_3"]
+    assert result.fully_drained is True
+    assert result.cursor == "21"
+    assert driver._http_client.page_tokens == [None, "tok_page2"]  # type: ignore[attr-defined]
+
+
+def test_gmail_poll_changes_page_cap_keeps_a_resumable_cursor(monkeypatch) -> None:
+    from automailic.drivers import gmail
+
+    monkeypatch.setattr(gmail, "_HISTORY_MAX_PAGES", 1)
+    driver = _paginated_history_driver()
     first = run(driver.poll_changes("mailbox_gmail", since_state="10"))
     assert first.fully_drained is False
-    assert first.cursor == "20"
-    assert len(first.events) == 1
-    assert first.events[0].provider_message_id == "gm_2"
-
-    # Second call with the updated cursor — no nextPageToken, so fully_drained=True.
-    second = run(driver.poll_changes("mailbox_gmail", since_state=first.cursor))
-    assert second.fully_drained is True
-    assert second.cursor == "21"
-    assert len(second.events) == 1
-    assert second.events[0].provider_message_id == "gm_3"
+    assert first.cursor == "15"  # last record processed, not the mailbox head
+    assert [event.provider_message_id for event in first.events] == ["gm_2"]
 
 
 def test_gmail_poll_changes_baseline_establishment_on_first_poll() -> None:

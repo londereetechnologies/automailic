@@ -65,6 +65,7 @@ from typing import Any, TypeVar
 
 from pydantic import Field, field_validator
 
+from automailic.snippets import preview_text
 from automailic._legacy import LEGACY_NAME
 from automailic.drivers.common import (
     build_mime_message,
@@ -287,9 +288,7 @@ def _html_to_plain(value: str) -> str:
 
 def _snippet(message: EmailMessage) -> str | None:
     text_body, html_body = extract_bodies(message)
-    source = text_body if text_body and text_body.strip() else _html_to_plain(html_body or "")
-    compact = " ".join(source.split())
-    return compact[:_SNIPPET_LENGTH] or None
+    return preview_text(text_body, html_body, _SNIPPET_LENGTH) or None
 
 
 def _plain_body(message: EmailMessage) -> str:

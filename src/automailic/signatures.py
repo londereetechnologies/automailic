@@ -72,6 +72,13 @@ def apply_signature(
     new_html = html_body
     if html_body is not None and not any(marker in html_body for marker in _SIGNATURE_HTML_MARKERS):
         sig_html = signature.html if (signature.html or "").strip() else _text_to_html(signature.text)
+        # The signature HTML can come from a tool argument or a rule default, i.e. from
+        # agent output an inbound email may have steered: reduce it to the same
+        # allowlist used for compose drafts so it can't smuggle scripts, forms, tracking
+        # iframes or javascript: links into every outgoing message.
+        from automailic.html_email import sanitize_html  # noqa: PLC0415 - avoid import cycle
+
+        sig_html = sanitize_html(sig_html, allow_style=True, allow_data_images=True)
         new_html = f'{html_body}<div {SIGNATURE_HTML_MARKER}="1">{sig_html}</div>'
 
     return new_text, new_html

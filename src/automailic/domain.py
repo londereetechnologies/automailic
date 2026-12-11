@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from automailic.snippets import clean_snippet
 
 
 def utc_now() -> datetime:
@@ -160,7 +162,13 @@ class MessageRecord(DomainModel):
     date: datetime = Field(default_factory=utc_now)
     in_reply_to: str | None = None
     references: list[str] = Field(default_factory=list)
+    # Previews, from least to most processed (``message_digest.py``): ``snippet`` is the
+    # opening of the visible text, always set at ingest; ``summary`` (at most two
+    # sentences) and ``brief`` (one sentence, at most 20 words) are written by a model
+    # after ingest when one is configured, and are None until then.
     snippet: str | None = None
+    summary: str | None = None
+    brief: str | None = None
     headers: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
     # Per-message classifier tags. Each inbound message is classified
@@ -183,6 +191,12 @@ class MessageRecord(DomainModel):
     # positions (email-representation-design §3.3). Built at ingest; replayed by
     # the prompt assembler. None when the message has no body/inline images.
     body_content_parts: list[dict[str, Any]] | None = None
+
+    @field_validator("snippet", "summary", "brief")
+    @classmethod
+    def _snippet_is_plain_text(cls, value: str | None) -> str | None:
+        # Shown verbatim in lists; also repairs snippets stored with markup.
+        return clean_snippet(value)
 
 
 # Agentic Inbox Search (docs/agentic-search.md §4.2): an ephemeral conversation kind.

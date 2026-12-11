@@ -691,6 +691,15 @@ class InvitationService:
             raise InvitationExpiredError(
                 f"invitation {inv.id} expired at {inv.expires_at.isoformat()}"
             )
+        # Never let an invitation rewrite an existing account: accepting with the id of a
+        # user who already exists (e.g. an admin) would replace their email and roles with
+        # the invitation's — an account takeover for anyone holding an invite token.
+        try:
+            existing = self._db.get_user(tenant_id, user_id)
+        except Exception:  # noqa: BLE001 - not found (any backend's not-found error)
+            existing = None
+        if existing is not None:
+            raise ValueError(f"user {user_id!r} already exists; an invitation cannot be accepted onto an existing account")
         # Provision the User record.
         user = User(
             id=user_id,

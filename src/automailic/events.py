@@ -9,7 +9,9 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, field_validator, model_serializer, model_validator
+
+from automailic.snippets import clean_snippet
 
 MAX_EVENT_PAYLOAD_BYTES = 64 * 1024
 
@@ -114,6 +116,12 @@ class EmailReceivedPayload(EventPayload):
     attachments: list[str] = Field(default_factory=list)
     flags: dict[str, bool] = Field(default_factory=dict)
     labels: list[str] = Field(default_factory=list)
+
+    @field_validator("snippet")
+    @classmethod
+    def _snippet_is_plain_text(cls, value: str) -> str:
+        # Shown verbatim in lists; also repairs events stored with a markup snippet.
+        return clean_snippet(value) or ""
 
 
 class EmailSentPayload(EventPayload):

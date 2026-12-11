@@ -148,7 +148,7 @@ def test_query_text_filter_and_output_schema(tmp_path) -> None:
     row = out["results"][0]
     assert set(row) == {
         "agent_message_id", "conversation_id", "mailbox_id", "subject",
-        "snippet", "from", "from_name", "date", "tags", "pending_tool", "score",
+        "snippet", "summary", "brief", "from", "from_name", "date", "tags", "pending_tool", "score",
         "provider_message_id", "source",
     }
     assert row["source"] == "index"

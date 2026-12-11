@@ -38,6 +38,9 @@ export interface ConversationSummary {
   important?: boolean;
   primary_participant?: string | null;
   snippet?: string | null;
+  // The newest received message's model-written previews (see lib/preview.ts).
+  summary?: string | null;
+  brief?: string | null;
   cursor?: string;
   admin_mode?: AdminModeState | null;
   // Count of agent replies (chat.agent) since the thread was last viewed — the
@@ -115,6 +118,9 @@ export interface MailMessageSummary {
   from_name?: string | null;
   subject?: string;
   snippet?: string;
+  // Model-written previews from the stored copy, when ingested (see lib/preview.ts).
+  summary?: string | null;
+  brief?: string | null;
   date?: string;
   received_at?: string;
   created_at?: string;
@@ -143,6 +149,8 @@ export interface ThreadMessage {
   subject?: string;
   date?: string | null;
   snippet?: string | null;
+  summary?: string | null;
+  brief?: string | null;
   unique_body?: string | null;
 }
 
@@ -581,6 +589,8 @@ export interface SearchResult {
   mailboxId: string;
   subject: string;
   snippet: string;
+  summary: string | null;
+  brief: string | null;
   from: string;
   fromName: string | null;
   date: string;

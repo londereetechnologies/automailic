@@ -12,11 +12,12 @@ from automailic.message_ids import agent_message_id
 from automailic.net_guard import is_safe_remote_url
 from automailic.persistence.base import PersistenceNotFoundError
 from automailic.rules import RuleEvaluationResult
+from automailic.snippets import preview_text
 from automailic.unique_content import extract_unique_body
 from datetime import datetime, timezone
 from email.utils import getaddresses, parsedate_to_datetime
 from typing import Any
-from automailic.conversation_manager.models import AttachmentFetcher, DEFAULT_REMOTE_IMAGE_MAX_BYTES, HTML_TAG_RE
+from automailic.conversation_manager.models import AttachmentFetcher, DEFAULT_REMOTE_IMAGE_MAX_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -362,11 +363,7 @@ class RepresentationMixin:
         return utc_now()
 
     def _snippet(self, raw_message: RawMessage) -> str:
-        if raw_message.text_body:
-            return " ".join(raw_message.text_body.split())[:200]
-        if raw_message.html_body:
-            return " ".join(HTML_TAG_RE.sub(" ", raw_message.html_body).split())[:200]
-        return ""
+        return preview_text(raw_message.text_body, raw_message.html_body, 200)
 
     def _first_address(self, header_value: str) -> str:
         addresses = self._addresses(header_value)

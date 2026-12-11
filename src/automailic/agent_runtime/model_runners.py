@@ -9,6 +9,7 @@ import time
 
 from automailic.classifier import ClassifySpec, classifier_instructions, classifier_output_model, output_to_tags
 from automailic.domain import ConversationRecord
+from automailic.message_digest import DIGEST_SYSTEM_PROMPT, MessageDigest
 from automailic.model_inputs import ANTHROPIC_FAMILY, ModelFamily, OPENAI_FAMILY, render_user_prompt
 from automailic.persistence.base import AsyncPersistenceDriver
 from automailic.prompt_assembly import PromptAssemblyResult
@@ -366,6 +367,19 @@ class PydanticAIModelRunner:
         result = await agent.run(prompt)
         return result.output
 
+    async def summarize_message(self, *, tenant_id: str, prompt: str) -> MessageDigest:
+        """One-shot, tool-free digest of an email (``message_digest.py``): a summary and a
+        brief. The email is passed as data; the output is only those two strings."""
+        del tenant_id  # model is bound at construction for this in-process runner
+        agent = _ar.Agent(
+            self._model,
+            output_type=MessageDigest,
+            system_prompt=DIGEST_SYSTEM_PROMPT,
+            defer_model_check=True,
+        )
+        result = await agent.run(prompt)
+        return result.output
+
 
 def _is_anthropic_endpoint(base_url: str | None) -> bool:
     """True for Anthropic's own API host (with or without the ``/v1`` compat suffix)."""
@@ -424,6 +438,12 @@ class ConfiguredPydanticAIModelRunner:
         model, family = await self._build_model(tenant_id)
         return await PydanticAIModelRunner(model, self._tool_registry, model_family=family).edit_draft(
             tenant_id=tenant_id, instruction=instruction, subject=subject, body_html=body_html, scope=scope
+        )
+
+    async def summarize_message(self, *, tenant_id: str, prompt: str) -> MessageDigest:
+        model, family = await self._build_model(tenant_id)
+        return await PydanticAIModelRunner(model, self._tool_registry, model_family=family).summarize_message(
+            tenant_id=tenant_id, prompt=prompt
         )
 
     async def _build_model(

@@ -13,7 +13,6 @@ import logging
 import urllib.parse
 from typing import Any, Literal
 
-from automailic.net_guard import is_private_host
 from automailic.tool_framework import (
     SKILL_GATED_TAG,
     ToolCategory,
@@ -26,6 +25,7 @@ from automailic.tool_schema import ToolInput
 
 logger = logging.getLogger(__name__)
 
+_MAX_REDIRECTS = 5
 _MAX_SNIPPET = 600
 
 
@@ -41,31 +41,41 @@ async def call_url(args: dict[str, Any], context: ToolExecutionContext) -> dict[
     method = str(args.get("method") or "get")
     if not url:
         return {"ok": False, "error": "url is required"}
-    # SSRF guard (same posture as the unsubscribe HTTP path): refuse non-http(s) schemes and
-    # literal loopback/private/link-local hosts — a hallmark of a malicious link lure. This is a
-    # string check (no DNS), so a hostname pointing at a private address isn't caught here; that's
-    # an accepted trade-off for public unsubscribe endpoints.
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or is_private_host(parsed.hostname):
-        return {
-            "ok": False,
-            "url": url,
-            "error": "refused: target is not a public http(s) URL (private/loopback host or bad scheme)",
-        }
+    # SSRF guard: http(s) only, no embedded credentials, and the host must RESOLVE only to
+    # public addresses (a name pointing at 127.0.0.1 / 169.254.169.254 / 10.x is refused,
+    # as are numeric forms like 2130706433). Redirects are followed by hand so every hop is
+    # re-checked, and the address actually connected to is verified after each request.
+    from automailic.net_guard import UnsafeUrlError, _check_connected_peer, check_fetch_url_resolved  # noqa: PLC0415
+
+    try:
+        await check_fetch_url_resolved(url)
+    except UnsafeUrlError as exc:
+        return {"ok": False, "url": url, "error": f"refused: target is not a public http(s) URL ({exc})"}
     try:
         import httpx
     except ImportError:  # pragma: no cover - httpx is a runtime dependency
         return {"ok": False, "url": url, "error": "HTTP client unavailable"}
     try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-            if method == "post_one_click":
-                response = await client.post(
-                    url,
-                    content=b"List-Unsubscribe=One-Click",
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                )
+        current = url
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            for _hop in range(_MAX_REDIRECTS + 1):
+                host, port, _allow = await check_fetch_url_resolved(current)
+                if method == "post_one_click" and current == url:
+                    response = await client.post(
+                        current,
+                        content=b"List-Unsubscribe=One-Click",
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                else:
+                    response = await client.get(current)
+                _check_connected_peer(response, host, port, frozenset())
+                location = response.headers.get("location")
+                if response.is_redirect and location:
+                    current = urllib.parse.urljoin(current, location)
+                    continue
+                break
             else:
-                response = await client.get(url)
+                return {"ok": False, "url": url, "method": method, "error": "too many redirects"}
         snippet = (response.text or "")[:_MAX_SNIPPET]
         return {
             "ok": response.status_code < 400,
@@ -75,6 +85,8 @@ async def call_url(args: dict[str, Any], context: ToolExecutionContext) -> dict[
             "final_url": str(response.url),
             "snippet": snippet,
         }
+    except UnsafeUrlError as exc:
+        return {"ok": False, "url": url, "method": method, "error": f"refused: {exc}"}
     except Exception as exc:  # network failure, invalid URL, TLS error, etc.
         return {"ok": False, "url": url, "method": method, "error": f"request error: {exc}"}
 

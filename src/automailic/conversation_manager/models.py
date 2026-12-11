@@ -57,6 +57,9 @@ class MailSummaryFields(ManagerModel):
     important: bool = False
     primary_participant: str | None = None
     snippet: str | None = None
+    # The newest received message's model-written previews (message_digest.py), if any.
+    summary: str | None = None
+    brief: str | None = None
     # Who took the most recent turn: "mail" (inbound email), "agent" (agent reply),
     # or "user" (operator chat). Drives the read-state dot's outline color.
     last_turn: str | None = None

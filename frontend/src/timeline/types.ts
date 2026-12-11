@@ -100,6 +100,8 @@ export type TimelineItem =
       fromName?: string;
       subject?: string;
       snippet?: string;
+      summary?: string;
+      brief?: string;
       attachments?: string[];
       flags?: Record<string, boolean>;
     }

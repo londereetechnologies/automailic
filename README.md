@@ -52,29 +52,25 @@ pip install -e ".[dev]"
 automailic --help
 ```
 
-Run the interactive setup wizard once to create a local workspace:
+Start automailic once to create a local workspace and open the web UI:
 
 ```bash
 automailic
 ```
 
-That's it. On first run (no server up yet) `automailic` walks you through a tiny
-terminal setup: it asks for your model **API base URL**, infers the model from
-it (`api.openai.com` → `gpt-5.4-mini`, `api.anthropic.com` → `claude-sonnet-4-6`,
-otherwise it asks), and takes your **API key** with hidden input — the key is
-echoed back only as a masked preview like `sk-…wxyz` and saved to
-`~/.automailic/sensitive-config.json`. Pasting the key here is safe; this setup is
-not part of any agent's context. Then it offers to start the server and opens the
-config UI in your browser.
+`automailic` never prompts in the terminal. It starts the server and opens the browser, where the
+config UI collects your model **API base URL**, infers the model from it (`api.openai.com` →
+`gpt-5.4-mini`, `api.anthropic.com` → `claude-sonnet-4-6`, otherwise it asks) and takes your
+**API key** in a secure form. Secrets are only ever typed into the browser, never into the
+terminal or to an agent, and are stored encrypted.
 
-Don't want the terminal flow? `automailic --serve` (or `automailic quickstart`)
-skips it, starts the server, and lets you configure the model + key in the web
-config UI instead.
+For a terminal chat instead, run `automailic chat` (with the server running). It asks for the
+base URL, then opens the same one-time secret page in your browser for the key.
 
 Once the server is running, the commands just open pages in your browser:
 
 ```bash
-automailic            # open the chat/config UI (or run terminal setup if no server)
+automailic            # open the chat/config UI (starting the server if needed)
 automailic plugin     # open the plugin page
 automailic serve      # (re)start the server using saved config
 ```
@@ -90,12 +86,10 @@ automailic rules delete <rule-id>
 automailic rules test --context-json '{"subject": "Hello"}' --rule-id <rule-id>
 ```
 
-To set things up without any prompts (useful for scripting):
+To save config without starting the server (useful for scripting; the key is still entered in the browser later):
 
 ```bash
-automailic chat --yes \
-  --agent-base-url https://api.anthropic.com \
-  --configure-only   # saves config, does not start the server
+automailic quickstart --configure-only --agent-base-url https://api.anthropic.com
 ```
 
 ## Quickstart — Web UI
@@ -157,7 +151,9 @@ server that other people reach over the network needs a real certificate instead
 
 ### Supplying the agent API key
 
-The config UI has a secure key input form. Alternatively, add the key to `~/.automailic/sensitive-config.json` (the wizard creates this file):
+Use the terminal wizard (above) or the config UI's secure key form; both write the key into the
+encrypted vault. For scripted setups you can instead put the key in
+`~/.automailic/sensitive-config.json` (`automailic status` shows the path):
 
 ```json
 {
@@ -171,7 +167,8 @@ The config UI has a secure key input form. Alternatively, add the key to `~/.aut
 }
 ```
 
-The path to this file is shown in `automailic status`.
+The next time automailic opens the workspace it imports the key into the vault and removes it
+from that file.
 
 ### Optional: a decision model for classify steps
 

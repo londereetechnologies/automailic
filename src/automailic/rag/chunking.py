@@ -42,8 +42,12 @@ def chunk_message(
     max_chars: int = DEFAULT_MAX_CHARS,
     overlap: int = DEFAULT_OVERLAP,
     markdown: bool = True,
+    summary: str | None = None,
 ) -> list[Chunk]:
-    """Chunk a message into ``[subject?, *body_chunks]`` with stable ``chunk_id``s.
+    """Chunk a message into ``[subject?, *body_chunks, summary?]`` with stable ``chunk_id``s.
+
+    The model-written ``summary`` (``message_digest.py``) goes last so adding it to an
+    already-indexed message only adds a chunk: the earlier ids keep their text.
 
     ``chunk_id`` is ``f"{doc_id}#{ordinal}"`` so re-chunking the same document yields the
     same ids (idempotent upsert). Email bodies default to markdown-aware splitting.
@@ -53,6 +57,9 @@ def chunk_message(
     if subject_text:
         texts.append(subject_text)
     texts.extend(chunk_text(body, max_chars=max_chars, overlap=overlap, markdown=markdown))
+    summary_text = (summary or "").strip()
+    if summary_text:
+        texts.append(summary_text)
     return [Chunk(chunk_id=f"{doc_id}#{i}", text=text, ordinal=i) for i, text in enumerate(texts)]
 
 

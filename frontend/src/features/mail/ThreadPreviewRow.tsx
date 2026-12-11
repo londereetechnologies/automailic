@@ -4,6 +4,7 @@ import { PaperclipIcon } from "@/components/icons";
 import { SenderAvatar, StatusDot, deriveThreadStatus } from "@/features/mail/StatusDot";
 import type { MailThread } from "@/features/mail/threads";
 import { formatListDate, senderAvatar, senderDisplay } from "@/lib/format";
+import { threadRowPreview } from "@/lib/preview";
 
 // A collapsed thread preview row in the list: a status dot + sender avatar anchor
 // the row, with sender / subject / snippet stacked beside them and an attachment
@@ -27,6 +28,9 @@ export function ThreadPreviewRow({
   const display = senderDisplay(m.from_name, m.from_address);
   const avatar = senderAvatar(m.from_name, m.from_address);
   const hasAttachment = thread.messages.some((msg) => msg.has_attachments);
+  // The stored conversation may hold more turns than this folder shows (e.g. sent replies).
+  const turns = Math.max(thread.messages.length, m.conversation?.message_count ?? 0);
+  const preview = threadRowPreview(m, turns);
   // The accent edge ties the row to its dot: blue for unread mail, brick for
   // agent attention (unread reply / working / awaiting approval). Read rows: none.
   const edge =
@@ -86,7 +90,7 @@ export function ThreadPreviewRow({
         <span className={`block truncate text-sm ${thread.unread ? "text-stone-900" : "text-stone-600"}`}>
           {m.subject || "(no subject)"}
         </span>
-        {m.snippet ? <span className="block truncate text-xs text-stone-400">{m.snippet}</span> : null}
+        {preview ? <span className="block truncate text-xs text-stone-400">{preview}</span> : null}
       </span>
     </button>
   );

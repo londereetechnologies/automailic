@@ -37,6 +37,8 @@ function toSearchResult(raw: Record<string, unknown>): SearchResult | null {
     mailboxId: String(raw.mailbox_id ?? ""),
     subject: String(raw.subject ?? ""),
     snippet: String(raw.snippet ?? ""),
+    summary: raw.summary != null ? String(raw.summary) : null,
+    brief: raw.brief != null ? String(raw.brief) : null,
     from: String(raw.from ?? ""),
     fromName: raw.from_name != null ? String(raw.from_name) : null,
     date: String(raw.date ?? ""),

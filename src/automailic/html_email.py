@@ -117,6 +117,8 @@ def sanitize_html(html_body: str, *, allow_style: bool = False, allow_data_image
         comment.extract()
 
     for tag in list(soup.find_all(True)):
+        if tag.decomposed:  # inside an element already dropped with its content
+            continue
         name = tag.name.lower()
         if name in DROP_WITH_CONTENT:
             tag.decompose()
@@ -262,6 +264,8 @@ def sanitize_for_display(html_body: str) -> str:
         comment.extract()
 
     for tag in list(soup.find_all(True)):
+        if tag.decomposed:  # inside an element already dropped with its content
+            continue
         name = tag.name.lower()
         if name in DISPLAY_DROP_WITH_CONTENT:
             tag.decompose()

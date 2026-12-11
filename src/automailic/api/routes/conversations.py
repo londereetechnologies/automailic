@@ -296,7 +296,9 @@ def register(app, deps):
             limit=limit,
             type_filter=deps.parse_event_types(type_filter),
         )
-        return {"events": [event.model_dump(mode="json") for event in events]}
+        dumped = [event.model_dump(mode="json") for event in events]
+        await deps.runtime.conversation_manager.attach_message_previews(resolved_tenant_id, dumped)
+        return {"events": dumped}
 
     @app.get("/api/conversations/{conversation_id}/events/stream")
     async def stream_conversation_events(
@@ -456,6 +458,8 @@ def register(app, deps):
                 "subject": record.subject,
                 "date": record.date.isoformat() if record.date else None,
                 "snippet": record.snippet,
+                "summary": record.summary,
+                "brief": record.brief,
                 "unique_body": record.unique_body,
             }
             for record in sorted(records, key=lambda r: r.date)

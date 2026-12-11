@@ -38,12 +38,16 @@ from automailic.rag.index import SqliteVectorIndex, VectorIndex
 from automailic.rag.indexer import RagIndexer
 from automailic.program.migrate import migrate_rule_rows
 from automailic.rules import ClassifyFn, RulesEngine
+from automailic.conversation_manager.base import SummarizeFn
+from automailic.message_digest import MessageDigest
 from automailic.security import (
     AsyncEncryptingPersistenceDriver,
     EncryptingPersistenceDriver,
     SecretVault,
+    InMemoryKeyProvider,
     resolve_key_provider,
 )
+from automailic.security.keyprovider import KEY_PROVIDER_ENV, MASTER_KEY_ENV
 from automailic.security.backup import BackupService, RateLimitedSnapshotter
 from automailic.backup_tools import BackupCoordinator, register_backup_tools
 from automailic.security_tools import register_security_tools
@@ -207,6 +211,7 @@ def build_runtime_services(
 
     decision_breaker = DecisionBreaker()
     conversation_manager.set_classifier(_program_classifier(active_model_runner, async_persistence, decision_breaker))
+    conversation_manager.set_summarizer(_message_summarizer(active_model_runner))
     tool_registry.set_policy_check_runner(policy_check_runner(async_persistence, breaker=decision_breaker))
     return RuntimeServices(
         persistence=async_persistence,
@@ -433,7 +438,21 @@ async def build_async_encrypting_persistence(async_driver: Any) -> AsyncEncrypti
     # The key provider for async drivers falls back to ``resolve_key_provider(None)`` because
     # async drivers (Postgres) have no ``_db_path`` attribute — env-key or keychain tiers are used.
     key_provider = resolve_key_provider(getattr(async_driver, "_db_path", None))
+    if isinstance(key_provider, InMemoryKeyProvider) and _is_durable_external_driver(async_driver):
+        # A durable database encrypted under a root key that dies with this process would
+        # make every stored secret unreadable after the next restart. Refuse to start.
+        raise RuntimeError(
+            "No durable root key for a Postgres-backed deployment: set "
+            f"{MASTER_KEY_ENV} (base64, 32 bytes) or {KEY_PROVIDER_ENV}=keychain. "
+            "Refusing to encrypt secrets under an in-memory key that would be lost on restart."
+        )
     return await AsyncEncryptingPersistenceDriver.create(async_driver, key_provider)
+
+
+def _is_durable_external_driver(driver: Any) -> bool:
+    from automailic.persistence.postgres_async import PostgresAsyncPersistenceDriver  # noqa: PLC0415
+
+    return isinstance(driver, PostgresAsyncPersistenceDriver)
 
 
 async def build_tenant_embedder(persistence: AsyncPersistenceDriver, tenant_id: str) -> Embedder | None:
@@ -539,6 +558,19 @@ def _program_classifier(model_runner: Any, persistence: Any, breaker: Any = None
     return ProgramClassifier(persistence, getattr(model_runner, "classify", None), breaker=breaker)
 
 
+def _message_summarizer(model_runner: Any) -> "SummarizeFn | None":
+    """The conversation manager's ``(tenant_id, prompt)`` summarize function for "smart"
+    ingestion (message_digest.py), or None when no model runner can write one."""
+    summarize = getattr(model_runner, "summarize_message", None)
+    if summarize is None:
+        return None
+
+    async def run(tenant_id: str, prompt: str) -> "MessageDigest":
+        return await summarize(tenant_id=tenant_id, prompt=prompt)
+
+    return run
+
+
 async def refresh_agent_runtime(runtime: RuntimeServices) -> None:
     active_model_runner: AgentModelRunner | None = None
     for tenant in await runtime.persistence.list_tenants():
@@ -562,6 +594,7 @@ async def refresh_agent_runtime(runtime: RuntimeServices) -> None:
         runtime.conversation_manager.set_classifier(
             _program_classifier(None, runtime.persistence, runtime.decision_breaker)
         )
+        runtime.conversation_manager.set_summarizer(None)
         return
 
     runtime.agent_runtime = AgentRuntime(
@@ -578,6 +611,7 @@ async def refresh_agent_runtime(runtime: RuntimeServices) -> None:
     runtime.conversation_manager.set_classifier(
         _program_classifier(active_model_runner, runtime.persistence, runtime.decision_breaker)
     )
+    runtime.conversation_manager.set_summarizer(_message_summarizer(active_model_runner))
 
 
 async def bootstrap_tenant(runtime: RuntimeServices, tenant_id: str) -> None:

@@ -35,6 +35,7 @@ class FakeSetupDriver:
         self.deleted: list[tuple[str, bool]] = []
         self.moved: list[tuple[str, str]] = []
         self.flags_by_id: dict[str, dict[str, bool]] = {}
+        self.created_folders: list[str] = []
 
     def connect(self, credentials: CredentialBundle) -> None:
         self.connected = True
@@ -168,7 +169,13 @@ class FakeSetupDriver:
         self.moved.append((provider_message_id, target_folder))
 
     def list_folders(self, mailbox_id: str) -> list[str]:
-        return ["INBOX", "Archive"]
+        return ["INBOX", "Archive", *self.created_folders]
+
+    def create_folder(self, mailbox_id: str, name: str, parent_id: str | None = None) -> str:
+        path = f"{parent_id}/{name}" if parent_id else name
+        if path not in self.created_folders:
+            self.created_folders.append(path)
+        return path
 
     def list_labels(self, mailbox_id: str) -> list[str]:
         return ["ops"]
