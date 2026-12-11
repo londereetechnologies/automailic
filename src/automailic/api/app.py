@@ -387,9 +387,18 @@ def create_app(
             runtime.setup_service.mcp_oauth.run_background_checks(), name="mcp-oauth-checks"
         )
         # --- end mcp oauth ---
+        # Web Push (automailic/push): alerts reach subscribed devices while the app is closed.
+        push_dispatcher = getattr(_.state, "push_dispatcher", None)
+        if push_dispatcher is not None:
+            try:
+                await push_dispatcher.start()
+            except Exception:  # noqa: BLE001 — push is best effort; never block startup
+                logger.exception("push: dispatcher failed to start")
         try:
             yield
         finally:
+            if push_dispatcher is not None:
+                await push_dispatcher.stop()
             if reconcile_task is not None and not reconcile_task.done():
                 reconcile_task.cancel()
             if not mcp_task.done():
@@ -1566,6 +1575,9 @@ def create_app(
 
     register_catalog(app, deps)
     register_org(app, deps)
+    from automailic.api.routes.push import register as register_push  # noqa: PLC0415
+
+    register_push(app, deps)
     # Claude Code bridge (docs/claude-code-bridge.md): app registrations + scoped app tokens,
     # delegated tasks, and the app-token gate middleware.
     from automailic.api.routes.bridge import register as register_bridge

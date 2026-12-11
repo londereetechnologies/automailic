@@ -62,13 +62,15 @@ function showAlert(data) {
   return self.registration.showNotification(title, {
     body: typeof data.body === "string" ? data.body : "",
     tag: typeof data.tag === "string" && data.tag ? data.tag : undefined,
+    // A re-fire of the same alert replaces its notification and alerts again.
+    renotify: typeof data.tag === "string" && data.tag ? true : undefined,
     icon: ICON_URL,
     badge: ICON_URL,
     data: { url: sameOriginUrl(data.url) },
   });
 }
 
-// Web Push (server side lands in a later phase). Payload: {title, body, url, tag}.
+// Web Push, sent by the server (src/automailic/push). Payload: {title, body, url, tag}.
 self.addEventListener("push", (event) => {
   let data = {};
   if (event.data) {
@@ -78,8 +80,18 @@ self.addEventListener("push", (event) => {
       data = { body: event.data.text() };
     }
   }
-  event.waitUntil(showAlert(data && typeof data === "object" ? data : {}));
+  event.waitUntil(showPushed(data && typeof data === "object" ? data : {}));
 });
+
+// With the app open but not focused, the page has usually shown this same alert already
+// (lib/notify.ts, same tag and text): showing it again would sound twice.
+async function showPushed(data) {
+  if (typeof data.tag === "string" && data.tag) {
+    const showing = await self.registration.getNotifications({ tag: data.tag });
+    if (showing.some((n) => n.title === data.title && n.body === (data.body || ""))) return;
+  }
+  return showAlert(data);
+}
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();

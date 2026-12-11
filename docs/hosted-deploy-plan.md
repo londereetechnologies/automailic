@@ -57,7 +57,7 @@
 | Confidential cells, attested key release | Starting | Confidential cells session |
 | Schema migrations | **Missing.** Schema is `CREATE … IF NOT EXISTS`, `SCHEMA_VERSION = 1`, no upgrade steps | `persistence/sqlite.py` |
 | Long-lived per-device sessions, device list, revoke | **Missing.** Sessions are 12 h, one kind | `auth.py` |
-| Web Push channel | **Missing** | Mobile session, phase 2 |
+| Web Push channel | Built (`src/automailic/push/`); device-session link pending | Mobile session, phase 2 |
 | Control plane | **Missing** | Unassigned |
 | Signed release image (cosign, SBOM, provenance) | In progress | Customer-hosted session, `release.yml` |
 | Dependency lock for reproducible builds | **Missing** | container-deployment.md §5 |
@@ -306,13 +306,29 @@ twice: once in the system browser and again in the window.
 
 ### 4.5 Notifications
 
-- **Web Push from the cell** (phase 2). Each cell gets its own VAPID key pair, with the private
-  key in the cell's own vault. It never goes near the control plane. VAPID only identifies the
-  sender; the payload itself is encrypted end to end. Devices register their push subscription with the cell. Alerts go straight from the
-  cell to the browser's push service, encrypted end to end by the Web Push protocol. This covers
-  Android, desktop browsers and installed iOS apps (16.4+). The phone's service worker already
-  has the `push` and `notificationclick` handlers. A per-device setting controls detail: "a reply
-  is waiting for approval" or the subject line.
+- **Web Push from the cell** (phase 2, **built**: `src/automailic/push/`). The cell sends alerts
+  straight to the browser's push service, with no extra dependency (RFC 8291 encryption and
+  RFC 8292 VAPID on `cryptography`). Covers Android, desktop browsers and installed iOS apps (16.4+).
+  - **Keys:** one VAPID key pair per tenant, made on first use. The private key is in the cell's
+    vault (`push.secret.vapid`). It never goes near the control plane. The payload is encrypted to
+    the device, so the push service relays only ciphertext.
+  - **Subscribing:** the Attention view's notification switch subscribes the device
+    (`GET /api/push/key`, `POST /api/push/subscriptions`, `.../remove`, `POST /api/push/test`).
+    Endpoints must be https URLs at a known browser push service (FCM, Mozilla, WNS, Apple). That
+    keeps a subscription from making the cell call arbitrary or internal hosts.
+  - **What is pushed:** an alert that needs someone (warning or critical, open, not snoozed),
+    once per firing. It goes only to subscribers who could see it in the app, checked against
+    live data at send time, so a removed user or a lost role stops pushes. 404/410 from the push
+    service removes the subscription. The service worker skips a push the open page has already
+    shown, so nothing sounds twice.
+  - **Operator setting:** `AUTOMAILIC_PUSH_CONTACT` (`mailto:` or `https:`) is the VAPID contact.
+    Without it, the cell's https origin is used. Never use a reserved name such as `.invalid`:
+    FCM answers it with a misleading 410, which would delete good subscriptions (found while
+    testing against real FCM).
+  - **Still to do:** link subscriptions to device sessions, so revoking a device stops its
+    pushes. Also a per-device detail setting ("a reply is waiting for approval" vs the subject).
+    Today the body is the alert's one-line reason. The alert store is in memory, so after a
+    restart a re-raised approval pushes once more.
 - **Desktop app:** native notifications from the open event stream, through the same `notify()`
   interface.
   - The shell supplies `window.automailicNotifier`, and a click calls `requestOpen(url)`.
@@ -469,8 +485,8 @@ specific to one cloud.
 ### Phase 2: phones and devices first-class (overlaps phase 1)
 
 - [ ] Device sessions with a device list and revoke (§4.4).
-- [ ] Web Push from the cell, wired into alerts through `notify()`; open the conversation from a
-      notification.
+- [x] Web Push from the cell, wired into alerts through `notify()`; open the conversation from a
+      notification. (Linking subscriptions to device sessions is still open.)
 - [ ] Desktop app signed, notarized, auto-updating, pointing at a cell.
 - [ ] `automailic login` device pairing and the slim CLI package.
 - **Exit:** a customer installs the phone app and the desktop app and connects Claude Code with no

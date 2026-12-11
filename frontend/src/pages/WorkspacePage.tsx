@@ -1889,7 +1889,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
           // stream, banded (Needs you / Watching / FYI), draining to a confident "all clear".
           <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3 md:p-4">
             <div className="mb-4 flex flex-col gap-3">
-              <DeviceNotifyToggle />
+              <DeviceNotifyToggle tenantId={tenantId} />
               <MyWatchesList tenantId={tenantId} />
             </div>
             <AttentionView
