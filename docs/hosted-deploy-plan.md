@@ -1,7 +1,9 @@
 # Hosted Automailic: deploy plan
 
 > **Status: PLAN (2026-12-11).** How we run Automailic as a hosted service. Each customer gets a
-> durable server, and phone, desktop, web and CLI apps connect to it as clients.
+> durable server, and phone, desktop, web and CLI apps connect to it as clients. **It is
+> provider-neutral:** it runs on Azure, GCP, AWS or a plain VM, with everything specific to one
+> cloud kept in one swappable layer (§4.0).
 > Builds on [container-deployment.md](container-deployment.md) (the image, on
 > `claude/containerized-cloud-deployment-66dafb`),
 > [hosted-zero-operator-access.md](hosted-zero-operator-access.md) (the threat model and the "cell"
@@ -57,7 +59,10 @@
 | Long-lived per-device sessions, device list, revoke | **Missing.** Sessions are 12 h, one kind | `auth.py` |
 | Web Push channel | **Missing** | Mobile session, phase 2 |
 | Control plane | **Missing** | Unassigned |
-| Reproducible image (dependency lock), signing, registry | **Missing** | container-deployment.md §5 |
+| Signed release image (cosign, SBOM, provenance) | In progress | Customer-hosted session, `release.yml` |
+| Dependency lock for reproducible builds | **Missing** | container-deployment.md §5 |
+| Provider-neutral platform layer (§4.0) | **Missing**; the app itself has no cloud SDK | Unassigned |
+| Worker environment strips cloud credentials | Azure names only; AWS and GCP missing | `bridge/spawn.py` (containerized branch) |
 
 ## 3. Decisions this plan makes
 
@@ -66,12 +71,21 @@ Each one can be reversed, but the rest of the plan assumes it.
 1. **One cell per customer, SQLite on a block disk, one replica.** The app needs exactly one
    process per workspace, and per-tenant cells are also the isolation story. No Postgres for
    hosting; the cell shape doesn't need it.
-2. **Azure.** It's where the container work, Entra sign-in, Key Vault and (later) confidential
-   containers with Secure Key Release already point.
-3. **AKS for cells, not Container Apps or App Service.** Those two put volumes on network file
-   shares (unsafe for SQLite WAL) and briefly overlap two replicas on deploy. Each cell is a
-   `StatefulSet` with `replicas: 1` and an Azure Disk `ReadWriteOnce` volume. A StatefulSet never
-   runs two pods for one ordinal, so an upgrade can't put two writers on one disk.
+2. **No lock-in to one cloud provider.** The app stays cloud-agnostic. It reads settings from
+   environment variables and contains no cloud SDK. The only cloud-specific code is a thin
+   **platform layer** of infrastructure code plus Kubernetes add-ons (§4.0), with one version
+   per cloud. Each version provides the same small set of named building blocks. We choose a
+   **first** provider to launch on, but nothing above the platform layer may depend on that
+   choice.
+3. **Kubernetes is where portability comes from, so cells run on managed Kubernetes** (AKS, GKE
+   or EKS), not on serverless container services. Azure Container Apps, App Service, Cloud Run
+   and Fargate with EFS all either keep volumes on network file shares (unsafe for SQLite WAL)
+   or briefly run two copies during a deploy.
+   - Each cell is a `StatefulSet` with `replicas: 1` and a `ReadWriteOnce` block volume.
+   - A StatefulSet never runs two pods for one ordinal, so an upgrade can't put two writers on
+     one disk.
+   - A plain VM running Docker Compose is the other supported shape: our phase 0 and
+     customer-hosted installs.
 4. **Each cell gets its own origin:** `https://<slug>.<cell-domain>`. Cookies, the PWA's install
    scope, Origin checks, Graph push URLs and per-cell certificates all work per origin with no
    path tricks. The control plane lives on a separate domain, so it can never read cell cookies.
@@ -83,28 +97,76 @@ Each one can be reversed, but the rest of the plan assumes it.
    one Entra app (multi-tenant registration), and each cell is pinned at provisioning to its
    customer's directory ID. That keeps the nOAuth protection the container work added.
 7. **Launch claim: "encrypted and isolated", not "we cannot read your data".** At launch, TLS ends
-   at our ingress and the master key comes from our Key Vault. The verifiable claim waits for
+   at our ingress and the master key comes from our secret store. The verifiable claim waits for
    confidential cells (phase 4). Marketing must say so.
 
 ## 4. The pieces
+
+### 4.0 Provider-neutral layers
+
+Everything above the platform layer uses only the neutral names in the second column. Each cloud
+module supplies them under those names.
+
+| Concern | Neutral interface the cell chart and the app use | Azure | GCP | AWS | Plain VM (phase 0, BYOC) |
+|---|---|---|---|---|---|
+| Image | OCI image by digest, cosign signature from `release.yml` (canonical copy in GHCR) | ACR via `cosign copy` | Artifact Registry | ECR | Pull from GHCR |
+| Compute | Kubernetes `StatefulSet`, 1 replica | AKS | GKE | EKS | Docker Compose |
+| Cell disk | StorageClass **`cell-disk`**: block, `ReadWriteOnce`, expandable | Azure Disk Premium SSD | PD balanced | EBS gp3 | Local or managed disk |
+| Snapshots | CSI `VolumeSnapshotClass` **`cell-snap`** | Azure Disk snapshots | PD snapshots | EBS snapshots | Disk snapshot or encrypted app backup |
+| Secrets | External Secrets Operator `ClusterSecretStore` **`cell-secrets`**, delivered to the container as an environment variable | Key Vault | Secret Manager | Secrets Manager | `.env` file, or the BYOC vault |
+| Workload identity | A ServiceAccount per cell, mapped to a cloud identity that can read only its own secret | Entra Workload ID | GKE Workload Identity | EKS Pod Identity | none |
+| Ingress and TLS | Gateway API or ingress-nginx, plus cert-manager (wildcard certificate via DNS-01) | any load balancer | any | any | Caddy |
+| DNS | external-dns | Azure DNS | Cloud DNS | Route 53 | any (or Cloudflare everywhere) |
+| Logs and metrics | OpenTelemetry Collector with the allowlist (§4.9) | Azure Monitor | Cloud Logging | CloudWatch | any backend |
+| Control-plane database | Postgres connection string | Azure Database for PostgreSQL | Cloud SQL | RDS | any |
+| Attested key release (phase 4 only) | New `KeyProvider` implementation, one per cloud, behind the existing protocol | Confidential containers + Secure Key Release | Confidential Space + Cloud KMS | Nitro Enclaves + KMS | not offered |
+
+Rules that keep it portable:
+
+- **No cloud SDK in `src/`.** Cloud services reach the app only as environment variables and
+  mounted files. The one planned exception is the phase 4 `KeyProvider`, and it sits behind an
+  interface that already exists (`security/keyprovider.py`).
+- **The cell Helm chart names only the neutral building blocks above.** Each cloud has a platform
+  module (OpenTofu/Terraform) that creates the cluster and outputs those names. Adding a cloud
+  means writing one module, with no change to the chart or the app.
+- **Some services don't depend on where we host.** Sign-in (Entra, Google), mail push (Graph
+  webhooks; Gmail needs a Google Cloud Pub/Sub topic), Web Push and the model provider work the
+  same on any cloud.
+- **Strip every cloud's credentials from worker processes, and block metadata endpoints in every
+  cell.**
+  - `bridge/spawn.py` removes Azure's names today. Add AWS's (`AWS_ACCESS_KEY_ID`,
+    `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
+    `AWS_CONTAINER_CREDENTIALS_*`, `AWS_CONTAINER_AUTHORIZATION_TOKEN*`) and GCP's
+    (`GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_*`).
+  - The chart sets `automountServiceAccountToken: false`.
+  - Every cell's NetworkPolicy blocks `169.254.0.0/16`, which covers the metadata endpoints on
+    all three clouds.
+- **Cells can move between clouds.** Moving one is a restore from the app's encrypted backup into
+  a fresh cell elsewhere. We rehearse it once, from phase 0's VM to the first cluster.
+- **A conformance test proves it.** CI installs the chart on kind, a throwaway Kubernetes cluster,
+  and runs the smoke test from §4.6. A cloud counts as supported only after the same chart and
+  smoke test pass on it.
 
 ### 4.1 Cells
 
 - **Image:** the containerized branch's image, built and signed **once** by the release workflow
   (`.github/workflows/release.yml`, from the customer-hosted session). It is built from a `v*`
   tag, signed keyless with cosign, and carries an SBOM and build-provenance record. It's
-  published to GHCR and copied to Azure Container Registry with `cosign copy`, which keeps the
+  published to GHCR and copied to the provider's registry with `cosign copy`, which keeps the
   signatures. Hosted cells and customer-hosted installs run the same signed image and verify
   the same signer, and are deployed **by digest**. A Python lock file is still needed for
   builds to be fully reproducible (containerized session: Dockerfile and `pyproject.toml`).
-- **Per cell:** namespace `cell-<slug>`, StatefulSet (1 replica), 8 GiB Premium SSD disk (grows),
-  NetworkPolicy (ingress only from the ingress controller; egress to the internet, but not to
-  other cells, the control plane, or the instance metadata endpoint), and a workload identity
-  that can read only its own Key Vault secret (`cell-<slug>-master-key`).
+- **Per cell:**
+  - namespace `cell-<slug>` and a StatefulSet with 1 replica;
+  - an 8 GiB `cell-disk` volume, which can grow;
+  - a NetworkPolicy: ingress only from the ingress controller; egress to the internet but not
+    to other cells, the control plane, or `169.254.0.0/16`;
+  - a workload identity that can read only its own secret, `cell-<slug>-master-key`, through
+    `cell-secrets`.
 - **Config:** `AUTOMAILIC_TLS_TERMINATED_BY_PROXY=1`, `AUTOMAILIC_FORWARDED_ALLOW_IPS=<ingress
   CIDR>`, Entra client ID plus the customer's directory ID, `AUTOMAILIC_OWNER_EMAIL`,
   `AUTOMAILIC_MAIL_WATCH_NOTIFICATION_URL=https://<slug>.<cell-domain>/…`. The model key comes
-  from the customer (set in the UI, stored in the vault) or from a platform key in Key Vault
+  from the customer (set in the UI, stored in the vault) or from a platform key in `cell-secrets`
   (decision 5 in §7).
 - **Size (estimate, to measure in phase 1):** 0.25–0.5 vCPU, 512 MiB–1 GiB per cell, so about
   10–15 cells per 4 vCPU / 16 GiB node. Mail volume and RAG indexing decide the real number.
@@ -129,9 +191,9 @@ A small, separate service with its own Postgres. It holds no tenant data.
   identities, not their workspace users.
 - **Cell directory:** `email domain or account → cell URL`. `GET /where?email=…` returns only a
   URL. This is what the desktop app, the CLI and the PWA's "find my server" screen call.
-- **Provisioner:** creates the namespace, Key Vault secret (a freshly generated master key; the
-  provisioner's custom role can set secrets but not read them), DNS record and
-  StatefulSet, then waits for `/ready`. Destroying a cell takes a final encrypted backup, then
+- **Provisioner:** creates the namespace, the master-key secret in the provider's secret store
+  (freshly generated; the provisioner's role can write secrets but not read them), the DNS
+  record and the StatefulSet, then waits for `/ready`. Destroying a cell takes a final encrypted backup, then
   deletes the disk and the key.
 - **Release rings:** which image digest each cell runs (§4.6).
 - **Later:** the desktop auto-update feed (static, signed), a status page, and the native push
@@ -191,7 +253,7 @@ One image serves every cell. One pipeline:
 1. CI (as today): tests, type check, frontend build, plus a check that the committed bundle is
    current.
 2. On a `v*` tag: `release.yml` builds, signs and publishes the image. We copy that digest into
-   ACR with `cosign copy` and record it as the **release candidate**. There is no second signing
+   the provider's registry with `cosign copy` and record it as the **release candidate**. There is no second signing
    pipeline: a build from `main` would carry a different signer identity, and customer-hosted
    verification would reject it.
 3. **Ring 0 (our own cell):** deploy at once and run a smoke test: sign-in, mailbox sync, one rule,
@@ -230,19 +292,20 @@ One image serves every cell. One pipeline:
 
 ### 4.8 Data safety
 
-- **Disk snapshots** every day and before every upgrade, kept 14 days, encrypted with Azure
-  customer-managed keys. Note: only secrets are app-encrypted today; mail rows are plaintext in
+- **Disk snapshots** (`cell-snap`) every day and before every upgrade, kept 14 days, encrypted
+  with the provider's customer-managed disk keys. Note: only secrets are app-encrypted today; mail rows are plaintext in
   SQLite. Encrypting the whole store per cell is phase 4 work.
 - **Customer-held backups:** the existing recovery-passphrase backup, offered in Settings, which
   we can never open.
 - **Restore rehearsal** each quarter, and before phase 1 opens: restore a cell from a snapshot
-  into a fresh namespace, using the key from Key Vault, and confirm `/ready` and the mail cursors.
+  into a fresh namespace, using the key from `cell-secrets`, and confirm `/ready` and the mail cursors.
 - **Mail-provider pushes:** Graph webhooks go straight to the cell's URL. Gmail push needs a
   Pub/Sub topic in a Google project we own, pushing to the cell.
 
 ### 4.9 Observability
 
-- Container logs and metrics go to Log Analytics through an **allowlist** exporter: status codes,
+- Container logs and metrics go through the OpenTelemetry Collector to the provider's log
+  service (or any backend), with an **allowlist**: status codes,
   timings, queue depth, watcher lag, error *types*. No subjects, addresses, bodies or prompts.
   The audit log stays in the cell, exportable by the customer.
 - Alerts: cell not ready for over 5 min, mail watcher lag over 15 min, disk over 80 %, certificate
@@ -252,11 +315,13 @@ One image serves every cell. One pipeline:
 
 ### Phase 0: our own cell (about 1 week)
 
-Run one cell for us, for real, on a small Azure VM with the containerized branch's compose file.
-Caddy in front, proxy mode, a real host name.
+Run one cell for us, for real, on a small VM on the first provider. It uses the containerized
+branch's compose file, with Caddy in front, proxy mode and a real host name. Nothing here is
+specific to one cloud.
 
 - [ ] Merge `fix/ci-green`, the containerized branch and the mobile branch.
-- [ ] VM, managed disk, DNS name, Key Vault master key; Entra app pinned to our directory.
+- [ ] VM, managed disk, DNS name, master key in the provider's secret store; Entra app pinned to
+      our directory.
 - [ ] Move the local workspace into it (container-deployment.md §4).
 - [ ] Run G7, the live Graph and Gmail checks (runbook §8). **Needs you.**
 - [ ] Install the PWA on a phone; point the desktop shell and Claude Code (bridge token) at it.
@@ -265,14 +330,22 @@ Caddy in front, proxy mode, a real host name.
 
 ### Phase 1: first customers, provisioned by hand (2–3 weeks)
 
-- [ ] AKS cluster (system plus cell node pool), ACR, ingress plus wildcard certificate, Log Analytics.
-- [ ] Helm chart for one cell, and a `provision-cell` script (namespace, key, DNS, chart, wait
-      for ready).
-- [ ] Dependency lock; copy `release.yml`'s signed image into ACR; deploy by digest and verify the signature.
+- [ ] Platform module for the first provider, built to the §4.0 contract: a managed Kubernetes
+      cluster (system plus cell node pool), a registry, `cell-disk`, `cell-snap`,
+      `cell-secrets`, workload identity, ingress, cert-manager, external-dns and the
+      OpenTelemetry Collector.
+- [ ] A provider-neutral Helm chart for one cell, and a `provision-cell` script (namespace, key,
+      DNS, chart, wait for ready).
+- [ ] Run the chart's conformance test on kind in CI.
+- [ ] Strip AWS and GCP credentials from worker processes, and block the metadata range in the
+      NetworkPolicy (§4.0).
+- [ ] Dependency lock; copy `release.yml`'s signed image into the registry; deploy by digest and
+      verify the signature.
 - [ ] Migration runner, version negotiation, and the shutdown check (§4.6).
 - [ ] Pin Google sign-in to our client ID.
 - [ ] Ring 0 and ring 1 upgrades, run by a script.
-- [ ] Move our cell from the VM to AKS (proves the migration path).
+- [ ] Move our cell from the VM to the cluster by backup and restore. This rehearses moving a cell
+      between hosts.
 - **Exit:** 3 customer cells live; one upgrade and one restore done on real cells.
 
 ### Phase 2: phones and devices first-class (overlaps phase 1)
@@ -294,32 +367,41 @@ Caddy in front, proxy mode, a real host name.
 
 ### Phase 4: the stronger promise
 
-- [ ] Confidential cells: confidential node pool (SEV-SNP), Secure Key Release bound to signed
-      image digests, a public release log, TLS passthrough, the whole store encrypted per cell
-      (Confidential cells session).
+- [ ] Confidential cells: confidential nodes (SEV-SNP/TDX), with keys released only to attested,
+      signed image digests, which needs one `KeyProvider` per cloud (§4.0). Also a public release
+      log, TLS passthrough, and the whole store encrypted per cell (Confidential cells session).
 - [ ] Customer-hosted (BYOC): Bicep for one VM in the customer's subscription. It has a managed
       disk, Key Vault, Caddy for TLS, and a start script that refuses an unsigned image. Built
-      by the Customer-hosted offering session, on `claude/zealous-ellis-ebd179`. A BYOC option
-      on AKS can later reuse the phase 1 cell chart with different values.
+      by the Customer-hosted offering session, on `claude/zealous-ellis-ebd179`. Templates for
+      other clouds come when a customer needs one. Since it's one VM running Compose, each
+      port is small. A BYOC option on Kubernetes can reuse the cell chart with different
+      values.
+- [ ] A second provider's platform module, passing the conformance test, when a customer or a
+      price difference calls for it.
 - [ ] Native phone apps and the push relay, if the PWA isn't enough.
 
 ## 6. Who owns what
 
 | Area | Session |
 |---|---|
-| Image, compose, proxy mode, `cli.py`, `auth.py` changes, Azure notes | Containerized deployment and cloud migration |
+| Image, compose, proxy mode, `cli.py`, `auth.py` changes, worker env stripping | Containerized deployment and cloud migration |
 | Cells on confidential compute, key release, store encryption | Confidential cells (hosted, no operator access) |
 | Release workflow (signed image, SBOM, provenance); BYOC Bicep for a VM | Customer-hosted offering (BYOC) |
 | Desktop shell, system-browser sign-in, auto-update | Local app desktop conversion |
 | `automailic login`, device-code pairing, bridge tokens | CLI client for remote service access |
 | PWA, device sessions, Web Push, `notify()`, this plan | Mobile app exploration |
 | Catch-up after downtime | Mail processing during server downtime |
-| Control plane, AKS and Helm, release pipeline, migrations | **Unassigned:** start a session when phase 1 begins |
+| Control plane, platform modules, cell Helm chart and conformance test, rings, migrations | **Unassigned:** start a session when phase 1 begins |
 
 ## 7. Decisions for you
 
-1. **Azure.** Confirm, or name another cloud. GCP Confidential Space is the simplest route to
-   phase 4's "key only for this image"; everything before phase 4 is portable.
+1. **First provider.** Everything else stays portable, so this is about launch convenience:
+   - **Azure:** the container docs and BYOC Bicep already target it, and Microsoft 365 customers
+     may prefer it.
+   - **GCP:** Confidential Space is the shortest path to phase 4, and Gmail push already needs a
+     Google project.
+   - **AWS:** the widest choice of regions and services.
+   - We could also start on a plain VM anywhere and decide at phase 1.
 2. **Domains.** One for the control plane and one for cells (e.g. `automailic.com` and
    `automailic.app`).
 3. **The launch claim.** Is "encrypted and isolated" enough to take paying customers, or does
