@@ -220,6 +220,8 @@ def test_proxy_mode_serves_http_but_always_enforces_sessions(tmp_path, monkeypat
     assert settings.force_secure_cookies is True
     assert captured["ssl_certfile"] is None and captured["ssl_keyfile"] is None
     assert captured["forwarded_allow_ips"] == "10.0.0.0/8"
+    # Open event streams must not hold SIGTERM until the orchestrator's 30 s SIGKILL.
+    assert captured["timeout_graceful_shutdown"] == cli.GRACEFUL_SHUTDOWN_SECONDS < 30
 
 
 def test_proxy_mode_refuses_an_operator_certificate(tmp_path, monkeypatch) -> None:
@@ -273,6 +275,30 @@ def test_bridge_worker_env_drops_server_and_cloud_identity_secrets() -> None:
             "IDENTITY_ENDPOINT": "http://localhost:42356/msi/token",
             "IDENTITY_HEADER": "h",
             "AZURE_CLIENT_SECRET": "s",
+            "AWS_ACCESS_KEY_ID": "AKIA",
+            "AWS_SECRET_ACCESS_KEY": "s",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://169.254.170.23/v1/credentials",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": "/var/run/secrets/token",
+            "AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/secrets/eks",
+            "GOOGLE_APPLICATION_CREDENTIALS": "/var/run/gcp.json",
+            "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "/var/run/gcloud",
         }
     )
     assert env == {"PATH": "/usr/bin", "HOME": "/data"}
+
+
+def test_bridge_worker_keeps_cloud_credentials_only_for_its_own_model_endpoint() -> None:
+    parent = {
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+        "AWS_ACCESS_KEY_ID": "AKIA",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/creds",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/var/run/gcp.json",
+        "IDENTITY_ENDPOINT": "http://localhost:42356/msi/token",
+        "AUTOMAILIC_MASTER_KEY": "root",
+    }
+    # A Bedrock-backed worker needs AWS credentials; it never gets another cloud's or the server's own.
+    assert worker_environment(parent) == {
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+        "AWS_ACCESS_KEY_ID": "AKIA",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/creds",
+    }

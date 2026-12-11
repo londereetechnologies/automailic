@@ -240,6 +240,7 @@ _WORKER_ENV_KEEP = frozenset(
     {
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
         "CLAUDE_CODE_SKIP_VERTEX_AUTH",
         "CLAUDE_CODE_OAUTH_TOKEN",
@@ -254,28 +255,71 @@ _WORKER_ENV_SESSION_NAMES = frozenset(
 )
 
 
-# The server's own secrets never reach a worker: the encryption root, env-injected upstream
-# keys, and a cloud host's managed-identity / service-principal credentials (Azure Container
-# Apps / App Service expose IDENTITY_ENDPOINT + IDENTITY_HEADER; a worker holding them could
-# mint tokens for every resource the server's identity can reach, e.g. its Key Vault).
+# The server's own secrets never reach a worker: the encryption root and env-injected upstream
+# keys. Nor does the host's cloud identity: a worker holding a managed-identity, workload-identity
+# or service-account credential could mint tokens for everything the server's identity can reach
+# (its Key Vault / Secrets Manager / Secret Manager, its disks and snapshots). Azure Container Apps
+# and App Service expose IDENTITY_ENDPOINT + IDENTITY_HEADER; ECS/EKS expose the
+# AWS_CONTAINER_CREDENTIALS_* endpoint and token; GKE/Cloud Run use GOOGLE_APPLICATION_CREDENTIALS.
+# The one exception: when the operator points the worker's Claude Code at that same cloud's model
+# endpoint (CLAUDE_CODE_USE_BEDROCK / _VERTEX / _FOUNDRY), it needs that cloud's credentials.
+# Stripping env vars does not block the instance metadata endpoint; a deployment closes that with
+# a network policy.
 _WORKER_ENV_SECRET_NAMES = frozenset(
     {
         "AUTOMAILIC_TOKEN",
         "AUTOMAILIC_MASTER_KEY",
         "AUTOMAILIC_LLM_API_KEY",
         "AUTOMAILIC_EMBEDDING_API_KEY",
-        "IDENTITY_ENDPOINT",
-        "IDENTITY_HEADER",
-        "IDENTITY_SERVER_THUMBPRINT",
-        "MSI_ENDPOINT",
-        "MSI_SECRET",
-        "AZURE_CLIENT_SECRET",
-        "AZURE_CLIENT_CERTIFICATE_PATH",
-        "AZURE_CLIENT_CERTIFICATE_PASSWORD",
-        "AZURE_FEDERATED_TOKEN_FILE",
     }
 )
 _WORKER_ENV_SECRET_PREFIXES = ("CLAUDE_PLUGIN_OPTION_", "AUTOMAILIC_SECRET__")
+# cloud: (switch that lets the worker keep them, exact names, prefixes)
+_WORKER_ENV_CLOUD_CREDENTIALS: tuple[tuple[str, frozenset[str], tuple[str, ...]], ...] = (
+    (
+        "CLAUDE_CODE_USE_FOUNDRY",
+        frozenset(
+            {
+                "IDENTITY_ENDPOINT",
+                "IDENTITY_HEADER",
+                "IDENTITY_SERVER_THUMBPRINT",
+                "MSI_ENDPOINT",
+                "MSI_SECRET",
+                "AZURE_CLIENT_SECRET",
+                "AZURE_CLIENT_CERTIFICATE_PATH",
+                "AZURE_CLIENT_CERTIFICATE_PASSWORD",
+                "AZURE_FEDERATED_TOKEN_FILE",
+            }
+        ),
+        (),
+    ),
+    (
+        "CLAUDE_CODE_USE_BEDROCK",
+        frozenset(
+            {
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SESSION_TOKEN",
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                "AWS_ROLE_ARN",
+                "AWS_BEARER_TOKEN_BEDROCK",
+            }
+        ),
+        ("AWS_CONTAINER_CREDENTIALS_", "AWS_CONTAINER_AUTHORIZATION_TOKEN"),
+    ),
+    (
+        "CLAUDE_CODE_USE_VERTEX",
+        frozenset({"GOOGLE_APPLICATION_CREDENTIALS"}),
+        ("CLOUDSDK_",),
+    ),
+)
+
+
+def _is_withheld_cloud_credential(key: str, parent: Mapping[str, str]) -> bool:
+    for switch, names, prefixes in _WORKER_ENV_CLOUD_CREDENTIALS:
+        if key in names or (prefixes and key.startswith(prefixes)):
+            return not parent.get(switch)
+    return False
 
 
 def worker_environment(parent: Mapping[str, str]) -> dict[str, str]:
@@ -284,6 +328,8 @@ def worker_environment(parent: Mapping[str, str]) -> dict[str, str]:
     env: dict[str, str] = {}
     for key, value in parent.items():
         if key in _WORKER_ENV_SECRET_NAMES or key.startswith(_WORKER_ENV_SECRET_PREFIXES):
+            continue
+        if _is_withheld_cloud_credential(key, parent):
             continue
         if (
             inside_session

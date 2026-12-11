@@ -689,6 +689,10 @@ def prompt_provider_config(config: LocalCliConfig, *, reason: str | None = None)
     return updated
 
 
+# How long `serve` waits for open requests (event streams included) after SIGTERM.
+GRACEFUL_SHUTDOWN_SECONDS = 5
+
+
 # --- Server settings from the environment (containers / cloud) --------------------------
 #
 # A container has no interactive setup step, so `serve` also reads its listen/TLS/owner
@@ -877,6 +881,10 @@ def launch_server(
             # the trusted proxy, not any peer (the old "*" was spoofable).
             proxy_headers=True,
             forwarded_allow_ips=config.forwarded_allow_ips,
+            # Event streams (/api/alerts/stream and the conversation streams) never end on
+            # their own, so without a cap uvicorn waits on them until the orchestrator's
+            # SIGKILL (30 s in Docker and Kubernetes). Cancel them after a short grace.
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
         )
     finally:
         close_runtime(runtime)

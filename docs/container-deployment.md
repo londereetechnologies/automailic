@@ -29,7 +29,7 @@ What the image does for you:
 | Unprivileged | Runs as uid 10001; code is root-owned; compose adds `read_only`, `cap_drop: [ALL]`, `no-new-privileges` |
 | Owner-only files | The entrypoint sets `umask 077`: databases (which hold mail content) and any key file are `0600` |
 | Health | Docker `HEALTHCHECK` on `/health`; `/ready` reports persistence + agent runtime |
-| Clean shutdown | SIGTERM goes straight to uvicorn (≈1 s) |
+| Clean shutdown | SIGTERM goes straight to uvicorn: ≈1 s when idle, ≈7 s when a UI holds an event stream open (`/api/alerts/stream` is cancelled after a 5 s grace and uvicorn logs that cancellation as `ERROR`; expected on every stop). Keep the orchestrator's grace period at 30 s. |
 
 ### Settings
 
@@ -117,9 +117,13 @@ leakage to subprocesses. **Storage and replica constraints decide which Azure se
 | Option | Fit | Notes |
 |---|---|---|
 | **Azure VM + Docker (this compose file)** | ✅ Best today | Managed disk for `/data`, in-app TLS with a real cert (or Caddy in front, proxy mode). Identical to the local Docker setup that was verified. |
-| **AKS, 1 replica, Azure Disk PVC** | ✅ | `strategy: Recreate` (never two pods on the disk), `ReadWriteOnce` volume, Key Vault CSI driver for `AUTOMAILIC_MASTER_KEY`. Ingress in proxy mode. |
+| **AKS, 1 replica, Azure Disk PVC** | ✅ | A `StatefulSet` with `replicas: 1`, or a Deployment with `strategy: Recreate` (never two pods on the disk); `ReadWriteOnce` volume; `runAsUser`/`fsGroup` 10001; Key Vault CSI driver for `AUTOMAILIC_MASTER_KEY`. Ingress in proxy mode. |
 | **Azure Container Apps** | ⚠️ Not until Postgres is wired | Ingress handles TLS (use proxy mode, `min=max=1` replica), Key Vault secret refs + managed identity are a good fit. But persistent volumes are Azure Files (network FS → SQLite risk), and a revision change briefly overlaps two replicas. |
 | **App Service for Containers** | ⚠️ Same as ACA | Persistent `/home` is network storage. |
+
+Other clouds follow the same rule. **GKE or EKS** with one replica on a block-storage `ReadWriteOnce`
+volume (Persistent Disk, EBS) fits exactly as AKS does. **Cloud Run** and **ECS Fargate with EFS**
+have the Container Apps problem: their persistent storage is a network file share.
 
 ### Secrets on Azure
 
@@ -129,9 +133,12 @@ leakage to subprocesses. **Storage and replica constraints decide which Azure se
 - Keep key loading behind `KeyProvider` (`security/keyprovider.py`). A future provider (e.g.
   Key Vault Secure Key Release on confidential containers) can replace the env-injected root
   without touching the rest.
-- Subprocesses can't reach the managed identity: spawned Claude Code bridge workers get an
-  environment without `AUTOMAILIC_MASTER_KEY`, `AUTOMAILIC_*` keys, `IDENTITY_ENDPOINT`/`IDENTITY_HEADER`,
-  `MSI_*` or `AZURE_CLIENT_*` (`bridge/spawn.py`). MCP stdio servers get a minimal environment
+- Subprocesses can't reach the host's cloud identity: spawned Claude Code bridge workers get an
+  environment without `AUTOMAILIC_MASTER_KEY`, `AUTOMAILIC_*` keys, or the cloud credentials:
+  Azure `IDENTITY_*`/`MSI_*`/`AZURE_CLIENT_*`, AWS access keys and `AWS_CONTAINER_*`/web-identity
+  tokens, Google `GOOGLE_APPLICATION_CREDENTIALS`/`CLOUDSDK_*` (`bridge/spawn.py`). The only
+  exception is a worker the operator points at that cloud's model endpoint
+  (`CLAUDE_CODE_USE_BEDROCK`, `_VERTEX` or `_FOUNDRY`), which keeps that one cloud's credentials. MCP stdio servers get a minimal environment
   (`mcp_sandbox.safe_env`). Outbound fetches driven by mail content block loopback and
   link-local addresses, which covers the instance metadata endpoint (`net_guard.py`).
 

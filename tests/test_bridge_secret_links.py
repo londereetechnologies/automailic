@@ -69,11 +69,14 @@ def test_model_key_through_a_one_time_link(tmp_path) -> None:
 
     page = client.get(path)
     assert page.status_code == 200 and "<form method='post'>" in page.text and "type='password'" in page.text
-    assert page.headers["cache-control"] == "no-store" and page.headers["referrer-policy"] == "no-referrer"
+    assert page.headers["cache-control"] == "no-store" and page.headers["referrer-policy"] == "same-origin"
     assert "default-src 'none'" in page.headers["content-security-policy"]
     assert client.get(path, headers=bearer(token)).status_code == 403  # an app token can never use the page
 
-    saved = client.post(path, content=f"field__api_key={SECRET}", headers=FORM)
+    # What a browser sends for this form: under "same-origin" the page's real Origin. Under the old
+    # "no-referrer" it sent ``Origin: null``, which the host/Origin guard refuses.
+    assert client.post(path, content=f"field__api_key={SECRET}", headers={**FORM, "Origin": "null"}).status_code == 403
+    saved = client.post(path, content=f"field__api_key={SECRET}", headers={**FORM, "Origin": "http://testserver"})
     assert saved.status_code == 200 and "Saved" in saved.text
     assert SECRET not in saved.text and SECRET not in link.text and SECRET not in page.text
     status = _status(client, token)
