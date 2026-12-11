@@ -423,6 +423,16 @@ def test_list_messages_pages_newest_first_and_search_filters(tmp_path) -> None:
         assert await subjects("in:Sent") == []
         assert await subjects("trip", folder="Archive") == []
 
+        # Paged search: newest first, a keyset cursor, and the full match count.
+        page, cursor, total = await driver.search_messages_page("primary", "highlands", folder="INBOX", page_size=2)
+        assert [item.subject for item in page] == ["Trip 4", "Trip 2"] and cursor and total == 4
+        deliver_local_message(tmp_path, AGENCY, _request("Trip 6", text="Highlands again"))
+        page, cursor, total = await driver.search_messages_page(
+            "primary", "highlands", folder="INBOX", page_cursor=cursor, page_size=2
+        )
+        assert [item.subject for item in page] == ["Trip 1", "Trip 0"] and cursor is None and total == 5
+        assert await driver.search_messages_page("primary", "in:Nowhere trip") == ([], None, 0)
+
     asyncio.run(scenario())
 
 

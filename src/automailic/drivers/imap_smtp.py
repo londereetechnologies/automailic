@@ -442,13 +442,35 @@ class ImapSmtpDriver(EmailDriver):
         the query is Gmail search syntax (``from:x is:unread older_than:1y``) answered by
         Gmail's own index; elsewhere ``from:`` / ``subject:`` prefixes or a full-text
         search. Results are fetched in bulk, never one message per round trip."""
+        items, _, _ = self.search_messages_page(
+            mailbox_id, query, folder=folder, page_cursor=page_cursor, page_size=_SEARCH_MAX_RESULTS,
+            with_bodies=True,
+        )
+        return items
+
+    def search_messages_page(
+        self,
+        mailbox_id: str,
+        query: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 50,
+        *,
+        with_bodies: bool = False,
+    ) -> tuple[list[Any], str | None, int]:
+        """One page of matches in ``folder``, newest first: ``(rows, next_cursor, total)``.
+        The cursor is the lowest UID already shown, so pages stay put as new mail arrives;
+        ``total`` counts every match in the folder."""
         self._ensure_mailbox(mailbox_id)
         folder_name = folder or self._config.inbox_folder
         self._select_folder(folder_name)
-        uids = self._search_query_uids(query)
-        filtered = [uid for uid in uids if page_cursor is None or int(uid) < int(page_cursor)]
-        newest = sorted(filtered, key=int, reverse=True)[:_SEARCH_MAX_RESULTS]
-        return self._list_items(folder_name, newest)
+        uids = sorted({int(uid) for uid in self._search_query_uids(query)}, reverse=True)
+        before = int(page_cursor) if page_cursor and str(page_cursor).isdigit() else None
+        remaining = [uid for uid in uids if before is None or uid < before]
+        size = max(1, int(page_size))
+        page = remaining[:size]
+        next_cursor = str(page[-1]) if len(remaining) > size else None
+        return self._list_items(folder_name, [str(uid) for uid in page], with_bodies=with_bodies), next_cursor, len(uids)
 
     def _search_query_uids(self, query: str | None) -> list[str]:
         criteria, literal = self._search_criteria(query)
