@@ -622,13 +622,16 @@ class MicrosoftGraphDriver(EmailDriver):
 
     async def move_message(
         self, mailbox_id: str, provider_message_id: str, target_folder: str
-    ) -> None:
+    ) -> str | None:
+        """Move one message; returns its new id (Graph gives a moved message a new id)."""
         self._ensure_mailbox(mailbox_id)
-        await self._request_json(
+        moved = await self._request_json(
             "POST",
             f"/me/messages/{provider_message_id}/move",
             json_body={"destinationId": await self._resolve_folder_id(mailbox_id, target_folder)},
         )
+        new_id = moved.get("id") if isinstance(moved, dict) else None
+        return new_id if isinstance(new_id, str) and new_id else None
 
     async def _resolve_folder_id(self, mailbox_id: str, folder: str) -> str:
         """Accept what callers actually have — a path as ``list_folders`` reports it
@@ -659,17 +662,17 @@ class MicrosoftGraphDriver(EmailDriver):
             return target
         raise ValueError(f"unknown folder: {folder}")
 
-    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
-        await self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
+    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> str | None:
+        return await self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
 
     async def delete_message(
         self, mailbox_id: str, provider_message_id: str, permanent: bool = False
-    ) -> None:
+    ) -> str | None:
         self._ensure_mailbox(mailbox_id)
         if permanent:
             await self._request_json("DELETE", f"/me/messages/{provider_message_id}")
-            return
-        await self.move_message(mailbox_id, provider_message_id, self._config.deleted_folder)
+            return None
+        return await self.move_message(mailbox_id, provider_message_id, self._config.deleted_folder)
 
     async def add_labels(
         self, mailbox_id: str, provider_message_id: str, labels: list[str]

@@ -1,6 +1,7 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 
-import { PaperclipIcon } from "@/components/icons";
+import { PaperclipIcon, StarIcon } from "@/components/icons";
+import { startMailDrag } from "@/features/mail/dragMail";
 import { SenderAvatar, StatusDot, deriveThreadStatus } from "@/features/mail/StatusDot";
 import type { MailThread } from "@/features/mail/threads";
 import { formatListDate, senderAvatar, senderDisplay } from "@/lib/format";
@@ -15,6 +16,7 @@ export function ThreadPreviewRow({
   dimmed,
   onClick,
   morph,
+  draggable = false,
 }: {
   thread: MailThread;
   dimmed: boolean;
@@ -22,12 +24,15 @@ export function ThreadPreviewRow({
   // When true, this row carries the shared morph name so a closing thread header morphs
   // back into it (T07.G4, reverse of the open morph).
   morph?: boolean;
+  // Drag the row onto a sidebar folder to move the thread there (see dragMail.ts).
+  draggable?: boolean;
 }) {
   const m = thread.latest;
   const status = deriveThreadStatus(thread.unread, m.conversation);
   const display = senderDisplay(m.from_name, m.from_address);
   const avatar = senderAvatar(m.from_name, m.from_address);
   const hasAttachment = thread.messages.some((msg) => msg.has_attachments);
+  const starred = thread.messages.some((msg) => msg.flags?.starred);
   // The stored conversation may hold more turns than this folder shows (e.g. sent replies).
   const turns = Math.max(thread.messages.length, m.conversation?.message_count ?? 0);
   const preview = threadRowPreview(m, turns);
@@ -56,14 +61,27 @@ export function ThreadPreviewRow({
     onClick();
   }
 
+  const [dragging, setDragging] = useState(false);
+
   return (
     <button
       ref={rowRef}
       type="button"
       onClick={handleOpen}
+      draggable={draggable}
+      onDragStart={(e) => {
+        const count = thread.messages.length;
+        startMailDrag(
+          e,
+          { ids: thread.messages.map((msg) => msg.provider_message_id) },
+          count > 1 ? `${m.subject || "(no subject)"} · ${count} messages` : m.subject || "(no subject)",
+        );
+        setDragging(true);
+      }}
+      onDragEnd={() => setDragging(false)}
       style={{ boxShadow: `inset 2px 0 0 0 ${edge}`, viewTransitionName: morph ? "ac-thread-card" : undefined }}
       className={`flex w-full items-start gap-3 border-b border-stone-100 px-4 py-3 text-left transition hover:bg-stone-50 ${
-        dimmed ? "opacity-60" : ""
+        dimmed || dragging ? "opacity-60" : ""
       }`}
     >
       <StatusDot status={status} className="mt-2.5" />
@@ -76,6 +94,17 @@ export function ThreadPreviewRow({
             {display}
           </span>
           <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-stone-400">
+            {starred ? (
+              <StarIcon
+                width={12}
+                height={12}
+                fill="currentColor"
+                aria-hidden={false}
+                aria-label="Starred"
+                role="img"
+                className="text-amber-500"
+              />
+            ) : null}
             {hasAttachment ? (
               <PaperclipIcon width={12} height={12} aria-hidden={false} aria-label="Has attachment" className="text-stone-400" />
             ) : null}

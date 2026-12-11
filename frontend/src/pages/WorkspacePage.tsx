@@ -18,6 +18,7 @@ import {
 } from "@/features/setup/ProviderSetupScreen";
 import { ExpandedThread } from "@/features/mail/ExpandedThread";
 import { ThreadPeek } from "@/features/mail/ThreadPeek";
+import { ThreadActions } from "@/features/mail/ThreadActions";
 import { ThreadPreviewRow } from "@/features/mail/ThreadPreviewRow";
 import { groupThreads, type MailThread } from "@/features/mail/threads";
 import { MailSyncButton } from "@/features/mail/MailSyncButton";
@@ -162,6 +163,24 @@ function keepStreamedPreviews(next: MailMessageSummary[], before: MailMessageSum
       : m;
   });
 }
+
+// The list is newest first; rows put back after a failed or undone move keep that order.
+function newestFirst(a: MailMessageSummary, b: MailMessageSummary): number {
+  return (
+    (Date.parse(b.received_at || b.date || b.created_at || "") || 0) -
+    (Date.parse(a.received_at || a.date || a.created_at || "") || 0)
+  );
+}
+
+// Taking mail out of the open folder: to the mailbox's archive, its trash, or a folder.
+type Relocation = { kind: "archive" } | { kind: "trash" } | { kind: "move"; target: FolderNode };
+// A message that left, and the id it has where it went (null: the server didn't say).
+type MovedMessage = { row: MailMessageSummary; at: string | null };
+const RELOCATION_WORDS: Record<Relocation["kind"], { done: string; verb: string; fail: string; where: string }> = {
+  archive: { done: "Archived", verb: "archived", fail: "archive it", where: "" },
+  trash: { done: "Moved", verb: "moved", fail: "move it to", where: "Trash" },
+  move: { done: "Moved", verb: "moved", fail: "move it to", where: "" },
+};
 
 export function WorkspacePage({ context }: WorkspacePageProps) {
   const tenantId = getQueryParam("tenantId") || context.default_tenant_id || "";
@@ -760,6 +779,214 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     } catch (err) {
       pushToast(err instanceof Error && err.message ? `Couldn't mark them read: ${err.message}` : "Couldn't mark them read.");
     }
+  }
+
+  // Where things stand now, for callbacks that outlive the render that made them (a
+  // toast's Undo runs seconds later, perhaps after the user opened another folder).
+  const latestMailRef = useRef({ mailboxId: currentMailboxId, folderId: currentFolder?.id ?? null, refresh: refreshCurrentFolderMessages });
+  latestMailRef.current = { mailboxId: currentMailboxId, folderId: currentFolder?.id ?? null, refresh: refreshCurrentFolderMessages };
+
+  // Drop cached lists of a mailbox's folders (all but `keep`), stale after mail moved.
+  function dropCachedFolderLists(mailboxId: string, keep?: string) {
+    for (const key of [...folderListCache.keys()]) {
+      const [cachedMailbox, cachedFolder] = key.split("\u0000");
+      if (cachedMailbox === mailboxId && cachedFolder !== keep) folderListCache.delete(key);
+    }
+  }
+
+  // Put rows back in the list (newest first), skipping any already there.
+  function restoreRows(rows: MailMessageSummary[]) {
+    if (!rows.length) return;
+    setMessages((prev) => {
+      const present = new Set(prev.map((m) => m.provider_message_id));
+      return [...prev, ...rows.filter((m) => !present.has(m.provider_message_id))].sort(newestFirst);
+    });
+    setMessagesTotal((total) => (total == null ? total : total + rows.length));
+  }
+
+  // Leave the open thread for the list at once (no close animation, no list refresh: the
+  // caller has just changed the list itself and a refresh could race its request).
+  function closeThreadNow() {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setThreadClosing(false);
+    setOpenThreadKey(null);
+  }
+
+  // Archive, trash or move messages of the open folder (a dragged thread, the open
+  // thread's toolbar). The rows leave the list at once; any the server couldn't take come
+  // back, with a toast. What did go can be undone from the toast: each message is moved
+  // back to this folder by the id the server says it has now.
+  async function relocateMessages(ids: string[], how: Relocation) {
+    const mailboxId = currentMailboxId;
+    const source = currentFolder;
+    if (!mailboxId || !source) return;
+    if (how.kind === "move" && how.target.id === source.id) return;
+    const wanted = new Set(ids);
+    const moving = messages.filter((m) => wanted.has(m.provider_message_id));
+    if (!moving.length) return;
+    const request = listRequestRef.current;
+    const movingIds = new Set(moving.map((m) => m.provider_message_id));
+    if (openedThread?.messages.some((m) => movingIds.has(m.provider_message_id))) closeThreadNow();
+    setMessages((prev) => prev.filter((m) => !movingIds.has(m.provider_message_id)));
+    setMessagesTotal((total) => (total == null ? total : Math.max(0, total - moving.length)));
+
+    const results = await Promise.allSettled(
+      moving.map((m) =>
+        apiRequest<{ provider_message_id?: string | null }>(
+          `/api/mail/${encodeURIComponent(mailboxId)}/messages/${encodeURIComponent(m.provider_message_id)}/${how.kind}`,
+          how.kind === "move" ? { method: "POST", tenantId, body: { folder: how.target.id } } : { method: "POST", tenantId },
+        ),
+      ),
+    );
+    const failed = moving.filter((_, i) => results[i].status === "rejected");
+    const moved: MovedMessage[] = moving.flatMap((row, i) => {
+      const result = results[i];
+      return result.status === "fulfilled" ? [{ row, at: result.value?.provider_message_id ?? null }] : [];
+    });
+
+    // The destination's cached list is stale now (the source's follows `messages`).
+    if (moved.length) {
+      dropCachedFolderLists(mailboxId, source.id);
+      void loadFolders(mailboxId);
+    }
+    const words = RELOCATION_WORDS[how.kind];
+    const where = how.kind === "move" ? how.target.name : words.where;
+    const undo = moved.some((m) => m.at)
+      ? { label: "Undo", onClick: () => void undoRelocation(mailboxId, source, moved) }
+      : undefined;
+
+    if (failed.length) {
+      // Put the rows back only if the user is still on the folder they came from.
+      if (request === listRequestRef.current) restoreRows(failed);
+      const reason = results.find((r): r is PromiseRejectedResult => r.status === "rejected")?.reason;
+      const detail = reason instanceof Error && reason.message ? `: ${reason.message}` : ".";
+      pushToast(
+        moved.length
+          ? `${words.done} ${moved.length} of ${moving.length} messages${where ? ` to ${where}` : ""}; the rest couldn't be ${words.verb}${detail}`
+          : `Couldn't ${words.fail}${where ? ` ${where}` : ""}${detail}`,
+        "error",
+        { action: undo, timeoutMs: 8000 },
+      );
+      return;
+    }
+    pushToast(
+      moved.length === 1
+        ? `${words.done}${where ? ` to ${where}` : ""}.`
+        : `${words.done} ${moved.length} messages${where ? ` to ${where}` : ""}.`,
+      "info",
+      { action: undo, timeoutMs: undo ? 8000 : undefined },
+    );
+  }
+
+  // Undo a relocation: move each message back to the folder it came from.
+  async function undoRelocation(mailboxId: string, source: { id: string; name: string }, moved: MovedMessage[]) {
+    const results = await Promise.allSettled(
+      moved.map(({ at }) =>
+        at
+          ? apiRequest<{ provider_message_id?: string | null }>(
+              `/api/mail/${encodeURIComponent(mailboxId)}/messages/${encodeURIComponent(at)}/move`,
+              { method: "POST", tenantId, body: { folder: source.id } },
+            )
+          : Promise.reject(new Error("the mail server didn't say where it went")),
+      ),
+    );
+    const back = moved.flatMap(({ row }, i) => {
+      const result = results[i];
+      // Rows come back under the id they have now; one whose new id is unknown comes
+      // back with the folder refresh below instead.
+      const id = result.status === "fulfilled" ? result.value?.provider_message_id : null;
+      return id ? [{ ...row, provider_message_id: id }] : [];
+    });
+    const undone = results.filter((r) => r.status === "fulfilled").length;
+    const latest = latestMailRef.current;
+    if (undone && latest.mailboxId === mailboxId) {
+      dropCachedFolderLists(mailboxId, latest.folderId === source.id ? source.id : undefined);
+      void loadFolders(mailboxId);
+      if (latest.folderId === source.id) {
+        restoreRows(back);
+        void latest.refresh(true);
+      }
+    }
+    if (undone < moved.length) {
+      const reason = results.find((r): r is PromiseRejectedResult => r.status === "rejected")?.reason;
+      const detail = reason instanceof Error && reason.message ? `: ${reason.message}` : ".";
+      pushToast(
+        undone
+          ? `Moved ${undone} of ${moved.length} messages back to ${source.name}; the rest couldn't be${detail}`
+          : `Couldn't move it back to ${source.name}${detail}`,
+      );
+      return;
+    }
+    pushToast(`Moved back to ${source.name}.`, "info");
+  }
+
+  // Mail dragged from the list onto a sidebar folder, or "Move to…" in the thread toolbar.
+  function moveMessagesToFolder(target: FolderNode, ids: string[]) {
+    return relocateMessages(ids, { kind: "move", target });
+  }
+
+  // Mark a thread read or unread: every message of it in this folder that isn't already.
+  // Marking the open thread unread returns to the list, or seeing it would mark it read.
+  async function setThreadRead(thread: MailThread, read: boolean) {
+    const mailboxId = currentMailboxId;
+    if (!mailboxId) return;
+    const changing = thread.messages.filter((m) => (m.flags?.read !== false) !== read);
+    const targets = changing.length ? changing : thread.messages;
+    const prior = new Map(targets.map((m) => [m.provider_message_id, m.flags]));
+    if (!read && thread.key === openThreadKey) closeThreadNow();
+    setMessages((prev) =>
+      prev.map((m) => (prior.has(m.provider_message_id) ? { ...m, flags: { ...m.flags, read } } : m)),
+    );
+    try {
+      await apiRequest(`/api/mail/${encodeURIComponent(mailboxId)}/mark-read`, {
+        method: "POST",
+        tenantId,
+        body: { ids: [...prior.keys()], read },
+      });
+      void loadFolders(mailboxId);
+      if (folderView.hide.includes(read ? "read" : "unread")) void refreshCurrentFolderMessages();
+    } catch (err) {
+      setMessages((prev) =>
+        prev.map((m) => (prior.has(m.provider_message_id) ? { ...m, flags: prior.get(m.provider_message_id) } : m)),
+      );
+      const detail = err instanceof Error && err.message ? `: ${err.message}` : ".";
+      pushToast(`Couldn't mark it ${read ? "read" : "unread"}${detail}`);
+    }
+  }
+
+  // Star a thread (its newest message, as most mail apps do) or unstar it (every starred
+  // message of it), via the per-message flags patch.
+  async function setThreadStarred(thread: MailThread, starred: boolean) {
+    const mailboxId = currentMailboxId;
+    if (!mailboxId) return;
+    const targets = starred ? [thread.latest] : thread.messages.filter((m) => m.flags?.starred);
+    if (!targets.length) return;
+    const prior = new Map(targets.map((m) => [m.provider_message_id, m.flags]));
+    setMessages((prev) =>
+      prev.map((m) => (prior.has(m.provider_message_id) ? { ...m, flags: { ...m.flags, starred } } : m)),
+    );
+    const results = await Promise.allSettled(
+      targets.map((m) =>
+        apiRequest(
+          `/api/mail/${encodeURIComponent(mailboxId)}/messages/${encodeURIComponent(m.provider_message_id)}/flags`,
+          { method: "POST", tenantId, body: { flags: { starred } } },
+        ),
+      ),
+    );
+    const failed = new Set(targets.filter((_, i) => results[i].status === "rejected").map((m) => m.provider_message_id));
+    if (failed.size) {
+      setMessages((prev) =>
+        prev.map((m) => (failed.has(m.provider_message_id) ? { ...m, flags: prior.get(m.provider_message_id) } : m)),
+      );
+      const reason = results.find((r): r is PromiseRejectedResult => r.status === "rejected")?.reason;
+      const detail = reason instanceof Error && reason.message ? `: ${reason.message}` : ".";
+      pushToast(`Couldn't ${starred ? "star" : "unstar"} it${detail}`);
+      return;
+    }
+    if (folderView.hide.includes(starred ? "flagged" : "unflagged")) void refreshCurrentFolderMessages();
   }
 
   function changeFolderView(next: FolderView) {
@@ -1537,6 +1764,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     () => threads.findIndex((t) => t.key === openThreadKey),
     [threads, openThreadKey],
   );
+  const openedThread = openThreadIndex >= 0 ? threads[openThreadIndex] : null;
   const prevThread = openThreadIndex > 0 ? threads[openThreadIndex - 1] : null;
   const nextThread =
     openThreadIndex >= 0 && openThreadIndex < threads.length - 1 ? threads[openThreadIndex + 1] : null;
@@ -1656,6 +1884,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
           setSidebarOpen(false);
           void selectFolder(node);
         }}
+        onDropMessages={(node, ids) => void moveMessagesToFolder(node, ids)}
       />
 
       {/* Main pane */}
@@ -1938,6 +2167,29 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
                       />
                     ) : null
                   }
+                  actions={
+                    openedThread ? (
+                      <ThreadActions
+                        unread={openedThread.unread}
+                        starred={openedThread.messages.some((m) => m.flags?.starred)}
+                        currentFolder={currentFolder}
+                        folders={folders}
+                        onArchive={() =>
+                          void relocateMessages(openedThread.messages.map((m) => m.provider_message_id), { kind: "archive" })
+                        }
+                        onTrash={() =>
+                          void relocateMessages(openedThread.messages.map((m) => m.provider_message_id), { kind: "trash" })
+                        }
+                        onToggleRead={() => void setThreadRead(openedThread, openedThread.unread)}
+                        onToggleStar={() =>
+                          void setThreadStarred(openedThread, !openedThread.messages.some((m) => m.flags?.starred))
+                        }
+                        onMove={(target) =>
+                          void moveMessagesToFolder(target, openedThread.messages.map((m) => m.provider_message_id))
+                        }
+                      />
+                    ) : null
+                  }
                   queuedMessage={queuedMessage}
                   failedMessage={failedMessage}
                   onRetryFailed={retryFailed}
@@ -1995,6 +2247,8 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
                       // During a close transition, the row matching the thread being closed
                       // carries the shared morph name so the header morphs back into it (G4).
                       morph={thread.key === morphThreadKey}
+                      // Drag onto a sidebar folder to move the thread (desktop; touch has no HTML5 drag).
+                      draggable={!isMobile}
                       // Stash the list scroll offset before the thread takes over, so
                       // collapsing back restores the user's place (see useLayoutEffect).
                       onClick={() => {

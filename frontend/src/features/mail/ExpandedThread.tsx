@@ -55,6 +55,7 @@ export function ExpandedThread({
   onSend,
   onStop,
   controls,
+  actions,
   queuedMessage,
   failedMessage,
   onRetryFailed,
@@ -97,6 +98,8 @@ export function ExpandedThread({
   // Conversation controls (automation mode / pause / complete) rendered beside the
   // subject in the header — kept outside the collapse button so they stay clickable.
   controls?: React.ReactNode;
+  // Mail actions on the thread (archive, trash, read, star, move) — ThreadActions.
+  actions?: React.ReactNode;
   // A type-ahead message queued while the agent is working (pending bubble).
   queuedMessage?: string | null;
   // A message whose send failed — rendered as a retryable failed bubble (Vitals).
@@ -194,8 +197,8 @@ export function ExpandedThread({
     // Thread-takeover: fills the pane (no fixed height). The scroller below is the pane's
     // ONLY scroller — emails grow in flow, nothing nests inside it (T07.F1).
     <div className="flex h-full min-h-0 min-w-0 flex-col bg-white">
-      <div className="ac-thread-card flex items-center justify-between gap-3 border-b border-stone-200 px-4 py-2.5 md:px-6">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="ac-thread-card flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-stone-200 px-4 py-2.5 md:flex-nowrap md:px-6">
+        <div className="flex min-w-0 flex-1 basis-full items-center gap-2 md:basis-auto">
           <button
             type="button"
             onClick={onCollapse}
@@ -214,7 +217,13 @@ export function ExpandedThread({
             />
           ) : null}
         </div>
-        {controls ? <div className="shrink-0">{controls}</div> : null}
+        {actions || controls ? (
+          // On a phone the actions take their own row under the subject.
+          <div className="flex shrink-0 items-center gap-2">
+            {actions}
+            {controls}
+          </div>
+        ) : null}
       </div>
       <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-y-contain px-4 py-4 md:px-6">
         {loading ? (

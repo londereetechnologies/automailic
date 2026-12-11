@@ -247,9 +247,11 @@ def test_mail_api_serves_the_local_mailbox_like_a_provider(workspace) -> None:
 
         sent = client.get("/api/mail/primary/messages", params={"folder": "Sent"}, headers=HEADERS).json()["messages"]
         assert [m["subject"] for m in sent] == ["Re: Quote request: Scottish Highlands"]
-        assert client.post(
+        moved = client.post(
             f"/api/mail/primary/messages/{provider_id}/move", json={"folder": "Archive"}, headers=HEADERS
-        ).status_code == 200
+        )
+        assert moved.status_code == 200
+        assert moved.json()["provider_message_id"] == provider_id  # sandbox ids survive a move
         tree = {node["name"]: node for node in client.get("/api/mail/primary/folders", headers=HEADERS).json()["tree"]}
         assert (tree["Inbox"]["total"], tree["Archive"]["total"], tree["Sent"]["total"]) == (0, 1, 1)
 

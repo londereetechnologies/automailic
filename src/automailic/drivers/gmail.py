@@ -352,25 +352,28 @@ class GmailApiDriver(EmailDriver):
 
     async def move_message(
         self, mailbox_id: str, provider_message_id: str, target_folder: str
-    ) -> None:
+    ) -> str | None:
         self._ensure_mailbox(mailbox_id)
         payload = await self._request_json("GET", f"/messages/{provider_message_id}", params={"format": "metadata"})
         existing = set(payload.get("labelIds") or [])
         remove_labels = [label for label in existing if label in {"INBOX", "TRASH", "SPAM", "SENT", "DRAFT"} and label != target_folder]
         await self._modify_labels(provider_message_id, add_labels=[target_folder], remove_labels=remove_labels)
+        return provider_message_id  # a Gmail message keeps its id when its labels change
 
-    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
+    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> str | None:
         self._ensure_mailbox(mailbox_id)
         await self._modify_labels(provider_message_id, add_labels=[], remove_labels=["INBOX"])
+        return provider_message_id
 
     async def delete_message(
         self, mailbox_id: str, provider_message_id: str, permanent: bool = False
-    ) -> None:
+    ) -> str | None:
         self._ensure_mailbox(mailbox_id)
         if permanent:
             await self._request_json("DELETE", f"/messages/{provider_message_id}")
-            return
+            return None
         await self._request_json("POST", f"/messages/{provider_message_id}/trash")
+        return provider_message_id
 
     async def add_labels(
         self, mailbox_id: str, provider_message_id: str, labels: list[str]
