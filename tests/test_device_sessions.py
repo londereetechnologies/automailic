@@ -436,3 +436,33 @@ def test_is_live_follows_revoke_and_expiry(tmp_path, monkeypatch) -> None:
 
         clock.advance(timedelta(days=31))  # never revoked, just left idle
         assert not live(idle)
+
+
+def test_revoke_hooks_run_after_the_device_is_signed_out(tmp_path) -> None:
+    import asyncio
+
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    persistence = ensure_async_persistence(runtime.persistence)
+    sessions = auth_module.AppSessionService(persistence)
+    seen: list[tuple[str, str]] = []
+
+    async def record(tenant_id: str, device_id: str) -> None:
+        seen.append((tenant_id, device_id))
+
+    async def broken(tenant_id: str, device_id: str) -> None:
+        raise RuntimeError("push store down")
+
+    devices = devices_module.DeviceService(persistence, sessions, on_revoke=[broken, record])
+
+    async def scenario() -> None:
+        token, session = await sessions.mint(
+            tenant_id="tenant_a", user_id="user_a", email="ops@example.com", mailbox_ids=[], auth_source="microsoft"
+        )
+        device, _ = await devices.remember(token, session, name="Phone", platform="pwa")
+        await devices.revoke("tenant_a", "user_a", device.id)
+        assert seen == [("tenant_a", device.id)]  # a failing hook doesn't stop the next one
+        assert not await devices.is_live("tenant_a", device.id)
+        with pytest.raises(AppAuthError):
+            await sessions.validate(token)
+
+    asyncio.run(scenario())

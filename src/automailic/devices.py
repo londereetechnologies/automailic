@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import logging
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -37,7 +39,12 @@ from automailic.auth import (
 from automailic.domain import utc_now
 from automailic.persistence.base import AsyncPersistenceDriver, PersistenceNotFoundError
 
+logger = logging.getLogger(__name__)
+
 DevicePlatform = Literal["pwa", "desktop", "browser"]
+#: Called with (tenant_id, device_id) after a device is revoked, e.g. to drop its push
+#: subscriptions. A failing callback is logged and never undoes or blocks the revoke.
+OnDeviceRevoked = Callable[[str, str], Awaitable[None]]
 
 DEVICE_KEY_PREFIX = "device."
 _EXCHANGE_KEY_PREFIX = "device.exchange."
@@ -88,9 +95,16 @@ def clean_device_name(name: str | None, platform: DevicePlatform) -> str:
 
 
 class DeviceService:
-    def __init__(self, persistence: AsyncPersistenceDriver, sessions: AppSessionService) -> None:
+    def __init__(
+        self,
+        persistence: AsyncPersistenceDriver,
+        sessions: AppSessionService,
+        *,
+        on_revoke: Iterable[OnDeviceRevoked] = (),
+    ) -> None:
         self._persistence = persistence
         self._sessions = sessions
+        self._on_revoke = list(on_revoke)
 
     # ------------------------------------------------------------------ records
 
@@ -230,6 +244,13 @@ class DeviceService:
         record.revoked_at = utc_now()
         record.session_keys = []
         await self._store(record)
+        for callback in self._on_revoke:
+            try:
+                await callback(tenant_id, device_id)
+            except Exception:  # noqa: BLE001 - the device is already signed out
+                logger.warning(
+                    "device revoke hook failed", exc_info=True, extra={"tenant_id": tenant_id, "component": "devices"}
+                )
 
     # ------------------------------------------------------------------ desktop handoff
 
