@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from automailic.domain import AutomationMode
 from automailic.runtime_bootstrap import AgentRuntimeProvider, DecisionProvider, EmbeddingProvider
 from automailic.setup_tools import McpServerManifest, ToolRegistrationManifest
@@ -10,12 +12,24 @@ from pydantic import BaseModel, ConfigDict, Field
 class ApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+class DeviceRenameRequest(ApiModel):
+    name: str
+
+
 class OAuthLoginRequest(ApiModel):
     """A provider access token captured by the browser sign-in (e.g. an MSAL popup).
     The server verifies it against the provider before minting a session — the token
     is proof, not the identity claim itself."""
 
     access_token: str
+    # Remember this device (automailic.devices): a long-lived device session instead of the
+    # 12 h default. ``device_platform`` labels it in the device list.
+    remember_device: bool = False
+    device_name: str | None = None
+    device_platform: Literal["pwa", "desktop", "browser"] = "browser"
+    # Native clients only (the desktop shell): also return the session token in the body so
+    # it can be kept in the OS keychain. Refused for browser requests (they send Origin).
+    return_token: bool = False
 
 class ApiSettings(ApiModel):
     local_mode: bool = True

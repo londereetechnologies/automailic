@@ -1,0 +1,359 @@
+"""Remembered devices (automailic.devices; docs/hosted-deploy-plan.md §4.4).
+
+Covers the device session's lifetime (30 days idle, sliding on use, 90 days at most), the
+device list / rename / revoke routes, and the desktop app's one-time sign-in code: single
+use, 60 seconds, dead once the device is revoked, and never usable across workspaces.
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+
+from automailic import auth as auth_module
+from automailic import devices as devices_module
+from automailic.api import ApiSettings, create_app
+from automailic.auth import AppAuthError, VerifiedIdentity
+from automailic.domain import utc_now
+
+from tests.support_bridge import bearer, register_app, seed_bridge_runtime
+from tests.support_setup_runtime import seed_setup_runtime
+
+
+class _Verifier:
+    """Maps a fake provider token to the identity it signs in as."""
+
+    def __init__(self, identities: dict[str, str]) -> None:
+        self._identities = identities
+
+    async def verify(self, access_token: str) -> VerifiedIdentity:
+        email = self._identities.get(access_token)
+        if email is None:
+            raise AppAuthError("provider did not accept the sign-in token")
+        return VerifiedIdentity(email=email, provider="microsoft")
+
+
+class _Clock:
+    """Moves ``utc_now`` for the session and device code paths."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.offset = timedelta()
+        real = utc_now
+        monkeypatch.setattr(auth_module, "utc_now", lambda: real() + self.offset)
+        monkeypatch.setattr(devices_module, "utc_now", lambda: real() + self.offset)
+
+    def advance(self, delta: timedelta) -> None:
+        self.offset += delta
+
+
+def _app(runtime, identities: dict[str, str] | None = None):
+    verifier = _Verifier(identities or {"tok-a": "ops@example.com"})
+    return create_app(runtime, ApiSettings(docs_enabled=False), identity_verifiers={"microsoft": verifier})
+
+
+def _sign_in(client: TestClient, *, tenant: str = "tenant_a", access_token: str = "tok-a", **extra) -> dict:
+    response = client.post(
+        "/api/auth/oauth/microsoft",
+        headers={"X-Tenant-Id": tenant},
+        json={"access_token": access_token, **extra},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _desktop_sign_in(client: TestClient, **extra) -> tuple[str, dict]:
+    """What the desktop shell does: remember the device and keep the token (no cookie jar)."""
+    body = _sign_in(
+        client, remember_device=True, device_platform="desktop", device_name="Work laptop", return_token=True, **extra
+    )
+    client.cookies.clear()
+    return body["token"], body["session"]
+
+
+def _csrf(client: TestClient) -> dict[str, str]:
+    return {"X-CSRF-Token": client.cookies.get("ac_csrf") or ""}
+
+
+def _code(client: TestClient, token: str) -> str:
+    response = client.post("/api/auth/devices/exchange-code", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["path"].startswith("/auth/device-exchange?code=")
+    return body["code"]
+
+
+# --------------------------------------------------------------------------- #
+# Sign-in and lifetime
+# --------------------------------------------------------------------------- #
+
+def test_ordinary_sign_in_is_unchanged(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    with TestClient(_app(runtime)) as client:
+        session = _sign_in(client)["session"]
+        assert session["device_id"] is None
+        assert client.get("/api/auth/me").status_code == 200
+        assert client.get("/api/auth/devices").json() == {"devices": []}
+
+
+def test_remembered_phone_gets_a_long_session_and_lists_as_current(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    with TestClient(_app(runtime)) as client:
+        login = client.post(
+            "/api/auth/oauth/microsoft",
+            headers={"X-Tenant-Id": "tenant_a"},
+            json={"access_token": "tok-a", "remember_device": True, "device_platform": "pwa", "device_name": "  Pixel  "},
+        )
+        assert login.status_code == 200
+        session = login.json()["session"]
+        assert session["device_id"]
+        # The cookie lives to the 90-day cap; the server enforces the 30-day idle window.
+        assert "Max-Age=7775" in login.headers["set-cookie"] or "Max-Age=7776" in login.headers["set-cookie"]
+
+        devices = client.get("/api/auth/devices").json()["devices"]
+        assert [(d["name"], d["platform"], d["current"]) for d in devices] == [("Pixel", "pwa", True)]
+        assert devices[0]["id"] == session["device_id"]
+
+
+def test_device_session_slides_on_use_and_ends_when_idle(tmp_path, monkeypatch) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    clock = _Clock(monkeypatch)
+    with TestClient(_app(runtime)) as client:
+        _sign_in(client, remember_device=True, device_platform="pwa")
+        # Used every 25 days: each use pushes the 30-day idle window forward.
+        for _ in range(3):
+            clock.advance(timedelta(days=25))
+            assert client.get("/api/auth/me").status_code == 200
+        # Then left alone for 31 days: signed out.
+        clock.advance(timedelta(days=31))
+        assert client.get("/api/auth/me").status_code == 401
+
+
+def test_device_session_ends_at_ninety_days_however_often_it_is_used(tmp_path, monkeypatch) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    clock = _Clock(monkeypatch)
+    with TestClient(_app(runtime)) as client:
+        _sign_in(client, remember_device=True, device_platform="pwa")
+        for _ in range(8):  # 80 days of daily-ish use
+            clock.advance(timedelta(days=10))
+            assert client.get("/api/auth/me").status_code == 200
+        clock.advance(timedelta(days=10, minutes=1))  # past day 90
+        assert client.get("/api/auth/me").status_code == 401
+
+
+def test_web_session_still_ends_after_twelve_hours(tmp_path, monkeypatch) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    clock = _Clock(monkeypatch)
+    with TestClient(_app(runtime)) as client:
+        _sign_in(client)
+        clock.advance(timedelta(hours=11))
+        assert client.get("/api/auth/me").status_code == 200
+        clock.advance(timedelta(hours=2))  # no sliding for ordinary sessions
+        assert client.get("/api/auth/me").status_code == 401
+
+
+def test_browser_cannot_ask_for_the_token_in_the_body(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    with TestClient(_app(runtime)) as client:
+        response = client.post(
+            "/api/auth/oauth/microsoft",
+            headers={"X-Tenant-Id": "tenant_a", "Origin": "http://testserver"},
+            json={"access_token": "tok-a", "remember_device": True, "return_token": True},
+        )
+        assert response.status_code == 400
+        # And a plain web sign-in can't either.
+        response = client.post(
+            "/api/auth/oauth/microsoft",
+            headers={"X-Tenant-Id": "tenant_a"},
+            json={"access_token": "tok-a", "return_token": True},
+        )
+        assert response.status_code == 400
+
+
+# --------------------------------------------------------------------------- #
+# Rename / revoke
+# --------------------------------------------------------------------------- #
+
+def test_rename_and_revoke_a_device(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    app = _app(runtime)
+    with TestClient(app) as phone, TestClient(app) as laptop:
+        phone_device = _sign_in(phone, remember_device=True, device_platform="pwa")["session"]["device_id"]
+        _sign_in(laptop, remember_device=True, device_platform="browser", device_name="Laptop")
+
+        renamed = laptop.patch(f"/api/auth/devices/{phone_device}", json={"name": "Old phone"}, headers=_csrf(laptop))
+        assert renamed.status_code == 200
+        assert renamed.json()["device"]["name"] == "Old phone"
+
+        # The laptop signs the phone out: every phone session ends, the laptop's doesn't.
+        revoked = laptop.post(f"/api/auth/devices/{phone_device}/revoke", headers=_csrf(laptop))
+        assert revoked.json() == {"ok": True, "signed_out": False}
+        assert phone.get("/api/auth/me").status_code == 401
+        assert laptop.get("/api/auth/me").status_code == 200
+        names = [d["name"] for d in laptop.get("/api/auth/devices").json()["devices"]]
+        assert names == ["Laptop"]
+
+        # Revoking twice, or renaming a revoked device, is a 404.
+        assert laptop.post(f"/api/auth/devices/{phone_device}/revoke", headers=_csrf(laptop)).status_code == 404
+        assert laptop.patch(f"/api/auth/devices/{phone_device}", json={"name": "x"}, headers=_csrf(laptop)).status_code == 404
+
+
+def test_revoking_this_device_signs_it_out(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    with TestClient(_app(runtime)) as client:
+        device = _sign_in(client, remember_device=True, device_platform="pwa")["session"]["device_id"]
+        response = client.post(f"/api/auth/devices/{device}/revoke", headers=_csrf(client))
+        assert response.json() == {"ok": True, "signed_out": True}
+        assert client.get("/api/auth/me").status_code == 401
+
+
+def test_signing_out_on_a_remembered_device_forgets_it(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    app = _app(runtime)
+    with TestClient(app) as shell, TestClient(app) as window, TestClient(app) as other:
+        token, _ = _desktop_sign_in(shell)
+        assert window.get(f"/auth/device-exchange?code={_code(shell, token)}", follow_redirects=False).status_code == 303
+        _sign_in(other)
+        # Sign out from the desktop window: the shell's keychain token ends with it.
+        assert window.post("/api/auth/logout", headers=_csrf(window)).status_code == 200
+        assert shell.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+        assert other.get("/api/auth/devices").json() == {"devices": []}
+
+
+def test_device_routes_need_a_signed_in_person(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    with TestClient(_app(runtime)) as client:
+        assert client.get("/api/auth/devices").status_code == 401
+        assert client.post("/api/auth/devices/whatever/revoke").status_code == 401
+
+
+def test_app_tokens_cannot_manage_devices(tmp_path) -> None:
+    runtime, *_ = seed_bridge_runtime(tmp_path)
+    _, app_token = register_app(runtime)
+    with TestClient(_app(runtime)) as client:
+        for method, path in (
+            ("GET", "/api/auth/devices"),
+            ("POST", "/api/auth/devices/x/revoke"),
+            ("POST", "/api/auth/devices/exchange-code"),
+        ):
+            response = client.request(method, path, headers=bearer(app_token))
+            assert response.status_code in (401, 403), (path, response.status_code)
+
+
+# --------------------------------------------------------------------------- #
+# Desktop sign-in handoff
+# --------------------------------------------------------------------------- #
+
+def test_exchange_code_signs_the_window_in_once(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    app = _app(runtime)
+    with TestClient(app) as shell, TestClient(app) as window, TestClient(app) as thief:
+        token, session = _desktop_sign_in(shell)
+        code = _code(shell, token)
+
+        response = window.get(f"/auth/device-exchange?code={code}", follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == "/ui?tenantId=tenant_a"
+        assert response.headers["cache-control"] == "no-store"
+        assert window.cookies.get("ac_session") and window.cookies.get("ac_csrf")
+        me = window.get("/api/auth/me")
+        assert me.status_code == 200 and me.json()["user_id"] == "user_a"
+
+        # The window's session belongs to the same device: one row in the list.
+        devices = window.get("/api/auth/devices").json()["devices"]
+        assert [(d["id"], d["platform"], d["current"]) for d in devices] == [(session["device_id"], "desktop", True)]
+
+        # Used twice: refused, and no cookie is set.
+        again = thief.get(f"/auth/device-exchange?code={code}", follow_redirects=False)
+        assert again.status_code == 400
+        assert "ac_session" not in again.cookies
+        assert thief.get("/api/auth/me").status_code == 401
+
+
+def test_expired_exchange_code_is_refused(tmp_path, monkeypatch) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    clock = _Clock(monkeypatch)
+    app = _app(runtime)
+    with TestClient(app) as shell, TestClient(app) as window:
+        token, _ = _desktop_sign_in(shell)
+        code = _code(shell, token)
+        clock.advance(timedelta(seconds=61))
+        response = window.get(f"/auth/device-exchange?code={code}", follow_redirects=False)
+        assert response.status_code == 400
+        assert "expired" in response.text
+        assert window.get("/api/auth/me").status_code == 401
+
+
+def test_exchange_after_revoke_is_refused_and_window_sessions_end(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    app = _app(runtime)
+    with TestClient(app) as shell, TestClient(app) as window, TestClient(app) as phone:
+        token, session = _desktop_sign_in(shell)
+        assert window.get(f"/auth/device-exchange?code={_code(shell, token)}", follow_redirects=False).status_code == 303
+        pending = _code(shell, token)
+
+        _sign_in(phone, remember_device=True, device_platform="pwa")
+        assert phone.post(f"/api/auth/devices/{session['device_id']}/revoke", headers=_csrf(phone)).status_code == 200
+
+        # The window, the shell's token and the unspent code all die with the device.
+        assert window.get("/api/auth/me").status_code == 401
+        assert shell.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+        assert window.get(f"/auth/device-exchange?code={pending}", follow_redirects=False).status_code == 400
+        assert shell.post("/api/auth/devices/exchange-code", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+def test_only_the_desktop_shell_can_ask_for_a_code(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    with TestClient(_app(runtime)) as client:
+        # A web page (cookie session) can't mint codes, even a remembered one.
+        _sign_in(client, remember_device=True, device_platform="pwa")
+        assert client.post("/api/auth/devices/exchange-code", headers=_csrf(client)).status_code == 403
+        client.cookies.clear()
+        # No token at all.
+        assert client.post("/api/auth/devices/exchange-code").status_code == 401
+        # Nor can a browser sending Origin, even with a device token.
+        device_token, _ = _desktop_sign_in(client)
+        response = client.post(
+            "/api/auth/devices/exchange-code",
+            headers={"Authorization": f"Bearer {device_token}", "Origin": "http://testserver"},
+        )
+        assert response.status_code == 403
+
+
+def test_bad_exchange_codes_are_refused(tmp_path) -> None:
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    with TestClient(_app(runtime)) as client:
+        for code in ("", "nodot", "tenant_a.not-a-real-code", "<script>.x"):
+            response = client.get("/auth/device-exchange", params={"code": code}, follow_redirects=False)
+            assert response.status_code == 400
+            assert "<script>" not in response.text
+
+
+# --------------------------------------------------------------------------- #
+# Workspaces stay apart
+# --------------------------------------------------------------------------- #
+
+def test_devices_and_codes_do_not_cross_workspaces(tmp_path) -> None:
+    runtime, *_ = seed_bridge_runtime(tmp_path, extra_tenant=True)
+    app = _app(runtime, {"tok-a": "ops@example.com", "tok-b": "b@example.com"})
+    with TestClient(app) as a_shell, TestClient(app) as a, TestClient(app) as b, TestClient(app) as b_window:
+        a_token, a_session = _desktop_sign_in(a_shell)
+        _sign_in(a, remember_device=True, device_platform="pwa")
+        _sign_in(b, tenant="tenant_b", access_token="tok-b", remember_device=True, device_platform="pwa")
+
+        # B sees only B's device and can't touch A's.
+        b_devices = b.get("/api/auth/devices").json()["devices"]
+        assert len(b_devices) == 1 and b_devices[0]["id"] != a_session["device_id"]
+        assert b.post(f"/api/auth/devices/{a_session['device_id']}/revoke", headers=_csrf(b)).status_code == 404
+        assert b.patch(f"/api/auth/devices/{a_session['device_id']}", json={"name": "mine"}, headers=_csrf(b)).status_code == 404
+        assert a_shell.get("/api/auth/me", headers={"Authorization": f"Bearer {a_token}"}).status_code == 200
+
+        # A's code re-labelled for B's workspace finds nothing there.
+        code = _code(a_shell, a_token)
+        forged = "tenant_b." + code.split(".", 1)[1]
+        assert b_window.get(f"/auth/device-exchange?code={forged}", follow_redirects=False).status_code == 400
+        # And the real code still signs in A, in A's workspace.
+        response = b_window.get(f"/auth/device-exchange?code={code}", follow_redirects=False)
+        assert response.status_code == 303
+        assert b_window.get("/api/auth/me").json()["tenant_id"] == "tenant_a"

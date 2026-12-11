@@ -125,6 +125,7 @@ _CHAT_AGENT_PREFIXES: tuple[str, ...] = (
 # Path prefixes that belong to the "auth" group (brute-force / credential stuffing risk).
 _AUTH_PREFIXES: tuple[str, ...] = (
     "/api/auth/",
+    "/auth/device-exchange",  # the desktop app's one-time sign-in code (automailic.devices)
 )
 
 

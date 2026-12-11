@@ -250,16 +250,44 @@ export async function fetchAuthMe(): Promise<AuthMe> {
   return apiRequest<AuthMe>("/api/auth/me", { tenant: false });
 }
 
+// Which remembered device this sign-in is, if any: the installed phone app (standalone PWA) and
+// the desktop app stay signed in (a device session: 30 days idle, 90 days at most); an ordinary
+// browser tab keeps the 12-hour session. The name is only a first guess; it can be renamed.
+export function rememberedDevice(): { device_platform: "pwa" | "desktop"; device_name: string } | null {
+  if (typeof window === "undefined") return null;
+  const ua = navigator.userAgent;
+  const name = /iPhone/.test(ua)
+    ? "iPhone"
+    : /iPad/.test(ua)
+      ? "iPad"
+      : /Android/.test(ua)
+        ? "Android phone"
+        : /Mac OS X|Macintosh/.test(ua)
+          ? "Mac"
+          : /Windows/.test(ua)
+            ? "Windows PC"
+            : /Linux/.test(ua)
+              ? "Linux computer"
+              : "";
+  if (/AutomailicDesktop\//.test(ua)) return { device_platform: "desktop", device_name: name || "Desktop app" };
+  const standalone =
+    window.matchMedia?.("(display-mode: standalone)").matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  if (standalone) return { device_platform: "pwa", device_name: name || "Phone app" };
+  return null;
+}
+
 // POST /api/auth/oauth/{provider} — exchange a provider-verified access token for our
 // session cookie. Returns the session summary.
 export async function loginOauth(
   provider: string,
   accessToken: string,
   tenantId?: string,
-): Promise<{ session: { user_id: string; email: string; mailbox_ids: string[] } }> {
+): Promise<{ session: { user_id: string; email: string; mailbox_ids: string[]; device_id?: string | null } }> {
+  const device = rememberedDevice();
   return apiRequest("/api/auth/oauth/" + provider, {
     method: "POST",
-    body: { access_token: accessToken },
+    body: device ? { access_token: accessToken, remember_device: true, ...device } : { access_token: accessToken },
     tenantId,
   });
 }
