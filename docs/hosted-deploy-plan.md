@@ -62,7 +62,7 @@
 | Signed release image (cosign, SBOM, provenance) | In progress | Customer-hosted session, `release.yml` |
 | Dependency lock for reproducible builds | **Missing** | container-deployment.md §5 |
 | Provider-neutral platform layer (§4.0) | **Missing**; the app itself has no cloud SDK | Unassigned |
-| Worker environment strips cloud credentials | Azure names only; AWS and GCP missing | `bridge/spawn.py` (containerized branch) |
+| Worker environment strips cloud credentials | Azure, AWS and GCP done, not pushed | `bridge/spawn.py` (containerized session, for PR #5) |
 
 ## 3. Decisions this plan makes
 
@@ -93,9 +93,20 @@ Each one can be reversed, but the rest of the plan assumes it.
    server. The service worker is network-first and caches only the offline page, so a phone
    never runs a stale UI against a new API. Only the desktop shell, the CLI and the add-ins ship
    on their own.
-6. **Sign-in happens at the cell.** The control plane only answers "which cell is yours". We use
-   one Entra app (multi-tenant registration), and each cell is pinned at provisioning to its
-   customer's directory ID. That keeps the nOAuth protection the container work added.
+6. **Sign-in happens at the cell.** The control plane only answers "which cell is yours".
+   - Each cell sets `AUTOMAILIC_ENTRA_CLIENT_ID` to a shared, multi-tenant Entra app and
+     `AUTOMAILIC_ENTRA_TENANT_ID` to its customer's directory. That keeps the nOAuth protection
+     the container work added.
+   - Each customer's admin consents to the app in their own directory.
+   - **Entra caps an app at 256 redirect URIs and won't raise it.** Each cell's exact
+     `https://<slug>.<cell-domain>/ui` must be registered on the app, and wildcards are
+     discouraged and not confirmed for multi-tenant single-page apps. So one app serves at most
+     256 cells: the provisioner assigns each cell to an app with room and registers its URI
+     there.
+   - We won't use a shared sign-in origin. It's Microsoft's suggested workaround, but sign-in
+     codes would pass through a host we run, which phase 4 rules out.
+   - Customers who want the stronger setup can bring their own app registration (§7, decision 6).
+   - Google OAuth clients need the same check before Google sign-in is offered on hosted cells.
 7. **Launch claim: "encrypted and isolated", not "we cannot read your data".** At launch, TLS ends
    at our ingress and the master key comes from our secret store. The verifiable claim waits for
    confidential cells (phase 4). Marketing must say so.
@@ -113,7 +124,7 @@ module supplies them under those names.
 | Compute | Kubernetes `StatefulSet`, 1 replica | AKS | GKE | EKS | Docker Compose |
 | Cell disk | StorageClass **`cell-disk`**: block, `ReadWriteOnce`, expandable | Azure Disk Premium SSD | PD balanced | EBS gp3 | Local or managed disk |
 | Snapshots | CSI `VolumeSnapshotClass` **`cell-snap`** | Azure Disk snapshots | PD snapshots | EBS snapshots | Disk snapshot or encrypted app backup |
-| Secrets | External Secrets Operator `ClusterSecretStore` **`cell-secrets`**, delivered to the container as an environment variable | Key Vault | Secret Manager | Secrets Manager | `.env` file, or the BYOC vault |
+| Secrets | External Secrets Operator `ClusterSecretStore` **`cell-secrets`**, synced to a Kubernetes Secret and delivered as an environment variable. That copy sits in etcd and `/proc/<pid>/environ`, so the cluster's etcd must be KMS-encrypted (AKS KMS etcd encryption, GKE application-layer secrets encryption, EKS envelope encryption). | Key Vault | Secret Manager | Secrets Manager | `.env` file, or the BYOC vault |
 | Workload identity | A ServiceAccount per cell, mapped to a cloud identity that can read only its own secret | Entra Workload ID | GKE Workload Identity | EKS Pod Identity | none |
 | Ingress and TLS | Gateway API or ingress-nginx, plus cert-manager (wildcard certificate via DNS-01) | any load balancer | any | any | Caddy |
 | DNS | external-dns | Azure DNS | Cloud DNS | Route 53 | any (or Cloudflare everywhere) |
@@ -148,10 +159,11 @@ Rules that keep it portable:
   same on any cloud.
 - **Strip every cloud's credentials from worker processes, and block metadata endpoints in every
   cell.**
-  - `bridge/spawn.py` removes Azure's names today. Add AWS's (`AWS_ACCESS_KEY_ID`,
-    `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
-    `AWS_CONTAINER_CREDENTIALS_*`, `AWS_CONTAINER_AUTHORIZATION_TOKEN*`) and GCP's
-    (`GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_*`).
+  - `bridge/spawn.py` strips Azure, AWS and GCP credentials (containerized session).
+    - The one exception: a worker the operator points at that cloud's model endpoint
+      (`CLAUDE_CODE_USE_BEDROCK`/`_VERTEX`/`_FOUNDRY`) keeps that cloud's credentials. Spawn
+      mode on Bedrock or Vertex needs them.
+    - Spawn mode is off in hosted cells anyway (§4.1).
   - The chart sets `automountServiceAccountToken: false`.
   - Every cell's NetworkPolicy blocks `169.254.0.0/16`, which covers the metadata endpoints on
     all three clouds.
@@ -172,16 +184,28 @@ Rules that keep it portable:
   builds to be fully reproducible (containerized session: Dockerfile and `pyproject.toml`).
 - **Per cell:**
   - namespace `cell-<slug>` and a StatefulSet with 1 replica;
+  - pod security: `runAsUser`, `runAsGroup` and `fsGroup` all 10001, `readOnlyRootFilesystem`,
+    and an `emptyDir` on `/tmp`;
+  - probes: readiness on `/ready` (503 when storage is down), liveness on `/health`; both are
+    outside the session gate;
+  - `terminationGracePeriodSeconds` of 15–30 (§4.6);
   - an 8 GiB `cell-disk` volume, which can grow;
   - a NetworkPolicy: ingress only from the ingress controller; egress to the internet but not
     to other cells, the control plane, or `169.254.0.0/16`;
   - a workload identity that can read only its own secret, `cell-<slug>-master-key`, through
     `cell-secrets`.
-- **Config:** `AUTOMAILIC_LOG_EXPORT=scrubbed`, `AUTOMAILIC_TLS_TERMINATED_BY_PROXY=1`, `AUTOMAILIC_FORWARDED_ALLOW_IPS=<ingress
-  CIDR>`, Entra client ID plus the customer's directory ID, `AUTOMAILIC_OWNER_EMAIL`,
+- **Config:** `AUTOMAILIC_LOG_EXPORT=scrubbed`, `AUTOMAILIC_TLS_TERMINATED_BY_PROXY=1`, Entra
+  client ID plus the customer's directory ID, `AUTOMAILIC_OWNER_EMAIL`,
   `AUTOMAILIC_MAIL_WATCH_NOTIFICATION_URL=https://<slug>.<cell-domain>/…`. The model key comes
   from the customer (set in the UI, stored in the vault) or from a platform key in `cell-secrets`
   (decision 5 in §7).
+  - `AUTOMAILIC_FORWARDED_ALLOW_IPS` must be the **ingress controller's pod CIDR**: the source
+    address the cell actually sees, not the node or load balancer range. If it's wrong, the
+    forwarded client address is ignored, and every user shares one rate-limit bucket.
+  - **Until the KMS `KeyProvider` lands, the app reads its root only from
+    `AUTOMAILIC_MASTER_KEY`.** The app has no secret-store client. Reading it from a mounted
+    file (a `_FILE` variant) would keep it out of `/proc`. The customer-hosted session asked
+    for one too; it belongs to the confidential-cells session, which owns `keyprovider.py`.
 - **Size (estimate, to measure in phase 1):** 0.25–0.5 vCPU, 512 MiB–1 GiB per cell, so about
   10–15 cells per 4 vCPU / 16 GiB node. Mail volume and RAG indexing decide the real number.
 - **Operate cells without reaching inside them.** Day-2 tasks must not use `kubectl exec`, a
@@ -257,8 +281,8 @@ customers.
 
 **To build: device sessions** for the phone and the desktop app. These are records with name,
 platform, created and last-seen time, renewed on use (30 days idle, 90 days at most, then sign in
-again). This lands in `auth.py`, which the containerized session has touched, so we coordinate
-before editing.
+again). This lands in `auth.py`, built on top of PR #5's sign-in changes (or after it merges).
+The containerized session has nothing else in flight there.
 
 **One device list.** Settings shows device sessions next to bridge apps, so one screen answers
 "what can reach my mail":
@@ -318,9 +342,15 @@ One image serves every cell. One pipeline:
   `X-Automailic-Client: desktop/1.4.0` and show "update needed" below the minimum. The API stays
   compatible with the previous release (N−1), because rings mean cells run different versions
   for up to a few days.
-- **Fast shutdown with the UI open.** Stopping the server hung on open alert streams. The
-  containerized branch says SIGTERM now ends in about 1 s; confirm that with a browser tab
-  connected, because every upgrade depends on it.
+- **Fast shutdown with the UI open.** Stopping the server hung until it was killed (exit 137 after
+  30 s) while any alert stream was open.
+  - The fix: the server now waits at most 5 s for open connections to close
+    (`timeout_graceful_shutdown=5`, containerized session, going into PR #5).
+  - Tested with two streams open: it stopped in 7 s, exit 0.
+  - An upgrade is therefore about 7 s to stop plus about 6 s to start. Keep
+    `terminationGracePeriodSeconds` at 15 or more.
+  - Every stop with a UI open logs "Cancel N running task(s)" and a `CancelledError`. That is
+    expected, and alerts must ignore it.
 
 ### 4.7 Distributing the clients
 
@@ -370,7 +400,8 @@ One image serves every cell. One pipeline:
 - The OpenTelemetry Collector ships that stream to the provider's log service or any backend.
   The audit log stays in the cell, exportable by the customer.
 - Alerts: cell not ready for over 5 min, mail watcher lag over 15 min, disk over 80 %, certificate
-  expiry, a failed upgrade.
+  expiry, a failed upgrade. Never alert on the `CancelledError` logged during a normal stop
+  (§4.6).
 
 ## 5. Phases
 
@@ -400,8 +431,10 @@ specific to one cloud.
 - [ ] KMS `KeyProvider` for the first provider: the cell unwraps a KMS-generated root through its
       workload identity, and fails closed (§4.3).
 - [ ] Run the chart's conformance test on kind in CI.
-- [ ] Strip AWS and GCP credentials from worker processes, and block the metadata range in the
-      NetworkPolicy (§4.0).
+- [ ] Merge PR #5: worker credential stripping, the 5 s shutdown, and sign-in pinning.
+- [ ] Block the metadata range in the NetworkPolicy (§4.0), and turn on etcd KMS encryption.
+- [ ] Entra app pool: the provisioner assigns each cell to an app with fewer than 256 redirect
+      URIs and registers the cell's URI there (§3, decision 6).
 - [ ] Dependency lock; copy `release.yml`'s signed image into the registry; deploy by digest and
       verify the signature.
 - [ ] Migration runner, version negotiation, and the shutdown check (§4.6).
@@ -486,3 +519,7 @@ specific to one cloud.
      consoles show request logs. That is a back door to customer content.
    - So a platform key needs an organization with zero data retention and request logging
      turned off. Otherwise customers bring their own key.
+6. **Sign-in app per customer?** The plan uses a pool of shared Entra apps, up to 256 cells each.
+   - Customers who want it can bring their own app registration in their own directory. That
+     removes our app from their sign-in path, and the cell is pinned to it the same way.
+   - Should that be offered at launch, or only as a later upgrade?
