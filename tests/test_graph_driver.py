@@ -655,3 +655,35 @@ def test_requests_are_bounded_per_mailbox() -> None:
 
     run(burst())
     assert in_flight["peak"] <= 3
+
+
+def test_graph_search_in_a_folder_uses_its_collection_not_a_filter() -> None:
+    driver = make_driver()
+    client = driver._http_client
+    calls: list[tuple[str, dict[str, object]]] = []
+    original = client.request
+    next_link = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$skiptoken=abc"
+
+    async def request(method, url, *, headers=None, params=None, json_body=None, data=None):
+        path = url.split("/v1.0", 1)[-1]
+        if method == "GET" and path.split("?")[0] in {"/me/mailFolders/inbox/messages", "/me/messages"} and (
+            "$search" in (params or {}) or "skiptoken" in path
+        ):
+            calls.append((path, dict(params or {})))
+            if "skiptoken" in path:
+                return HttpResponse(200, json_body={"value": []})
+            return HttpResponse(200, json_body={"value": [deepcopy(client.messages["msg_1"])], "@odata.nextLink": next_link})
+        return await original(method, url, headers=headers, params=params, json_body=json_body, data=data)
+
+    client.request = request
+    rows, cursor, total = run(driver.search_messages_page("mailbox_graph", 'say "hi" \\ there', folder="inbox", page_size=25))
+    assert [r.provider_message_id for r in rows] == ["msg_1"] and cursor == next_link and total is None
+    path, params = calls[0]
+    # Graph rejects $filter alongside $search: the folder is the collection searched.
+    assert path == "/me/mailFolders/inbox/messages" and "$filter" not in params and "$orderby" not in params
+    assert params["$search"] == '"say \\"hi\\" \\\\ there"' and params["$top"] == 25
+    rows, cursor, _ = run(driver.search_messages_page("mailbox_graph", "x", folder="inbox", page_cursor=cursor))
+    assert rows == [] and cursor is None and calls[1][0].endswith("$skiptoken=abc")
+    # Without a folder it searches the whole mailbox; the unpaged call still answers a list.
+    assert [r.provider_message_id for r in run(driver.search_messages("mailbox_graph", "graph"))] == ["msg_1"]
+    assert calls[2][0] == "/me/messages" and "$filter" not in calls[2][1]

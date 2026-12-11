@@ -259,3 +259,36 @@ def test_mail_api_serves_the_local_mailbox_like_a_provider(workspace) -> None:
     assert received["subject"] == "Re: Quote request: Scottish Highlands"
     assert received["in_reply_to"] and received["thread_id"]
     assert get_attachment_bytes(customer.raw_bytes(received["id"]), "1") == PDF
+
+
+def test_mail_list_keyword_search_pages_and_filters_in_the_open_folder(workspace) -> None:
+    runtime, root = workspace
+    for n in range(5):
+        deliver_local_message(root, AGENCY, _quote_request(f"Highlands trip {n}"))
+    deliver_local_message(root, AGENCY, _quote_request("Lisbon weekend", text="City break."))
+    app = create_app(runtime, ApiSettings(docs_enabled=False, mail_watch_enabled=False))
+    with TestClient(app) as client:
+        def page(**params):
+            response = client.get("/api/mail/primary/messages", params={"folder": "Inbox", **params}, headers=HEADERS)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        first = page(q="highlands", page_size=2)
+        assert [m["subject"] for m in first["messages"]] == ["Highlands trip 4", "Highlands trip 3"]
+        assert first["total"] == 5 and first["next_cursor"]
+        subjects = [m["subject"] for m in first["messages"]]
+        cursor = first["next_cursor"]
+        while cursor:
+            more = page(q="highlands", page_size=2, cursor=cursor)
+            subjects += [m["subject"] for m in more["messages"]]
+            cursor = more["next_cursor"]
+        assert subjects == [f"Highlands trip {n}" for n in range(4, -1, -1)]
+
+        # Nothing matches: an empty page, not an error. Elsewhere in the folder: no match.
+        assert page(q="zanzibar") == {"mailbox_id": "primary", "messages": [], "next_cursor": None, "total": 0}
+        assert page(q="highlands", folder="Archive")["messages"] == []
+        # Read/flag filters still hold while searching (everything here is unread).
+        assert page(q="highlands", show="read")["messages"] == []
+        assert len(page(q="highlands", show="unread")["messages"]) == 5
+        # A blank box lists the whole folder.
+        assert len(page(q="   ")["messages"]) == 6

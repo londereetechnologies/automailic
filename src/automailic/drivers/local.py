@@ -1177,6 +1177,21 @@ class LocalMailDriver(AsyncEmailDriver):
         ``in:<folder>``, ``label:``, ``has:attachment``, ``is:unread|read|starred|answered``
         and bare words (subject, addresses and body). Junk/Deleted are searched only when
         asked for by folder or ``in:``."""
+        items, _, _ = await self.search_messages_page(
+            mailbox_id, query, folder=folder, page_cursor=page_cursor, page_size=_SEARCH_LIMIT
+        )
+        return items
+
+    async def search_messages_page(
+        self,
+        mailbox_id: str,
+        query: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 50,
+    ) -> tuple[list[MessageListItem], str | None, int]:
+        """One page of ``search_messages`` matches, newest first: ``(rows, next_cursor,
+        total)``, with the same keyset cursor as ``list_messages_page``."""
         self._ensure_mailbox(mailbox_id)
         index = await self._index()
         terms = _search_terms(query)
@@ -1189,7 +1204,7 @@ class LocalMailDriver(AsyncEmailDriver):
                 try:
                     folders = {self._mailbox.resolve_folder(index, value)}
                 except EmailNotFoundError:
-                    return []
+                    return [], None, 0
             else:
                 remaining.append((key, value))
         if folders is None:
@@ -1200,7 +1215,12 @@ class LocalMailDriver(AsyncEmailDriver):
             reverse=True,
         )
         matches = [row for row in rows if self._matches(row, remaining)]
-        return [self._list_item(row) for row in matches[:_SEARCH_LIMIT]]
+        after = _decode_page_cursor(page_cursor)
+        later = [row for row in matches if after is None or _sort_key(row) < after]
+        size = max(1, int(page_size))
+        page = later[:size]
+        next_cursor = _encode_page_cursor(page[-1]) if len(later) > size else None
+        return [self._list_item(row) for row in page], next_cursor, len(matches)
 
     async def list_thread_candidates(
         self,

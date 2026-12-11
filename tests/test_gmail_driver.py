@@ -548,3 +548,31 @@ def test_gmail_driver_service_account_impersonates_mailbox_address() -> None:
     assert claims["sub"] == "ops@example.com"  # impersonates the configured mailbox
     # The connect()/health_check GET /profile carried the minted bearer token.
     assert fake.auth_headers and fake.auth_headers[0] == "Bearer sa-token"
+
+def test_gmail_search_pages_with_the_label_and_page_token() -> None:
+    driver = make_driver()
+    client = driver._http_client
+    client.messages["gm_2"] = gmail_payload(
+        "gm_2", subject="Invoice 2", text="t", html="<p>t</p>", labels=["INBOX"], history_id="11"
+    )
+    calls: list[dict[str, object]] = []
+    original = client.request
+
+    async def request(method, url, *, headers=None, params=None, json_body=None, data=None):
+        path = url.split("/gmail/v1/users/me", 1)[-1]
+        if path == "/messages" and method == "GET":
+            calls.append(dict(params or {}))
+            if params.get("pageToken") is None:
+                return HttpResponse(200, json_body={"messages": [{"id": "gm_1"}], "nextPageToken": "tok-2"})
+            return HttpResponse(200, json_body={"messages": [{"id": "gm_2"}]})
+        return await original(method, url, headers=headers, params=params, json_body=json_body, data=data)
+
+    client.request = request
+    first, cursor, total = run(driver.search_messages_page("mailbox_gmail", "invoice", folder="INBOX", page_size=1))
+    assert [m.provider_message_id for m in first] == ["gm_1"] and cursor == "tok-2" and total is None
+    second, cursor, _ = run(driver.search_messages_page("mailbox_gmail", "invoice", folder="INBOX", page_cursor=cursor, page_size=1))
+    assert [m.provider_message_id for m in second] == ["gm_2"] and cursor is None
+    assert calls[0] == {"q": "invoice", "labelIds": "INBOX", "maxResults": 1, "pageToken": None}
+    assert calls[1]["pageToken"] == "tok-2"
+    # The unpaged call still answers with a list.
+    assert [m.provider_message_id for m in run(driver.search_messages("mailbox_gmail", "invoice"))] == ["gm_1"]

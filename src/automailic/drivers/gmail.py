@@ -209,6 +209,19 @@ class GmailApiDriver(EmailDriver):
         folder: str | None = None,
         page_cursor: str | None = None,
     ) -> list[MessageListItem]:
+        items, _, _ = await self.search_messages_page(mailbox_id, query, folder=folder, page_cursor=page_cursor)
+        return items
+
+    async def search_messages_page(
+        self,
+        mailbox_id: str,
+        query: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 100,
+    ) -> tuple[list[MessageListItem], str | None, int | None]:
+        """One page of Gmail search (Gmail's own query syntax) in ``folder``'s label:
+        ``(rows, next_page_token, None)`` — Gmail only estimates the match count."""
         self._ensure_mailbox(mailbox_id)
         payload = await self._request_json(
             "GET",
@@ -216,6 +229,7 @@ class GmailApiDriver(EmailDriver):
             params={
                 "q": query,
                 "labelIds": folder,
+                "maxResults": max(1, min(int(page_size), 500)),
                 "pageToken": page_cursor,
             },
         )
@@ -227,7 +241,7 @@ class GmailApiDriver(EmailDriver):
                 params={"format": "metadata", "metadataHeaders": "*"},
             )
             items.append(self._message_list_item_from_gmail(message))
-        return items
+        return items, payload.get("nextPageToken") or None, None
 
     async def list_attachments(
         self, mailbox_id: str, provider_message_id: str

@@ -263,15 +263,38 @@ class MicrosoftGraphDriver(EmailDriver):
         folder: str | None = None,
         page_cursor: str | None = None,
     ) -> list[MessageListItem]:
+        items, _, _ = await self.search_messages_page(mailbox_id, query, folder=folder, page_cursor=page_cursor)
+        return items
+
+    async def search_messages_page(
+        self,
+        mailbox_id: str,
+        query: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 50,
+    ) -> tuple[list[MessageListItem], str | None, int | None]:
+        """One page of ``$search`` results, newest first: ``(rows, next_link, None)``.
+
+        Graph refuses ``$filter`` (and ``$orderby``) alongside ``$search`` on messages, so
+        a folder is searched through its own ``messages`` collection (an id or a
+        well-known name like ``inbox``), never by filtering on ``parentFolderId``."""
         self._ensure_mailbox(mailbox_id)
-        params = {
-            "$search": f'"{query}"',
-            "$select": "id,subject,receivedDateTime,bodyPreview,isRead,hasAttachments,categories,from,flag,conversationId",
-        }
-        if folder:
-            params["$filter"] = f"parentFolderId eq '{folder}'"
-        response = await self._request_json("GET", "/me/messages", params=params)
-        return [self._message_list_item_from_graph(item) for item in response.get("value", [])]
+        if page_cursor and page_cursor.startswith("http"):
+            response = await self._request_json("GET", page_cursor)
+        else:
+            text = " ".join(str(query or "").split())
+            params: dict[str, Any] = {
+                # One KQL string: a backslash or double quote in the query is escaped so it
+                # can't end the string early.
+                "$search": '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"',
+                "$top": max(1, min(int(page_size), 1000)),
+                "$select": "id,subject,receivedDateTime,bodyPreview,isRead,hasAttachments,categories,from,flag,conversationId",
+            }
+            path = f"/me/mailFolders/{folder}/messages" if folder else "/me/messages"
+            response = await self._request_json("GET", path, params=params)
+        items = [self._message_list_item_from_graph(item) for item in response.get("value", [])]
+        return items, response.get("@odata.nextLink") or None, None
 
     async def find_message_by_message_id(self, mailbox_id: str, message_id: str) -> str | None:
         """The current Graph id of the message whose Message-ID header is ``message_id``.

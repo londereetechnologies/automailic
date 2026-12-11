@@ -710,6 +710,13 @@ def register(app, deps):
             return int(cursor[2:])
         return None
 
+    def _shows(row: MessageListItem, show: list[str]) -> bool:
+        """Whether a listed row passes every ``show`` word (unread, read, flagged,
+        unflagged). A flag the provider didn't report never hides the row."""
+        flags = row.flags or {}
+        wanted = {"unread": ("read", False), "read": ("read", True), "flagged": ("starred", True), "unflagged": ("starred", False)}
+        return all(flags.get(wanted[word][0], wanted[word][1]) == wanted[word][1] for word in show)
+
     def _index_item(row: dict[str, Any]) -> MessageListItem:
         received = row.get("received")
         if received:
@@ -844,6 +851,7 @@ def register(app, deps):
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
         driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        q = " ".join((q or "").split()) or None  # a blank search box lists the folder
         listing_started = time.perf_counter()
         next_cursor: str | None = None
         total: int | None = None
@@ -880,8 +888,20 @@ def register(app, deps):
             total = indexed[1]
             end = index_offset + len(rows)
             next_cursor = f"o:{end}" if end < total else None
+        elif q and hasattr(driver, "search_messages_page"):
+            # Keyword search in the open folder, newest first, a page at a time. Read/flag
+            # filters apply to each page's rows (the provider's search can't take them).
+            source = "search"
+            rows, next_cursor, total = await driver.search_messages_page(
+                mailbox_id, q, folder=folder, page_cursor=cursor, page_size=page_size
+            )
+            if show_words:
+                rows = [row for row in rows if _shows(row, show_words)]
+                total = None
         elif q:
             rows = await driver.search_messages(mailbox_id, q, folder=folder)
+            if show_words:
+                rows = [row for row in rows if _shows(row, show_words)]
         elif hasattr(driver, "folder_counts") and hasattr(driver, "list_messages_page"):
             # IMAP: date-ordered pages with every sort and filter, plus the match count.
             shown = ",".join(t for t in (show or "").split(",") if t in {"unread", "read", "flagged", "unflagged"}) or None
