@@ -1,20 +1,20 @@
 {
-  "_buildTimeline-CqVSTVgW.js": {
-    "file": "assets/buildTimeline-CqVSTVgW.js",
+  "_buildTimeline-D5XsVvMd.js": {
+    "file": "assets/buildTimeline-D5XsVvMd.js",
     "name": "buildTimeline",
     "imports": [
-      "_index-D2InKa6S.js"
+      "_index-C0Xbe_y-.js"
     ]
   },
-  "_index-BCT6YMS1.css": {
-    "file": "assets/index-BCT6YMS1.css",
-    "src": "_index-BCT6YMS1.css"
+  "_index-1m8JOEKt.css": {
+    "file": "assets/index-1m8JOEKt.css",
+    "src": "_index-1m8JOEKt.css"
   },
-  "_index-D2InKa6S.js": {
-    "file": "assets/index-D2InKa6S.js",
+  "_index-C0Xbe_y-.js": {
+    "file": "assets/index-C0Xbe_y-.js",
     "name": "index",
     "css": [
-      "assets/index-BCT6YMS1.css"
+      "assets/index-1m8JOEKt.css"
     ]
   },
   "_modulepreload-polyfill-B5Qt9EMX.js": {
@@ -22,34 +22,34 @@
     "name": "modulepreload-polyfill"
   },
   "plugin-dev.html": {
-    "file": "assets/plugin-dev-Cuo_p9LF.js",
+    "file": "assets/plugin-dev-DpD4da50.js",
     "name": "plugin-dev",
     "src": "plugin-dev.html",
     "isEntry": true,
     "imports": [
       "_modulepreload-polyfill-B5Qt9EMX.js",
-      "_index-D2InKa6S.js",
-      "_buildTimeline-CqVSTVgW.js"
+      "_index-C0Xbe_y-.js",
+      "_buildTimeline-D5XsVvMd.js"
     ]
   },
   "src/main.tsx": {
-    "file": "assets/main-DDHvYMsD.js",
+    "file": "assets/main-BoxDlkSA.js",
     "name": "main",
     "src": "src/main.tsx",
     "isEntry": true,
     "imports": [
-      "_index-D2InKa6S.js",
-      "_buildTimeline-CqVSTVgW.js"
+      "_index-C0Xbe_y-.js",
+      "_buildTimeline-D5XsVvMd.js"
     ]
   },
   "widget-dev.html": {
-    "file": "assets/widget-dev-Bo6xegCE.js",
+    "file": "assets/widget-dev-B4SFVUVa.js",
     "name": "widget-dev",
     "src": "widget-dev.html",
     "isEntry": true,
     "imports": [
       "_modulepreload-polyfill-B5Qt9EMX.js",
-      "_index-D2InKa6S.js"
+      "_index-C0Xbe_y-.js"
     ]
   }
 }
