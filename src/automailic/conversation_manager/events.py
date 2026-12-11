@@ -14,6 +14,7 @@ from automailic.events import ApprovalExpiredPayload, ApprovalRequestedPayload, 
 from datetime import datetime
 from automailic.persistence.base import PersistenceNotFoundError
 from automailic.conversation_manager.models import MailSummaryFields
+from automailic.conversation_locks import conversation_write_lock
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +59,11 @@ class EventsMixin:
         stored_event = await self._persistence.append_event(tenant_id, conversation_id, event)
         # Notify in-process SSE subscribers immediately after persistence (T02.1).
         get_event_bus().publish(stored_event)
-        conversation = await self._persistence.get_conversation(tenant_id, conversation_id)
-        conversation_update = self._conversation_update_for_event(conversation, stored_event)
-        if conversation_update is not None:
-            conversation = await self._persistence.upsert_conversation(conversation_update)
+        async with conversation_write_lock(tenant_id, conversation_id):
+            conversation = await self._persistence.get_conversation(tenant_id, conversation_id)
+            conversation_update = self._conversation_update_for_event(conversation, stored_event)
+            if conversation_update is not None:
+                conversation = await self._persistence.upsert_conversation(conversation_update)
         if stored_event.type == EventType.EMAIL_MOVED:
             await self._record_moved_message_folder(tenant_id, conversation_id, stored_event)
         if dispatch_wake and self._should_wake(conversation, stored_event):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from typing import Any, Callable, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,6 +29,8 @@ from automailic.email import (
     ensure_async_email_driver,
 )
 from automailic.persistence.base import SyncPersistenceDriver
+
+logger = logging.getLogger(__name__)
 
 
 class DriverManagerModel(BaseModel):
@@ -277,7 +280,16 @@ class AsyncPersistedMailboxDriverManager:
         cached = self._manager._drivers.get(cache_key)
         if cached is not None and cached.is_connected():
             return self._with_fallback(tenant_id, ensure_async_email_driver(cached))
+        # One connect per mailbox at a time: requests arriving together at startup must
+        # share one connection, not each open (and orphan) their own.
+        locks = self._manager.__dict__.setdefault("_connect_locks", {})
+        async with locks.setdefault((id(asyncio.get_running_loop()), cache_key), asyncio.Lock()):
+            cached = self._manager._drivers.get(cache_key)
+            if cached is not None and cached.is_connected():
+                return self._with_fallback(tenant_id, ensure_async_email_driver(cached))
+            return await self._connect_driver(tenant_id, mailbox_id, cache_key)
 
+    async def _connect_driver(self, tenant_id: str, mailbox_id: str, cache_key: tuple[str, str]) -> AsyncEmailDriver:
         # Build off the event loop (config + credential reads hit sync persistence),
         # then drive connect natively: await it for async drivers (Gmail), or run a
         # sync driver's connect in a worker thread (IMAP/SMTP).
@@ -291,17 +303,51 @@ class AsyncPersistedMailboxDriverManager:
         self._manager._drivers[cache_key] = driver
         return self._with_fallback(tenant_id, ensure_async_email_driver(driver))
 
+    async def get_bulk_driver(self, tenant_id: str, mailbox_id: str) -> AsyncEmailDriver:
+        """A second connection to the mailbox for long bulk work (catalog scans, batch
+        moves), so it doesn't hold the connection the mail watcher, the agent's mail tools
+        and the inbox UI share. Only connection-bound drivers (IMAP) get one: an API driver
+        (Gmail API, Graph) has no single connection to hold, so the usual one is returned."""
+        primary = await self.get_driver(tenant_id, mailbox_id)
+        cached = self._bulk.get((tenant_id, mailbox_id))
+        if cached is not None:
+            # A bulk connection sits idle between batches, and one that timed out mid-command
+            # still reports itself connected; check it answers before handing it out.
+            if cached.is_connected() and await _answers(cached):
+                return ensure_async_email_driver(cached)
+            self._bulk.pop((tenant_id, mailbox_id), None)
+            await asyncio.to_thread(_quietly_disconnect, cached)
+        driver, credentials = await asyncio.to_thread(
+            self._manager.build_unconnected_driver, tenant_id, mailbox_id
+        )
+        if not hasattr(driver, "serial_lock") or inspect.iscoroutinefunction(driver.connect):
+            return primary
+        await asyncio.to_thread(driver.connect, credentials)
+        self._bulk[(tenant_id, mailbox_id)] = driver
+        return ensure_async_email_driver(driver)
+
+    @property
+    def _bulk(self) -> dict[tuple[str, str], Any]:
+        bulk = getattr(self._manager, "_bulk_drivers", None)
+        if bulk is None:
+            bulk = {}
+            self._manager._bulk_drivers = bulk  # type: ignore[attr-defined]
+        return bulk
+
     async def close_mailbox(self, tenant_id: str, mailbox_id: str) -> None:
-        driver = self._manager._drivers.pop((tenant_id, mailbox_id), None)
-        if driver is None:
-            return
-        if inspect.iscoroutinefunction(driver.disconnect):
-            await driver.disconnect()
-        else:
-            await asyncio.to_thread(driver.disconnect)
+        for driver in (
+            self._manager._drivers.pop((tenant_id, mailbox_id), None),
+            self._bulk.pop((tenant_id, mailbox_id), None),
+        ):
+            if driver is None:
+                continue
+            if inspect.iscoroutinefunction(driver.disconnect):
+                await driver.disconnect()
+            else:
+                await asyncio.to_thread(driver.disconnect)
 
     async def close(self) -> None:
-        for tenant_id, mailbox_id in list(self._manager._drivers):
+        for tenant_id, mailbox_id in {*self._manager._drivers, *self._bulk}:
             await self.close_mailbox(tenant_id, mailbox_id)
 
     async def get_connection_config(self, tenant_id: str, mailbox_id: str) -> MailboxConnectionConfig:
@@ -346,3 +392,23 @@ def _resolve_connection_config(
 
 def _normalize_provider(provider: str) -> str:
     return provider.strip().lower()
+
+
+async def _answers(driver: Any) -> bool:
+    """Whether a cached connection still answers (IMAP NOOP). Drivers without a health check
+    are taken at their word."""
+    if not callable(getattr(driver, "health_check", None)):
+        return True
+    try:
+        await ensure_async_email_driver(driver).health_check()
+    except Exception:  # noqa: BLE001 - any failure means: reconnect
+        logger.warning("bulk mail connection stopped answering; reconnecting", exc_info=True)
+        return False
+    return True
+
+
+def _quietly_disconnect(driver: Any) -> None:
+    try:
+        driver.disconnect()
+    except Exception:  # noqa: BLE001 - the connection is already broken
+        pass

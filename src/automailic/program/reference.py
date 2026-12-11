@@ -7,6 +7,23 @@ names is one the parser accepts.
 """
 
 LANGUAGE_REFERENCE = """\
+THE RECOMMENDED PATTERN  (the default shape; the language allows others)
+  1. A few RULES for well-studied, high-volume senders, at the top, that say what the mail is
+     with `tag:` (no move, no stop): a bank's alert address -> `tag: alert`. Use them for exact,
+     anticipated patterns (an address or domain whose every message is the same kind), not to
+     guess at a category from subject phrases.
+  2. A CLASSIFY step that tags the rest by what it IS, from its content, gated so it skips mail
+     a rule already decided: `unless: [{tag: [alert, family]}]`. Its classes are the kinds of
+     mail the user cares about, each described so it covers senders nobody listed ("a
+     notification about activity on any social network or app").
+  3. WORKFLOW steps below that filter on tags (`when: {tag: alert}`) and do the filing, whatever
+     gave the tag. Sender, subject and the rest can narrow a tag step
+     (`when: {tag: family, subject: [Olivia]}`).
+  Tagging can run in phases: a later classifier gated on an earlier tag refines it
+  (`when: {tag: alert}` -> classify into social, bank, appointment), and its tags drive their
+  own workflows. A step that files mail on sender or subject directly is allowed (block lists,
+  one-off exceptions), but it bypasses classification, so it is not the default.
+
 HOW AUTOMATION RUNS
 Every arriving message runs through the ORGANIZATION program (every mailbox; editing it needs
 org_admin), then its MAILBOX program (the mailbox owner can always edit it). Each program runs
@@ -24,7 +41,7 @@ CONDITIONS  (a list means "any of"; text ignores case; /.../ is a regex; * is a 
              '*@x.com' is a whole domain and '*news*' is anything containing "news")
   sender: 'ann@x.com' | '*@x.com'   sender_domain: x.com         recipient: 'me@x.com'
   subject: 'invoice' (contains)      folder: Inbox (where it is now, after earlier moves)
-  label: VIP                         tag: spam | missing_tag: spam (tags come from classify above)
+  label: VIP                         tag: spam | missing_tag: spam (tags come from classify or tag: above)
   fired: <a step above>              has_attachment: true         attachment_type: application/pdf
   thread_length: 1 | {gte: 3}        day_of_week: [sat, sun]      time_of_day: {between: ['18:00', '08:00']}
   Quote a value that starts with * or contains ': '.
@@ -32,7 +49,21 @@ CONDITIONS  (a list means "any of"; text ignores case; /.../ is a regex; * is a 
 ACTIONS  (carried out as the message arrives, in order, except where noted)
   - move: <folder>       a real name from email.list_folders, nested ones by path (Inbox/IP);
                          later steps see the new folder
+  - copy: <folder>       put a copy in this folder too; the message also stays where it is
+  - mark: read | unread | flagged | unflagged   (or a list: mark: [read, flagged])
+                         set the message's flags in the mailbox; done before a move
+  - later: {after: 4h, do: [actions]}
+                         wait (30m, 4h, 2d; up to 90d), then do these to the message, in order:
+                         copy: <folder>, mark_read, mark_unread, and last at most one of
+                         move: <folder> | archive | delete (to Trash, every copy on Gmail) |
+                         remove (take it out of the folder it is in; copies elsewhere stay).
+                         Skipped if the message has already left that folder (the user moved it).
+                         e.g. keep alerts in the Inbox for 4h and in Alerts for good:
+                           - copy: Alerts
+                           - later: {after: 4h, do: [remove]}
   - label: [a, b]        later steps see the labels
+  - tag: alert | [a, b]  say what the message is, as a classifier would; steps below read it like
+                         any tag (gate a classifier on it with when/unless, file it by tag)
   - classify: {name, classes: {tag: what it means}}
                          ONE model call per message that reaches it; tags visible to steps BELOW.
                          It runs on the decision model when one is connected (cheap, and it says how
@@ -56,10 +87,9 @@ SETTINGS  (under set:; a later step replaces an earlier value, lists add up)
   instructions: 'extra instructions for the assistant on this thread'
 
 THE ORDERING LAW  (enforced: a write that breaks it is refused, with the fix)
-  `tag:` reads only tags declared by a classify step ABOVE (org tags count in a mailbox program);
-  `fired:` names only a step ABOVE. So: sender and subject lists go above classifiers and end
-  with `stop` (mail they decide skips the classifiers below); guard each classify step with `when` so it
-  runs only on mail that needs it; tag-driven steps go below it.
+  A `tag:` condition reads only tags given ABOVE, by a classify step or a `tag:` action (org tags
+  count in a mailbox program); `fired:` names only a step ABOVE. So tags flow down: whatever
+  reads a tag sits below whatever gives it.
 
 POLICIES  a `## policies` section (not a step) sets approval per tool, checked at call time:
   - {tool: 'email.send*', approval: required}    - {tool: 'web.*', permission: org_admin}

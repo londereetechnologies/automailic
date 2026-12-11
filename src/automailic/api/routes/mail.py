@@ -2,22 +2,40 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
 import logging
 import json
 
 from automailic import net_guard
+from automailic.api import message_id_path  # noqa: F401 - registers the {…:message_id} path convertor
 from automailic.api._constants import SYSTEM_MAILBOX_ID
 from automailic.api._helpers import _decode_outbound_attachments, _public_origin, build_folder_tree
 from automailic.api.visibility import ConversationVisibility  # Domain 14 — mailbox read visibility
 from automailic.persistence.base import PersistenceNotFoundError  # Domain 14 — connection authority
 from automailic.api.models import ConfirmConnectionRequest, MailFlagsRequest, MailForwardRequest, MailMoveRequest, MailReplyRequest, MailSendRequest, SsoCallbackRequest
 from automailic.domain import AutomationMode, ConversationRecord, ConversationState
-from automailic.email import AuthorizationError, OutboundMessage
+from automailic.email import AuthorizationError, MessageListItem, OutboundMessage
 from automailic.events import ConversationCreatedPayload, EmailArchivedPayload, EmailDeletedPayload, EmailFlaggedPayload, EmailForwardedPayload, EmailMovedPayload, EmailSentPayload, EventSource, EventType, create_event, generate_event_id
 from fastapi import HTTPException, Header, Query, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
 logger = logging.getLogger(__name__)
+
+
+class MailMarkReadRequest(BaseModel):
+    folder: str | None = Field(default=None, description="Mark every unread message in this folder read.")
+    ids: list[str] = Field(default_factory=list, max_length=5000, description="Or just these provider ids.")
+    read: bool = True
+
+
+class MailPreviewsRequest(BaseModel):
+    ids: list[str] = Field(default_factory=list, max_length=200, description="Provider message ids to preview.")
 
 
 async def _restart_watch_if_connected(deps, resolved_tenant: str, mailbox_id: str, result: object) -> None:
@@ -267,6 +285,7 @@ def register(app, deps):
         mailbox_id: str,
         request: Request,
         tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+        counts: bool = Query(default=True, description="False: the tree at once, without per-folder counts"),
     ) -> dict[str, object]:
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
@@ -289,6 +308,25 @@ def register(app, deps):
             tree = [node.model_dump(mode="json") if hasattr(node, "model_dump") else node for node in raw_tree]
         else:
             tree = build_folder_tree(folders)
+            if counts and hasattr(driver, "folder_counts"):
+                # IMAP: real unread/total per folder from STATUS — one per folder, seconds on
+                # a big mailbox, so on the bulk connection where it can't hold up the list.
+                from automailic.mail_catalog import bulk_driver  # noqa: PLC0415
+
+                try:
+                    counter = await bulk_driver(deps.get_runtime(request).driver_manager, resolved_tenant_id, mailbox_id)
+                    found_counts = await counter.folder_counts(mailbox_id)
+                except Exception:  # noqa: BLE001 - counts are optional; never break folder browsing
+                    found_counts = {}
+
+                def fill(nodes: list[dict[str, object]]) -> None:
+                    for node in nodes:
+                        found = found_counts.get(str(node["id"]))
+                        if found:
+                            node["unread"], node["total"] = found.get("unread"), found.get("total")
+                        fill(node.get("children") or [])  # type: ignore[arg-type]
+
+                fill(tree)
         return {
             "mailbox_id": mailbox_id,
             "tree": tree,
@@ -501,7 +539,7 @@ def register(app, deps):
             "event": event.model_dump(mode="json"),
         }
 
-    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/archive")
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/archive")
     async def archive_mail(
         mailbox_id: str,
         provider_message_id: str,
@@ -531,7 +569,7 @@ def register(app, deps):
             "event": event.model_dump(mode="json"),
         }
 
-    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/trash")
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/trash")
     async def trash_mail(
         mailbox_id: str,
         provider_message_id: str,
@@ -561,7 +599,7 @@ def register(app, deps):
             "event": event.model_dump(mode="json"),
         }
 
-    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/flags")
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/flags")
     async def flag_mail(
         mailbox_id: str,
         provider_message_id: str,
@@ -577,6 +615,7 @@ def register(app, deps):
         previous_flags = await driver.get_flags(mailbox_id, provider_message_id)
         await driver.set_flags(mailbox_id, provider_message_id, payload.flags)
         updated_flags = await driver.get_flags(mailbox_id, provider_message_id)
+        await _index_flags(request, resolved_tenant_id, mailbox_id, [provider_message_id], updated_flags)
         conversation, _, _ = await deps.get_or_materialize_conversation(
             resolved_tenant_id, mailbox_id, provider_message_id, raw_message=original
         )
@@ -598,7 +637,7 @@ def register(app, deps):
             "event": event.model_dump(mode="json"),
         }
 
-    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/move")
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/move")
     async def move_mail(
         mailbox_id: str,
         provider_message_id: str,
@@ -613,6 +652,11 @@ def register(app, deps):
         original = await driver.get_message(mailbox_id, provider_message_id)
         from_folder = original.folders[0] if original.folders else "INBOX"
         await driver.move_message(mailbox_id, provider_message_id, payload.folder)
+        index = getattr(deps.get_runtime(request), "mail_catalog_service", None)
+        if index is not None:
+            # Both folders' lists change: sync them now rather than at the next round.
+            index.request_sync(resolved_tenant_id, mailbox_id, _folder_of(provider_message_id))
+            index.request_sync(resolved_tenant_id, mailbox_id, payload.folder)
         conversation, _, _ = await deps.get_or_materialize_conversation(
             resolved_tenant_id, mailbox_id, provider_message_id, raw_message=original
         )
@@ -633,51 +677,308 @@ def register(app, deps):
             "event": event.model_dump(mode="json"),
         }
 
+    async def _index_flags(
+        request: Request, resolved_tenant_id: str, mailbox_id: str, ids: list[str], flags: dict[str, Any]
+    ) -> None:
+        """Mirror a flag change made here into the index, so lists show it at once."""
+        catalog = _preview_catalog(request)
+        if catalog is None:
+            return
+        if "read" in flags:
+            await asyncio.to_thread(catalog.set_read, resolved_tenant_id, mailbox_id, ids, bool(flags["read"]))
+        if "starred" in flags:
+            await asyncio.to_thread(catalog.set_flagged, resolved_tenant_id, mailbox_id, ids, bool(flags["starred"]))
+        _note_index_change(request, resolved_tenant_id, mailbox_id, ids)
+
+    def _note_index_change(request: Request, resolved_tenant_id: str, mailbox_id: str, ids: list[str]) -> None:
+        """Tell clients watching for changes (other tabs, other devices) which folders moved."""
+        index = getattr(deps.get_runtime(request), "mail_catalog_service", None)
+        if index is not None and ids:
+            index.note_changed(resolved_tenant_id, mailbox_id, sorted({_folder_of(pid) for pid in ids}))
+
+    def _folder_of(provider_message_id: str) -> str:
+        """The folder in an IMAP ``folder:uid`` provider id; INBOX for other providers' ids."""
+        folder, _, uid = provider_message_id.rpartition(":")
+        return folder if folder and uid.isdigit() else "INBOX"
+
+    def _index_offset(cursor: str | None) -> int | None:
+        """Offset of an index page cursor (``o:<n>``); 0 for the first page; None for a
+        mail-server cursor, which keeps paging on the server."""
+        if not cursor:
+            return 0
+        if cursor.startswith("o:") and cursor[2:].isdigit():
+            return int(cursor[2:])
+        return None
+
+    def _index_item(row: dict[str, Any]) -> MessageListItem:
+        received = row.get("received")
+        if received:
+            when = datetime.fromtimestamp(float(received), tz=timezone.utc)
+        elif row.get("date"):
+            when = datetime.fromisoformat(str(row["date"]))
+        else:
+            when = datetime.now(timezone.utc)
+        return MessageListItem(
+            provider_message_id=row["provider_message_id"],
+            from_address=row.get("from_address") or "",
+            from_name=row.get("from_name"),
+            subject=row.get("subject") or "",
+            date=when,
+            message_id=row.get("message_id"),
+            flags={"read": bool(row.get("read")), "starred": bool(row.get("flagged"))},
+        )
+
+    def _preview_catalog(request: Request) -> Any:
+        service = getattr(deps.get_runtime(request), "mail_catalog_service", None)
+        return getattr(service, "catalog", None)
+
+    async def _attach_stored_previews(
+        request: Request, resolved_tenant_id: str, mailbox_id: str, messages: list[dict[str, object]]
+    ) -> None:
+        """Fill list rows from the local preview store. A row with nothing to show (no stored
+        preview, summary or brief) is marked ``preview_pending``; the client asks
+        ``POST .../previews`` for those and fills them in as they stream back."""
+        catalog = _preview_catalog(request)
+        missing = [m for m in messages if not (m.get("snippet") or m.get("summary") or m.get("brief"))]
+        stored: dict[str, dict[str, object]] = {}
+        if catalog is not None and missing:
+            keys = [str(m.get("message_id") or m.get("provider_message_id")) for m in missing]
+            stored = await asyncio.to_thread(catalog.previews, resolved_tenant_id, mailbox_id, keys)
+        for message in missing:
+            found = stored.get(str(message.get("message_id") or message.get("provider_message_id")))
+            if found is None:
+                message["preview_pending"] = catalog is not None
+                continue
+            message["snippet"] = found.get("snippet")
+            count = int(found.get("attachment_count") or 0)
+            message["attachment_count"] = count
+            message["has_attachments"] = count > 0
+
+    @app.post("/api/mail/{mailbox_id}/previews")
+    async def stream_mail_previews(
+        mailbox_id: str,
+        payload: MailPreviewsRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> StreamingResponse:
+        """Previews for list rows, streamed as NDJSON (one line per message) as they are read:
+        the first part of each message on the mailbox's bulk connection (so the list and open
+        mail aren't kept waiting), stored locally by Message-ID and never fetched again."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        catalog = _preview_catalog(request)
+        from automailic.mail_catalog import bulk_driver  # noqa: PLC0415
+
+        driver = await bulk_driver(deps.get_runtime(request).driver_manager, resolved_tenant_id, mailbox_id)
+        if not hasattr(driver, "preview_messages"):
+            raise HTTPException(status_code=404, detail="this mailbox's provider lists previews itself")
+        ids = list(dict.fromkeys(payload.ids))[:200]
+
+        async def lines():
+            for start in range(0, len(ids), 10):
+                chunk = ids[start : start + 10]
+                try:
+                    previews = await driver.preview_messages(mailbox_id, chunk)
+                except Exception:  # noqa: BLE001 - one bad batch must not end the stream
+                    logger.warning("previews for %s failed", chunk, exc_info=True)
+                    previews = [{"provider_message_id": pid, "snippet": None, "failed": True} for pid in chunk]
+                if catalog is not None:
+                    await asyncio.to_thread(
+                        catalog.put_previews, resolved_tenant_id, mailbox_id, [p for p in previews if not p.get("failed")]
+                    )
+                for preview in previews:
+                    yield json.dumps(preview) + "\n"
+
+        return StreamingResponse(lines(), media_type="application/x-ndjson")
+
+    @app.post("/api/mail/{mailbox_id}/mark-read")
+    async def mark_mail_read(
+        mailbox_id: str,
+        payload: MailMarkReadRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """Mark many messages read (or unread) at once: a whole folder's unread mail, or a
+        list of ids. Quick triage chrome like the single-message flags patch: no card."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        deps._require_mailbox_access(request, mailbox_id)
+        from automailic.mail_catalog import bulk_driver  # noqa: PLC0415
+
+        driver = await bulk_driver(deps.get_runtime(request).driver_manager, resolved_tenant_id, mailbox_id)
+        if payload.folder and not payload.ids:
+            if not payload.read or not hasattr(driver, "mark_folder_read"):
+                raise HTTPException(status_code=400, detail="marking a whole folder works for read, on IMAP mailboxes")
+            ids = await driver.mark_folder_read(mailbox_id, payload.folder)
+        elif payload.ids and hasattr(driver, "set_flags_bulk"):
+            ids = list(dict.fromkeys(payload.ids))
+            await driver.set_flags_bulk(mailbox_id, ids, {"read": payload.read})
+        elif payload.ids:
+            ids = list(dict.fromkeys(payload.ids))
+            for provider_message_id in ids:
+                await driver.set_flags(mailbox_id, provider_message_id, {"read": payload.read})
+        else:
+            raise HTTPException(status_code=400, detail="give a folder or ids")
+        catalog = _preview_catalog(request)
+        if catalog is not None and ids:
+            await asyncio.to_thread(catalog.set_read, resolved_tenant_id, mailbox_id, ids, payload.read)
+            _note_index_change(request, resolved_tenant_id, mailbox_id, ids)
+        return {"mailbox_id": mailbox_id, "count": len(ids), "read": payload.read}
+
     @app.get("/api/mail/{mailbox_id}/messages")
     async def list_mail_messages(
         mailbox_id: str,
         request: Request,
+        response: Response,
         tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
         folder: str | None = Query(default=None),
         q: str | None = Query(default=None),
         page_size: int = Query(default=50, ge=1, le=200),
-        sort: str = Query(default="date_desc"),
+        sort: Literal["date_desc", "date_asc", "unread_first", "flagged_first"] = Query(default="date_desc"),
         cursor: str | None = Query(default=None),
+        show: str | None = Query(
+            default=None, description="Comma list, all must hold: unread, read, flagged, unflagged"
+        ),
+        hide_tags: str | None = Query(default=None, description="Comma list of tags whose mail is left out"),
+        fresh: bool = Query(default=False, description="Sync the folder's index with the server first"),
     ) -> dict[str, object]:
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
         driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        listing_started = time.perf_counter()
         next_cursor: str | None = None
-        if q:
+        total: int | None = None
+        shown: str | None = None
+        source = "server"
+        show_words = [t for t in (show or "").split(",") if t in {"unread", "read", "flagged", "unflagged"}]
+        index = getattr(deps.get_runtime(request), "mail_catalog_service", None)
+        index_offset = _index_offset(cursor)
+        indexed = None
+        if not q and index is not None and hasattr(driver, "folder_counts") and index_offset is not None:
+            # The folder from our own index (kept in sync in the background); the mail
+            # server only for folders not indexed yet.
+            if fresh:
+                try:
+                    await index.sync_folder(resolved_tenant_id, mailbox_id, folder or "INBOX")
+                except Exception:  # noqa: BLE001 - serve what the index has
+                    logger.warning("index sync before listing failed", exc_info=True)
+            indexed = await index.page(
+                resolved_tenant_id, mailbox_id, folder or "INBOX", sort=sort, show=show_words,
+                offset=index_offset, limit=page_size,
+            )
+
+        async def index_page(offset: int) -> tuple[list[Any], str | None, int]:
+            found = await index.page(
+                resolved_tenant_id, mailbox_id, folder or "INBOX", sort=sort, show=show_words, offset=offset, limit=page_size
+            ) or ([], 0)
+            rows_found, count = found
+            end = offset + len(rows_found)
+            return [_index_item(row) for row in rows_found], (f"o:{end}" if end < count else None), count
+
+        if indexed is not None:
+            source = "index"
+            rows = [_index_item(row) for row in indexed[0]]
+            total = indexed[1]
+            end = index_offset + len(rows)
+            next_cursor = f"o:{end}" if end < total else None
+        elif q:
             rows = await driver.search_messages(mailbox_id, q, folder=folder)
+        elif hasattr(driver, "folder_counts") and hasattr(driver, "list_messages_page"):
+            # IMAP: date-ordered pages with every sort and filter, plus the match count.
+            shown = ",".join(t for t in (show or "").split(",") if t in {"unread", "read", "flagged", "unflagged"}) or None
+            rows, next_cursor, total = await driver.list_messages_page(
+                mailbox_id, folder=folder, page_cursor=cursor, page_size=page_size, sort=sort, show=shown,
+                with_bodies=False,
+            )
         elif hasattr(driver, "list_messages_page"):
+            # Other drivers order by date only; an unread/flagged-first request stays newest first.
             rows, next_cursor = await driver.list_messages_page(
-                mailbox_id, folder=folder, page_cursor=cursor, page_size=page_size, sort=sort
+                mailbox_id, folder=folder, page_cursor=cursor, page_size=page_size,
+                sort="date_asc" if sort == "date_asc" else "date_desc",
             )
         else:
-            rows = await driver.list_messages(mailbox_id, folder=folder, page_size=page_size, sort=sort)
+            rows = await driver.list_messages(
+                mailbox_id, folder=folder, page_size=page_size, sort="date_asc" if sort == "date_asc" else "date_desc"
+            )
+        listed = time.perf_counter()
+        hidden = {tag.strip() for tag in (hide_tags or "").split(",") if tag.strip()}
         messages: list[dict[str, object]] = []
-        for row in rows:
-            item = await deps.summarize_message_list_item(resolved_tenant_id, mailbox_id, row)
-            item["conversation"] = await visibility.visible_summary(request, resolved_tenant_id, item.get("conversation"))
-            messages.append(item)
+        pages = 0
+        while True:
+            for row in rows:
+                item = await deps.summarize_message_list_item(resolved_tenant_id, mailbox_id, row)
+                if hidden and hidden.intersection(item.get("tags") or []):
+                    continue
+                item["conversation"] = await visibility.visible_summary(request, resolved_tenant_id, item.get("conversation"))
+                messages.append(item)
+            pages += 1
+            # Tags live with our stored copy, not on the server, so hidden mail is dropped
+            # here; keep reading pages (a few at most) so a page doesn't come back short.
+            if not hidden or not next_cursor or len(messages) >= page_size or pages >= 5 or q:
+                break
+            if source == "index":
+                rows, next_cursor, _ = await index_page(_index_offset(next_cursor) or 0)
+            elif hasattr(driver, "folder_counts"):
+                rows, next_cursor, _ = await driver.list_messages_page(
+                    mailbox_id, folder=folder, page_cursor=next_cursor, page_size=page_size, sort=sort, show=shown,
+                    with_bodies=False,
+                )
+            else:
+                rows, next_cursor = await driver.list_messages_page(
+                    mailbox_id, folder=folder, page_cursor=next_cursor, page_size=page_size,
+                    sort="date_asc" if sort == "date_asc" else "date_desc",
+                )
+        await _attach_stored_previews(request, resolved_tenant_id, mailbox_id, messages)
+        # Where the time went (visible in the browser's network panel): the provider listing
+        # (with the IMAP fetch and parse inside it), and the per-row stored-copy lookups.
+        timing = [f'{source};dur={(listed - listing_started) * 1000:.0f}']
+        detail = getattr(getattr(driver, "sync_driver", None), "last_list_timing", None)
+        if isinstance(detail, dict):
+            timing.append(f"imap;dur={detail.get('imap_fetch', 0) * 1000:.0f}")
+            timing.append(f"parse;dur={detail.get('parse', 0) * 1000:.0f}")
+            timing.append(f'bodies;desc="{int(detail.get("body_bytes", 0))} bytes"')
+        timing.append(f"rows;dur={(time.perf_counter() - listed) * 1000:.0f}")
+        response.headers["Server-Timing"] = ", ".join(timing)
         return {
             "mailbox_id": mailbox_id,
             "messages": messages,
             "next_cursor": next_cursor,
+            "total": total,
         }
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/body")
+    @app.get("/api/mail/{mailbox_id}/changes")
+    async def mail_changes(
+        mailbox_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+        since: str | None = Query(default=None, description="The cursor from the last call; omit on the first"),
+        wait: float = Query(default=0.0, ge=0.0, le=30.0, description="Seconds to hold the request open for a change"),
+    ) -> dict[str, object]:
+        """Which folders changed since ``since``: a long poll the UI keeps open so open lists
+        and cached folders refresh when mail arrives, moves or changes state anywhere
+        (another device, a program, the agent). ``reset``: reload everything."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        index = getattr(deps.get_runtime(request), "mail_catalog_service", None)
+        if index is None:
+            return {"cursor": None, "folders": [], "reset": False}
+        return await index.changes_since(resolved_tenant_id, mailbox_id, since, wait=wait)
+
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/body")
     async def get_mail_message_body(
         mailbox_id: str,
         provider_message_id: str,
         request: Request,
+        response: Response,
         tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
         body_format: str = Query(default="html", alias="format"),
     ) -> dict[str, object]:
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
         driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+        # A provider id names one immutable message (an IMAP UID never changes content), so
+        # the browser may reuse a body it fetched for a while; private: never a shared cache.
+        response.headers["Cache-Control"] = "private, max-age=600"
+        response.headers["Vary"] = "X-Tenant-Id, Cookie"
         return {
             "mailbox_id": mailbox_id,
             "provider_message_id": provider_message_id,
@@ -685,7 +986,7 @@ def register(app, deps):
             "body": await driver.get_message_body(mailbox_id, provider_message_id, format=body_format),
         }
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/headers")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/headers")
     async def get_mail_message_headers(
         mailbox_id: str,
         provider_message_id: str,
@@ -701,7 +1002,7 @@ def register(app, deps):
             "headers":await driver.get_message_headers(mailbox_id, provider_message_id),
         }
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/conversation")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/conversation")
     async def get_mail_message_conversation(
         mailbox_id: str,
         provider_message_id: str,
@@ -713,7 +1014,7 @@ def register(app, deps):
         detail = await deps.message_detail_payload(resolved_tenant_id, mailbox_id, provider_message_id)
         return {"conversation": await visibility.visible_summary(request, resolved_tenant_id, detail["conversation"])}
 
-    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id}/conversation")
+    @app.post("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/conversation")
     async def create_mail_message_conversation(
         mailbox_id: str,
         provider_message_id: str,
@@ -727,7 +1028,7 @@ def register(app, deps):
         conversation = await deps.materialize_thread(resolved_tenant_id, mailbox_id, provider_message_id)
         return {"conversation": await deps.summarize_conversation(conversation)}
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}")
     async def get_mail_message(
         mailbox_id: str,
         provider_message_id: str,
@@ -772,7 +1073,7 @@ def register(app, deps):
             },
         )
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/attachments")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/attachments")
     async def list_mail_attachments(
         mailbox_id: str,
         provider_message_id: str,
@@ -798,7 +1099,7 @@ def register(app, deps):
             ]
         }
 
-    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id}/attachments/{attachment_id}")
+    @app.get("/api/mail/{mailbox_id}/messages/{provider_message_id:message_id}/attachments/{attachment_id}")
     async def get_mail_attachment(
         mailbox_id: str,
         provider_message_id: str,

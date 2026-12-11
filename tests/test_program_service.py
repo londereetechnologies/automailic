@@ -170,7 +170,8 @@ def test_get_program_document_defaults_to_the_actors_mailbox(tmp_path) -> None:
     assert document["errors"] == [] and document["warnings"] == []
     # The document opens with the language reference, then says what runs before it.
     text = document["text"]
-    assert text.startswith("<!--\nHOW AUTOMATION RUNS\n")
+    assert text.startswith("<!--\nTHE RECOMMENDED PATTERN")
+    assert "HOW AUTOMATION RUNS" in text
     assert "# Mailbox program: ops@example.com" in text
     assert "BEFORE this program: the organization program has no steps." in text
     assert "_(no steps yet)_" in text
@@ -326,7 +327,7 @@ def test_put_refuses_a_parse_error_before_compiling(tmp_path) -> None:
     result = _put(service, text)
     assert result["applied"] is False
     assert result["errors"] == [
-        "line 3: 'bad': unknown action 'teleport'. Actions: move, forward, label, classify, run, set, notify, "
+        "line 3: 'bad': unknown action 'teleport'. Actions: move, copy, mark, later, forward, label, tag, classify, run, set, notify, "
         "escalate, contain, stop"
     ]
     assert _get(service)["step_count"] == 0
@@ -817,3 +818,49 @@ def test_program_tools_reach_the_org_program_by_scope(tmp_path) -> None:
         # The org program's stop does not stop the mailbox program.
         "my junk": "ran",
     }
+
+
+def test_program_get_reaches_the_model_as_a_readable_document(tmp_path) -> None:
+    """The program is a readable document, but program.get handed the model a JSON object whose
+    `text` showed every newline as an escape, headed by a 5 KB reference the skill already has."""
+    from automailic.tool_framework import _document_for_model
+
+    runtime, _, conversation_id = _service(tmp_path)
+    _activate_program_skill(runtime, conversation_id)
+    assert invoke_with_approval(runtime, conversation_id, "run_program", "program.put", {"text": MAILBOX_V1}).status == ToolInvocationStatus.COMPLETED
+
+    plain = _invoke(runtime, conversation_id, "program.get", {}).result.data
+    assert "HOW AUTOMATION RUNS" not in plain["text"] and "## classify inbound" in plain["text"]
+    full = _invoke(runtime, conversation_id, "program.get", {"reference": True}).result.data
+    assert "HOW AUTOMATION RUNS" in full["text"]
+
+    shown = _document_for_model(plain)
+    assert shown.startswith("scope: mailbox:mailbox_a\n") and "errors: none" in shown
+    assert shown.endswith(plain["text"]) and "\\n" not in shown
+
+
+def test_admin_mode_raises_the_output_budget_per_request(tmp_path) -> None:
+    """Admin mode gets 128k output tokens (with a timeout, which the Anthropic SDK needs for a
+    non-streaming request that large); otherwise the default. Checked before every request,
+    because admin.enter turns it on partway through a run."""
+    import dataclasses as _dc
+
+    from automailic.agent_runtime.model_runners import (
+        ADMIN_MAX_TOKENS,
+        DEFAULT_AGENT_MAX_TOKENS,
+        _OutputBudget,
+    )
+
+    runtime, _, conversation_id = _service(tmp_path)
+    budget = _OutputBudget(runtime.tool_registry._persistence, TENANT, conversation_id)
+
+    @_dc.dataclass
+    class _Request:
+        model_settings: dict | None = None
+
+    asyncio.run(runtime.setup_service.exit_admin_mode(TENANT, conversation_id, actor="test"))
+    before = asyncio.run(budget.before_model_request(None, _Request({})))
+    assert before.model_settings["max_tokens"] == DEFAULT_AGENT_MAX_TOKENS and "timeout" not in before.model_settings
+    asyncio.run(runtime.setup_service.enter_admin_mode(TENANT, conversation_id, actor="test", reason="test"))
+    during = asyncio.run(budget.before_model_request(None, _Request({})))
+    assert during.model_settings["max_tokens"] == ADMIN_MAX_TOKENS and during.model_settings["timeout"] > 600

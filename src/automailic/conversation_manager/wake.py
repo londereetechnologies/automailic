@@ -15,6 +15,20 @@ from automailic.conversation_manager.models import WakeTrigger
 
 logger = logging.getLogger(__name__)
 
+
+# Events a person causes directly. They wake a conversation even when the program has
+# turned its assistant off; only automated triggers (mail arriving, a view, a schedule)
+# are suppressed then.
+_HUMAN_WAKES = frozenset(
+    {
+        EventType.USER_CHAT,
+        EventType.APPROVAL_GRANTED,
+        EventType.APPROVAL_MODIFIED,
+        EventType.APPROVAL_DENIED,
+        EventType.SECURE_INPUT_PROVIDED,
+    }
+)
+
 class WakeMixin:
     async def _transition_conversation(
         self,
@@ -85,9 +99,11 @@ class WakeMixin:
     def _should_wake(self, conversation: ConversationRecord, event: Event) -> bool:
         if conversation.state != ConversationState.ACTIVE:
             return False
-        # T-C.5: non-actionable conversations do not trigger automated runs.
+        # T-C.5: non-actionable conversations (the program turned the assistant off) do not
+        # trigger automated runs, but the human can still reach the agent: their own chat
+        # message, or their answer to a card the agent is waiting on, always wakes it.
         if getattr(conversation, "non_actionable", False):
-            return False
+            return event.type in _HUMAN_WAKES
         # Domain 13: a CONTAINED conversation (flagged jailbreak/prompt-injection) is frozen to
         # AUTOMATION but still reachable by the human: only a USER_CHAT turn can wake it — every
         # automated trigger (mail arriving, view, scheduled/automation starts, approval flow)

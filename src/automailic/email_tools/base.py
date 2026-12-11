@@ -102,6 +102,15 @@ class EmailToolServiceBase:
     async def _conversation(self, context: ToolExecutionContext) -> ConversationRecord:
         return await self._persistence.get_conversation(context.tenant_id, context.conversation_id)
 
+    async def resolve_mailbox(self, context: ToolExecutionContext) -> Mailbox:
+        """The mailbox a tool call means: the conversation's own, or, from a chat on the
+        system mailbox, the user's real one (same rule as every mail tool)."""
+        conversation = await self._conversation(context)
+        mailbox = await self._persistence.get_mailbox(context.tenant_id, conversation.mailbox_id)
+        if mailbox.provider == "system" or mailbox.settings.get("system_mailbox"):
+            mailbox = await self._default_real_mailbox(context.tenant_id, conversation)
+        return mailbox
+
     async def _mailbox_and_driver(self, context: ToolExecutionContext) -> tuple[Mailbox, AsyncEmailDriver]:
         conversation = await self._conversation(context)
         mailbox = await self._persistence.get_mailbox(context.tenant_id, conversation.mailbox_id)

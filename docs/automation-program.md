@@ -185,6 +185,9 @@ when:    <conditions>        # all must hold; omit = every message
 unless:  [<conditions>, ...] # any one holding skips the step
 do:                          # ordered actions
   - move: <folder>           # at arrival; later steps see the new folder
+  - copy: <folder>           # at arrival; the message stays where it is too
+  - later: {after: 4h, do: [<copy|mark_read|mark_unread>..., <move|archive|remove|delete>]}
+                             # wait, then act on that message (skipped if it already left)
   - label: [<label>, ...]    # later steps see the labels
   - classify: {name, classes: {tag: description}, multi_label}   # one model call
   - set: {assistant, replies, approval, skills, tools, disable_tools, model, instructions}
@@ -329,6 +332,18 @@ language.
   (through the mailbox driver; the agent run's routing is the fallback if the provider call
   fails). `run:` executes when the assistant next starts on the thread (it needs a run and the
   approval gate), and `forward` goes through the approval-gated `email.forward` on that run.
+- **Pipelines: `copy`, `later`, `remove` (2026-12-09).** `copy:` happens at arrival like
+  `move` (on Gmail it adds the folder's label to the same message). `later: {after, do}` queues
+  mail actions on that message in a durable table beside the database
+  (`automailic/delayed_actions.py`, `<db>.later.db`); the server runs due entries about once a
+  minute, skips a message that has left the folder it was in (the user's action wins), and
+  retries failures with backoff (10 tries). A `later` after a `move` follows the message to its
+  new id (the move hook reads COPYUID). `remove` takes the message out of the folder it is in
+  and never loses it: on Gmail it moves to All Mail (only that folder's label goes); elsewhere
+  the copy goes to Trash when another folder holds the same Message-ID, else it is archived.
+  `program.scheduled` shows the agent what is waiting and what ran. Example, an alert kept in
+  the Inbox for four hours and in Alerts for good: `- copy: Alerts` +
+  `- later: {after: 4h, do: [remove]}`.
 - **Watches, skill activation and change-sets** still call `create_rule`; the engine appends
   their step (its id derived from its name, numbered when taken) so they are ordinary steps.
 - **USER scope resolves to the user's mailbox program**; a user without a mailbox has no

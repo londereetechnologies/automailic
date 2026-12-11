@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage, Message
@@ -135,6 +137,7 @@ def build_message_list_item(
         subject=headers.get("Subject", ""),
         date=parse_message_date(headers.get("Date")),
         snippet=preview_text(text_body, html_body, 160) or None,
+        message_id=" ".join(str(headers.get("Message-ID") or "").split()).strip("<>") or None,
         flags=flags or {},
         labels=labels or [],
         has_attachments=bool(attachments),
@@ -232,12 +235,28 @@ def parse_message_date(date_header: str | None) -> datetime:
 
 
 def _decode_payload(part: Message) -> str:
-    payload_bytes = part.get_payload(decode=True)
+    payload_bytes = _payload_bytes(part)
     charset = part.get_content_charset() or "utf-8"
     if payload_bytes is None:
         payload = part.get_payload()
         return payload if isinstance(payload, str) else ""
     return payload_bytes.decode(charset, errors="replace")
+
+
+def _payload_bytes(part: Message) -> bytes | None:
+    """The part's decoded bytes. A base64 body cut short (a preview reads only the first
+    bytes of a message) can end mid-group, and Python then hands back the base64 text
+    itself; decode the whole groups that did arrive instead."""
+    if (part.get("Content-Transfer-Encoding") or "").strip().lower() == "base64":
+        encoded = part.get_payload()
+        if isinstance(encoded, str):
+            compact = "".join(encoded.split())
+            compact = compact[: len(compact) - len(compact) % 4]
+            try:
+                return base64.b64decode(compact)
+            except (binascii.Error, ValueError):
+                pass
+    return part.get_payload(decode=True)
 
 
 def _split_mime_type(mime_type: str) -> tuple[str, str]:
@@ -249,3 +268,40 @@ def _split_mime_type(mime_type: str) -> tuple[str, str]:
 
 def _html_to_text_fallback(html: str) -> str:
     return " ".join(html.replace("<", " ").replace(">", " ").split())
+
+
+# Headers a whole-folder triage scan reads per message (``header_row``): enough to group by
+# sender, show what the mail is about and offer unsubscribe, without downloading bodies.
+TRIAGE_HEADER_FIELDS = ("FROM", "SUBJECT", "DATE", "MESSAGE-ID", "LIST-UNSUBSCRIBE", "LIST-UNSUBSCRIBE-POST", "LIST-ID")
+
+
+def header_row(provider_message_id: str, header_bytes: bytes, *, read: bool, flagged: bool = False) -> dict[str, Any]:
+    """One triage-scan row from a message's raw header block (see TRIAGE_HEADER_FIELDS)."""
+    message = BytesParser(policy=policy.default).parsebytes(header_bytes, headersonly=True)
+
+    def text(name: str) -> str:
+        try:
+            value = message.get(name)
+        except Exception:  # noqa: BLE001 - a malformed header must not sink the scan
+            return ""
+        return " ".join(str(value or "").split())
+
+    from_address, from_name = parse_from_header(text("From"))
+    try:
+        date = parse_message_date(text("Date") or None).isoformat()
+    except Exception:  # noqa: BLE001 - unparseable Date: sort it last rather than fail
+        date = None
+    return {
+        "provider_message_id": provider_message_id,
+        "from_address": from_address.lower(),
+        "from_name": from_name,
+        "subject": text("Subject"),
+        "date": date,
+        "read": read,
+        "flagged": flagged,
+        "message_id": text("Message-ID").strip("<>") or None,
+        "list_unsubscribe": text("List-Unsubscribe") or None,
+        "list_unsubscribe_post": "one-click" in text("List-Unsubscribe-Post").lower(),
+        "list_id": text("List-Id") or None,
+    }
+

@@ -40,7 +40,8 @@ def test_plain_part_holding_an_html_document_previews_as_text() -> None:
 def test_prose_with_angle_brackets_is_left_alone() -> None:
     for text in ("if a < b and c > d", "see <https://example.com/x>", "Reply <3"):
         assert not looks_like_html(text)
-        assert preview_text(text, None, 200) == text
+    assert preview_text("if a < b and c > d", None, 200) == "if a < b and c > d"
+    assert preview_text("Reply <3", None, 200) == "Reply <3"
     assert preview_text("plain wins", "<p>html</p>", 200) == "plain wins"
 
 
@@ -62,3 +63,34 @@ def test_snippets_already_stored_with_markup_are_repaired_on_read() -> None:
     item = MessageListItem(provider_message_id="1", from_address="a", subject="s", date=when, snippet=APPLE_MAIL_HTML)
     assert item.snippet == EXPECTED
     assert clean_snippet(None) is None and clean_snippet("plain") == "plain"
+
+
+def test_previews_leave_links_out() -> None:
+    from automailic.snippets import clean_snippet, strip_links
+
+    assert preview_text("see <https://example.com/x> soon", None, 200) == "see soon"
+    assert strip_links("[Buy One, Get 20% Off](https://shop.example/p?x=1) Your second pair") == (
+        "Buy One, Get 20% Off Your second pair"
+    )
+    assert clean_snippet("Volvo https://click.email.example/?qs=ABl7 There is still time") == "Volvo There is still time"
+
+
+def test_previews_drop_entity_padding_and_invisible_characters() -> None:
+    assert preview_text(". &zwnj; &zwnj; &zwnj; Up to $260 at AT&amp;T", None, 100) == "Up to $260 at AT&T"
+    assert clean_snippet("͏ ‌ ͏ ‌ Hello there") == "Hello there"
+    assert preview_text("Price < $5 & free", None, 100) == "Price < $5 & free"
+
+
+def test_a_preview_cut_mid_base64_still_decodes() -> None:
+    import base64
+
+    from automailic.drivers.common import build_message_list_item
+
+    html = "<!DOCTYPE html><html><body><p>Our MVPs are on sale</p>" + "<div>x</div>" * 4000 + "</body></html>"
+    body = base64.b64encode(html.encode()).decode()
+    raw = (
+        "From: a@b.com\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=XX\r\n\r\n"
+        "--XX\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" + body
+    ).encode()
+    for cut in range(20000, 20004):  # every alignment of a cut inside a base64 group
+        assert build_message_list_item("INBOX:1", raw[:cut]).snippet.startswith("Our MVPs are on sale")

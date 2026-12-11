@@ -7,6 +7,7 @@ import logging
 from automailic.authz import can_write_scope, effective_allow_user_tools_policy, required_permission_for_scope
 from automailic.domain import RuleScope, RuleScopeKind, utc_now
 from automailic.events import EventSource, EventType, create_event
+from automailic.conversation_locks import conversation_write_lock
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -140,14 +141,16 @@ class AdminScopeMixin:
         return {"conversation_id": conversation_id, "audit_mode": audit_mode}
 
     async def _set_audit_mode(self, tenant_id: str, conversation_id: str, audit_mode: dict[str, Any]) -> None:
-        conversation = await self._persistence.get_conversation(tenant_id, conversation_id)
-        metadata = {**conversation.metadata, "audit_mode": audit_mode}
-        await self._persistence.upsert_conversation(conversation.model_copy(update={"metadata": metadata}))
+        async with conversation_write_lock(tenant_id, conversation_id):
+            conversation = await self._persistence.get_conversation(tenant_id, conversation_id)
+            metadata = {**conversation.metadata, "audit_mode": audit_mode}
+            await self._persistence.upsert_conversation(conversation.model_copy(update={"metadata": metadata}))
 
     async def _set_admin_mode(self, tenant_id: str, conversation_id: str, admin_mode: dict[str, Any]) -> None:
-        conversation = await self._persistence.get_conversation(tenant_id, conversation_id)
-        metadata = {**conversation.metadata, "admin_mode": admin_mode}
-        await self._persistence.upsert_conversation(conversation.model_copy(update={"metadata": metadata}))
+        async with conversation_write_lock(tenant_id, conversation_id):
+            conversation = await self._persistence.get_conversation(tenant_id, conversation_id)
+            metadata = {**conversation.metadata, "admin_mode": admin_mode}
+            await self._persistence.upsert_conversation(conversation.model_copy(update={"metadata": metadata}))
 
     async def _append_admin_note(self, tenant_id: str, conversation_id: str, actor: str, message: str) -> None:
         await self._conversation_manager.append_event(
@@ -319,14 +322,15 @@ class AdminScopeMixin:
         Stores the active scope in conversation metadata so the agent can pick it up
         across turns. Returns the new scope context projection.
         """
-        conversation = await self._persistence.get_conversation(tenant_id, conversation_id)
-        metadata = {
-            **conversation.metadata,
-            "config_scope": new_scope.model_dump(mode="json"),
-        }
-        await self._persistence.upsert_conversation(
-            conversation.model_copy(update={"metadata": metadata})
-        )
+        async with conversation_write_lock(tenant_id, conversation_id):
+            conversation = await self._persistence.get_conversation(tenant_id, conversation_id)
+            metadata = {
+                **conversation.metadata,
+                "config_scope": new_scope.model_dump(mode="json"),
+            }
+            await self._persistence.upsert_conversation(
+                conversation.model_copy(update={"metadata": metadata})
+            )
         await self._append_admin_note(
             tenant_id,
             conversation_id,

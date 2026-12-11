@@ -25,7 +25,7 @@ import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -474,3 +474,73 @@ class BridgeClient:
     async def secret_link(self, request_id: str) -> dict[str, Any]:
         """A one-time link for the operator to type a pending secret into automailic."""
         return await self._json("POST", "/api/bridge/admin/secret-link", json_body={"request_id": request_id})
+
+    # ------------------------------------------------------------------ whole-mailbox triage (mail:triage)
+
+    async def triage_stats(self, **body: Any) -> dict[str, Any]:
+        """Counts over the whole mailbox, grouped (``CatalogFilter`` keys plus group_by/order_by/limit)."""
+        payload = {key: value for key, value in body.items() if value is not None}
+        return await self._json("POST", "/api/bridge/triage/stats", json_body=payload, timeout=150.0)
+
+    async def triage_select(self, **body: Any) -> dict[str, Any]:
+        """Save the messages matching a filter as a named selection."""
+        payload = {key: value for key, value in body.items() if value is not None}
+        return await self._json("POST", "/api/bridge/triage/select", json_body=payload, timeout=150.0)
+
+    async def triage_selection(self, selection_id: str, *, offset: int = 0, limit: int = 25) -> dict[str, Any]:
+        return await self._json(
+            "GET", f"/api/bridge/triage/selections/{quote(selection_id, safe='')}", params={"offset": offset, "limit": limit}
+        )
+
+    async def triage_batches(self, *, mailbox_id: str | None = None, limit: int = 10) -> dict[str, Any]:
+        return await self._json("GET", "/api/bridge/triage/batches", params={"mailbox_id": mailbox_id, "limit": limit})
+
+    async def triage_request_batch(self, selection_id: str, action: str, *, folder: str | None = None) -> dict[str, Any]:
+        """REQUEST a batch: automailic shows the owner an approval card; nothing runs until approved."""
+        body: dict[str, Any] = {"selection_id": selection_id, "action": action}
+        if folder:
+            body["folder"] = folder
+        return await self._json("POST", "/api/bridge/triage/batch", json_body=body, timeout=60.0)
+
+    async def triage_request_undo(self, batch_id: str) -> dict[str, Any]:
+        return await self._json("POST", "/api/bridge/triage/undo", json_body={"batch_id": batch_id}, timeout=60.0)
+
+    async def triage_combine(
+        self, *, name: str, op: str, selection_ids: list[str], mailbox_id: str | None = None, preview: int = 5
+    ) -> dict[str, Any]:
+        body = {"name": name, "op": op, "selection_ids": selection_ids, "preview": preview, "mailbox_id": mailbox_id}
+        return await self._json("POST", "/api/bridge/triage/combine", json_body=_drop_none(body))
+
+    async def triage_folders(self, *, mailbox_id: str | None = None) -> dict[str, Any]:
+        return await self._json("GET", "/api/bridge/triage/folders", params=_drop_none({"mailbox_id": mailbox_id}))
+
+    async def triage_create_folder(self, name: str, *, mailbox_id: str | None = None) -> dict[str, Any]:
+        """Create an empty folder (no approval: it moves no mail)."""
+        body = _drop_none({"name": name, "mailbox_id": mailbox_id})
+        return await self._json("POST", "/api/bridge/triage/folders", json_body=body, timeout=60.0)
+
+    async def triage_plan(
+        self, *, name: str, entries: list[dict[str, Any]], mailbox_id: str | None = None
+    ) -> dict[str, Any]:
+        body = {"name": name, "entries": entries, "mailbox_id": mailbox_id}
+        return await self._json("POST", "/api/bridge/triage/plan", json_body=_drop_none(body), timeout=120.0)
+
+    async def triage_plan_program(
+        self, selection_id: str, *, steps: list[str] | None = None, name: str | None = None, mailbox_id: str | None = None
+    ) -> dict[str, Any]:
+        body = {"selection_id": selection_id, "steps": steps or [], "name": name, "mailbox_id": mailbox_id}
+        return await self._json("POST", "/api/bridge/triage/plan-program", json_body=_drop_none(body), timeout=300.0)
+
+    async def triage_plans(
+        self, *, plan_id: str | None = None, mailbox_id: str | None = None, limit: int = 10
+    ) -> dict[str, Any]:
+        params = _drop_none({"plan_id": plan_id, "mailbox_id": mailbox_id, "limit": limit})
+        return await self._json("GET", "/api/bridge/triage/plans", params=params)
+
+    async def triage_request_apply(self, plan_id: str) -> dict[str, Any]:
+        """REQUEST that a plan run: automailic shows the owner ONE card listing every step."""
+        return await self._json("POST", "/api/bridge/triage/apply", json_body={"plan_id": plan_id}, timeout=60.0)
+
+
+def _drop_none(values: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in values.items() if value is not None}

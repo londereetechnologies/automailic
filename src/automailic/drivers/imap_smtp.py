@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import imaplib
+import logging
 import re
 import smtplib
 import ssl
 import threading
+from collections import OrderedDict
 import time
 from datetime import datetime, timedelta
 from email.parser import BytesHeaderParser, BytesParser
@@ -20,7 +22,9 @@ from automailic.drivers.common import (
     build_message_list_item,
     build_mime_message,
     collect_recipient_addresses,
+    TRIAGE_HEADER_FIELDS,
     get_attachment_bytes,
+    header_row,
     parse_rfc822_message,
     serialize_message,
 )
@@ -43,8 +47,31 @@ from automailic.email import (
 )
 from automailic.email import EmailModel
 
+logger = logging.getLogger(__name__)
+
 FETCH_FLAGS_RE = re.compile(r"FLAGS\s+\((?P<flags>[^)]*)\)")
 APPEND_UID_RE = re.compile(r"APPENDUID\s+\d+\s+(?P<uid>\d+)")
+FETCH_UID_RE = re.compile(r"\bUID\s+(?P<uid>\d+)")
+# UIDs per FETCH/MOVE command in bulk operations: keeps each command line well under
+# server limits while turning thousands of messages into a handful of round trips.
+_BULK_UID_CHUNK = 500
+# UIDs per flags-only FETCH (one short line per message).
+_FLAGS_UID_CHUNK = 5000
+# UIDs per UID STORE: Gmail can take over the 30s socket timeout to store a flag on a few
+# thousand messages at once, so stores go in smaller steps than flag reads.
+_STORE_UID_CHUNK = 500
+# Search returns at most this many matches (the newest): a common word can match thousands.
+_SEARCH_MAX_RESULTS = 100
+# List rows read whole messages (for a snippet) only up to this size, this many per FETCH.
+_LIST_BODY_MAX_BYTES = 256 * 1024
+_LIST_BODY_CHUNK = 25
+# A list preview reads this much of a message: enough for the opening text of nearly any
+# mail, where a whole marketing message averages ~150 KB.
+_PREVIEW_BYTES = 32 * 1024
+# Folders bigger than this read dates for a recent window first (see _recent_window_page).
+_DATE_WINDOW_MIN = 5000
+_IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+FETCH_SIZE_RE = re.compile(r"RFC822\.SIZE\s+(?P<size>\d+)")
 
 # Poll interval for IDLE check loop (seconds).  A short interval keeps
 # idle_wait responsive while still yielding the GIL often enough for tests.
@@ -124,8 +151,17 @@ class ImapSmtpDriver(EmailDriver):
             self._connected = False
             raise self._map_exception(exc) from exc
 
+    def _forget_cached(self, keys: list[tuple[str, str]]) -> None:
+        cache = self.__dict__.get("_raw_cache")
+        if cache is not None:
+            for key in keys:
+                cache.drop(key)
+
     def disconnect(self) -> None:
         self.stop_watch(self._config.mailbox_id)
+        cache = self.__dict__.get("_raw_cache")
+        if cache is not None:
+            cache.clear()  # a new session may see the folders renumbered
         if self._imap_client is not None:
             try:
                 self._imap_client.logout()
@@ -143,7 +179,11 @@ class ImapSmtpDriver(EmailDriver):
         self._connected = False
 
     def is_connected(self) -> bool:
-        return self._connected and self._imap_client is not None and self._smtp_client is not None
+        if not (self._connected and self._imap_client is not None and self._smtp_client is not None):
+            return False
+        # imaplib moves to LOGOUT when the server says BYE or the stream aborts; every later
+        # command then fails ("illegal in state LOGOUT"), so the connection is gone.
+        return getattr(self._imap_client, "state", None) != "LOGOUT"
 
     def reconnect(self) -> None:
         if self._credentials is None:
@@ -170,20 +210,197 @@ class ImapSmtpDriver(EmailDriver):
         self._ensure_mailbox(mailbox_id)
         folder_name = folder or self._config.inbox_folder
         self._select_folder(folder_name)
-        uids = self._search_uids(self._imap_search_for_query(None))
-        filtered = [uid for uid in uids if page_cursor is None or int(uid) < int(page_cursor)]
-        ordered = sorted(filtered, key=int, reverse=sort == "date_desc")
-        items = []
-        for uid in ordered[:page_size]:
-            raw_bytes, flags = self._fetch_message(folder_name, uid)
-            items.append(
-                build_message_list_item(
-                    self._provider_message_id(folder_name, uid),
-                    raw_bytes,
-                    flags=self._normalize_flags(flags),
-                )
-            )
+        items, _cursor, _total = self._list_page(folder_name, page_cursor, page_size, sort, None)
         return items
+
+    def list_messages_page(
+        self,
+        mailbox_id: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 50,
+        sort: str = "date_desc",
+        show: str | None = None,
+        with_bodies: bool = True,
+    ) -> tuple[list[Any], str | None, int]:
+        """One page of a folder in received-date order (or unread/flagged first), the cursor
+        for the next page, and how many messages match. ``show``: None for all, or
+        'unread' / 'flagged' / 'unflagged' / 'read'."""
+        self._ensure_mailbox(mailbox_id)
+        args = (folder or self._config.inbox_folder, page_cursor, page_size, sort, show)
+        try:
+            return self._list_page(*args, with_bodies=with_bodies)
+        except imaplib.IMAP4.abort:
+            # The connection's stream broke (dropped, or out of step): reconnect once.
+            logger.warning("IMAP stream broke while listing %s; reconnecting", args[0], exc_info=True)
+            self.reconnect()
+            return self._list_page(*args, with_bodies=with_bodies)
+
+    def preview_messages(self, mailbox_id: str, provider_message_ids: list[str]) -> list[dict[str, Any]]:
+        """List previews for these messages: the snippet from the first part of each
+        message (``_PREVIEW_BYTES``, not the whole thing) and the attachment count from its
+        structure. ``message_key`` is the Message-ID (else the provider id)."""
+        self._ensure_mailbox(mailbox_id)
+        by_folder: dict[str, list[str]] = {}
+        for provider_message_id in provider_message_ids:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            by_folder.setdefault(folder_name, []).append(uid)
+        out: list[dict[str, Any]] = []
+        for folder_name, uids in by_folder.items():
+            self._select_folder(folder_name)
+            typ, data = self._imap_client.uid("FETCH", _uid_set(uids), "(UID BODYSTRUCTURE)")
+            attachments = _bodystructure_attachment_counts(data) if typ == "OK" else {}
+            typ, data = self._imap_client.uid("FETCH", _uid_set(uids), f"(UID BODY.PEEK[]<0.{_PREVIEW_BYTES}>)")
+            self._ensure_imap_ok(typ, data)
+            for uid, raw, _flags, _size in _parse_bulk_fetch(data):
+                provider_message_id = self._provider_message_id(folder_name, uid)
+                item = build_message_list_item(provider_message_id, raw)
+                count = attachments.get(uid, item.attachment_count)
+                out.append(
+                    {
+                        "provider_message_id": provider_message_id,
+                        "message_key": item.message_id or provider_message_id,
+                        "snippet": item.snippet,
+                        "attachment_count": count,
+                    }
+                )
+        return out
+
+    def _list_page(
+        self,
+        folder_name: str,
+        page_cursor: str | None,
+        page_size: int,
+        sort: str,
+        show: str | None,
+        *,
+        with_bodies: bool = True,
+    ) -> tuple[list[Any], str | None, int]:
+        # UIDs are not dates: a message moved into a folder gets the next UID there, so UID
+        # order put whatever was moved last on top. Order by INTERNALDATE (when it arrived),
+        # read once per UID and cached; UIDs never change meaning within a UIDVALIDITY.
+        self._select_folder(folder_name)
+        validity = self._uid_validity()
+        words = [_LIST_SHOW_CRITERIA[token] for token in (show or "").split(",") if token in _LIST_SHOW_CRITERIA]
+        criteria = " ".join(dict.fromkeys(words)) or "ALL"
+        uids = self._search_uids(criteria)
+        if sort == "date_desc" and len(uids) > _DATE_WINDOW_MIN:
+            cached = self.__dict__.get("_date_cache", {}).get((folder_name, validity), {})
+            if any(uid not in cached for uid in uids):
+                return self._recent_window_page(folder_name, validity, criteria, uids, page_cursor, page_size, with_bodies)
+        dates = self._internal_dates(folder_name, validity, uids)
+        first: set[str] = set()
+        if sort == "unread_first":
+            first = set(self._search_uids("UNSEEN")) if criteria == "ALL" else set(self._search_uids(f"UNSEEN {criteria}"))
+        elif sort == "flagged_first":
+            first = set(self._search_uids("FLAGGED")) if criteria == "ALL" else set(self._search_uids(f"FLAGGED {criteria}"))
+        newest_first = sort != "date_asc"
+
+        def key(uid: str) -> tuple[int, float, int]:
+            stamp = dates.get(uid, 0.0)
+            return (0 if uid in first else 1, -stamp if newest_first else stamp, -int(uid) if newest_first else int(uid))
+
+        ordered = sorted(uids, key=key)
+        start = 0
+        if page_cursor:
+            after = _decode_list_cursor(page_cursor)
+            if after is not None:
+                start = next((index for index, uid in enumerate(ordered) if key(uid) > after), len(ordered))
+        page = ordered[start : start + page_size]
+        more = start + page_size < len(ordered)
+        cursor = _encode_list_cursor(key(page[-1])) if page and more else None
+        return self._list_items(folder_name, page, with_bodies=with_bodies), cursor, len(uids)
+
+    def _recent_window_page(
+        self,
+        folder_name: str,
+        validity: str,
+        criteria: str,
+        uids: list[str],
+        page_cursor: str | None,
+        page_size: int,
+        with_bodies: bool,
+    ) -> tuple[list[Any], str | None, int]:
+        """Newest-first page of a big folder whose dates aren't all cached yet: read dates
+        only for mail received in a recent window (30 days, widened until the page fills)
+        rather than for every message — the first open of a 60k Inbox in a second, not 45."""
+        after = _decode_list_cursor(page_cursor) if page_cursor else None
+        now = time.time()
+        days = 30
+        while True:
+            since = time.gmtime(now - days * 86400)
+            since_text = f"{since.tm_mday:02d}-{_IMAP_MONTHS[since.tm_mon - 1]}-{since.tm_year}"
+            window = self._search_uids(f"SINCE {since_text}" + ("" if criteria == "ALL" else f" {criteria}"))
+            dates = self._internal_dates(folder_name, validity, window)
+
+            def key(uid: str) -> tuple[int, float, int]:
+                return (1, -dates.get(uid, 0.0), -int(uid))
+
+            remaining = [uid for uid in sorted(window, key=key) if after is None or key(uid) > after]
+            whole = len(window) >= len(uids)
+            # SINCE is by calendar date in the server's zone: a day's margin keeps only the
+            # messages surely newer than anything outside the window.
+            sure = remaining if whole else [uid for uid in remaining if dates.get(uid, 0.0) >= now - (days - 1) * 86400]
+            if whole or len(sure) > page_size or days >= 36500:
+                break
+            days *= 4
+        page = sure[:page_size]
+        more = len(sure) > page_size or not whole
+        cursor = _encode_list_cursor(key(page[-1])) if page and more else None
+        return self._list_items(folder_name, page, with_bodies=with_bodies), cursor, len(uids)
+
+    def _uid_validity(self) -> str:
+        try:
+            typ, data = self._imap_client.response("UIDVALIDITY")
+            value = (data or [None])[0]
+        except Exception:  # noqa: BLE001 - a client without the untagged response: no cache key
+            return ""
+        if isinstance(value, bytes):
+            return value.decode("ascii", errors="ignore")
+        return str(value or "")
+
+    def _internal_dates(self, folder_name: str, validity: str, uids: list[str]) -> dict[str, float]:
+        """INTERNALDATE (epoch seconds) for ``uids``, fetching only the ones not cached."""
+        caches: dict[tuple[str, str], dict[str, float]] = self.__dict__.setdefault("_date_cache", {})
+        cache = caches.setdefault((folder_name, validity), {})
+        missing = [uid for uid in uids if uid not in cache]
+        if missing:
+            sets = ["1:*"] if len(missing) > 2000 else [
+                _uid_set(missing[start : start + _BULK_UID_CHUNK]) for start in range(0, len(missing), _BULK_UID_CHUNK)
+            ]
+            for uid_set in sets:
+                typ, data = self._imap_client.uid("FETCH", uid_set, "(UID INTERNALDATE)")
+                self._ensure_imap_ok(typ, data)
+                for item in data or []:
+                    line = item[0] if isinstance(item, tuple) else item
+                    text = line.decode("utf-8", errors="ignore") if isinstance(line, bytes) else str(line or "")
+                    uid_match = FETCH_UID_RE.search(text)
+                    date_match = _INTERNALDATE_RE.search(text)
+                    if uid_match and date_match:
+                        stamp = _parse_internaldate(date_match.group(1))
+                        if stamp is not None:
+                            cache[uid_match.group("uid")] = stamp
+        return cache
+
+    def folder_counts(self, mailbox_id: str) -> dict[str, dict[str, int]]:
+        """``{folder: {"unread": n, "total": n}}`` from IMAP STATUS, one cheap call per
+        folder. Folders that can't be opened (a \\Noselect parent such as [Gmail]) are left out."""
+        counts: dict[str, dict[str, int]] = {}
+        for name in self.list_folders(mailbox_id):
+            try:
+                typ, data = self._imap_client.status(_mailbox_arg(name), "(MESSAGES UNSEEN)")
+            except Exception:  # noqa: BLE001
+                continue
+            if typ != "OK":
+                continue
+            text = " ".join(
+                part.decode("utf-8", errors="ignore") if isinstance(part, bytes) else str(part) for part in data or []
+            )
+            total = re.search(r"MESSAGES (\d+)", text)
+            unread = re.search(r"UNSEEN (\d+)", text)
+            if total or unread:
+                counts[name] = {"unread": int(unread.group(1)) if unread else 0, "total": int(total.group(1)) if total else 0}
+        return counts
 
     def get_message(self, mailbox_id: str, provider_message_id: str):
         self._ensure_mailbox(mailbox_id)
@@ -221,19 +438,107 @@ class ImapSmtpDriver(EmailDriver):
         folder: str | None = None,
         page_cursor: str | None = None,
     ) -> list[Any]:
+        """The newest ``_SEARCH_MAX_RESULTS`` matches, newest first. On Gmail (X-GM-EXT-1)
+        the query is Gmail search syntax (``from:x is:unread older_than:1y``) answered by
+        Gmail's own index; elsewhere ``from:`` / ``subject:`` prefixes or a full-text
+        search. Results are fetched in bulk, never one message per round trip."""
         self._ensure_mailbox(mailbox_id)
         folder_name = folder or self._config.inbox_folder
         self._select_folder(folder_name)
-        uids = self._search_uids(self._imap_search_for_query(query))
+        uids = self._search_query_uids(query)
         filtered = [uid for uid in uids if page_cursor is None or int(uid) < int(page_cursor)]
-        return [
-            build_message_list_item(
-                self._provider_message_id(folder_name, uid),
-                self._fetch_message(folder_name, uid)[0],
-                flags=self._normalize_flags(self._fetch_message(folder_name, uid)[1]),
+        newest = sorted(filtered, key=int, reverse=True)[:_SEARCH_MAX_RESULTS]
+        return self._list_items(folder_name, newest)
+
+    def _search_query_uids(self, query: str | None) -> list[str]:
+        criteria, literal = self._search_criteria(query)
+        if literal is not None:
+            # imaplib sends ``self.literal`` as a {n} literal after the arguments: the only
+            # way to search for non-ASCII text.
+            self._imap_client.literal = literal
+        typ, data = self._imap_client.uid("SEARCH", *criteria)
+        self._ensure_imap_ok(typ, data)
+        payload = data[0] if data else b""
+        if isinstance(payload, bytes):
+            payload = payload.decode("ascii", errors="ignore")
+        return [token for token in str(payload or "").split() if token.isdigit()]
+
+    def _search_criteria(self, query: str | None) -> tuple[list[str], bytes | None]:
+        """``(criteria, literal)`` for UID SEARCH. The query text is always one quoted IMAP
+        string (or a literal), never spliced in raw: a quote can't end it and a line break
+        can't start a second command."""
+        text = " ".join(str(query or "").split())  # also drops CR/LF
+        if not text:
+            return ["ALL"], None
+        lowered = text.lower()
+        if lowered == "unseen":
+            return ["UNSEEN"], None
+        if lowered == "flagged":
+            return ["FLAGGED"], None
+        if self._is_gmail():
+            key, value = "X-GM-RAW", text
+        elif lowered.startswith("from:"):
+            key, value = "FROM", text.split(":", 1)[1].strip()
+        elif lowered.startswith("subject:"):
+            key, value = "SUBJECT", text.split(":", 1)[1].strip()
+        else:
+            key, value = "TEXT", text
+        if not value:
+            return ["ALL"], None
+        if value.isascii():
+            return [key, _imap_quote(value)], None
+        return ["CHARSET", "UTF-8", key], value.encode("utf-8")
+
+    def _is_gmail(self) -> bool:
+        capabilities = {str(c).upper() for c in getattr(self._imap_client, "capabilities", ()) or ()}
+        return "X-GM-EXT-1" in capabilities
+
+    def _list_items(self, folder_name: str, uids: list[str], *, with_bodies: bool = True) -> list[Any]:
+        """List rows for ``uids`` (kept in that order) in two bulk fetches: headers, flags
+        and size for all of them, then whole messages for the ones small enough to read
+        for a snippet and attachment count. A large message still lists, from its headers."""
+        if not uids:
+            return []
+        started = time.perf_counter()
+        fields = " ".join(("FROM", "SUBJECT", "DATE", "MESSAGE-ID"))
+        heads: dict[str, tuple[bytes, list[str], int]] = {}
+        for start in range(0, len(uids), _BULK_UID_CHUNK):
+            chunk = uids[start : start + _BULK_UID_CHUNK]
+            typ, data = self._imap_client.uid(
+                "FETCH", _uid_set(chunk), f"(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({fields})])"
             )
-            for uid in sorted(filtered, key=int, reverse=True)
-        ]
+            self._ensure_imap_ok(typ, data)
+            for uid, header, flags, size in _parse_bulk_fetch(data):
+                heads[uid] = (header, flags, size)
+        # Metadata-only listing (the inbox list): previews come later, see preview_messages.
+        small = [] if not with_bodies else [uid for uid in uids if uid in heads and 0 <= heads[uid][2] <= _LIST_BODY_MAX_BYTES]
+        bodies: dict[str, bytes] = {}
+        for start in range(0, len(small), _LIST_BODY_CHUNK):
+            chunk = small[start : start + _LIST_BODY_CHUNK]
+            typ, data = self._imap_client.uid("FETCH", _uid_set(chunk), "(UID BODY.PEEK[])")
+            self._ensure_imap_ok(typ, data)
+            for uid, raw, _flags, _size in _parse_bulk_fetch(data):
+                bodies[uid] = raw
+        fetched = time.perf_counter()
+        items = []
+        for uid in uids:
+            if uid not in heads:
+                continue  # expunged since the search
+            header, flags, _size = heads[uid]
+            items.append(
+                build_message_list_item(
+                    self._provider_message_id(folder_name, uid),
+                    bodies.get(uid, header),
+                    flags=self._normalize_flags(flags),
+                )
+            )
+        # Read by the list endpoint's Server-Timing header (IMAP transfer vs parsing).
+        self.last_list_timing = {
+            "imap_fetch": fetched - started,
+            "parse": time.perf_counter() - fetched,
+            "body_bytes": float(sum(len(raw) for raw in bodies.values())),
+        }
+        return items
 
     def list_attachments(
         self, mailbox_id: str, provider_message_id: str
@@ -341,7 +646,7 @@ class ImapSmtpDriver(EmailDriver):
         so a moved message has to be found again by its header, which never changes.
         """
         self._ensure_mailbox(mailbox_id)
-        value = (message_id or "").strip().strip("<>").replace("\\", "\\\\").replace('"', '\\"')
+        value = " ".join((message_id or "").split()).strip("<>")
         if not value:
             return None
         inbox = self._config.inbox_folder
@@ -349,7 +654,7 @@ class ImapSmtpDriver(EmailDriver):
         for folder in folders:
             try:
                 self._select_folder(folder)
-                uids = self._search_uids(f'HEADER Message-ID "<{value}>"')
+                uids = self._search_uids(f"HEADER Message-ID {_imap_quote(f'<{value}>')}")
             except EmailDriverError:  # e.g. a \Noselect folder: skip it
                 continue
             if uids:
@@ -392,6 +697,7 @@ class ImapSmtpDriver(EmailDriver):
             command = "+FLAGS" if enabled else "-FLAGS"
             typ, data = self._imap_client.uid("STORE", uid, command, f"({server_flag})")
             self._ensure_imap_ok(typ, data)
+        self._forget_cached([(folder_name, uid)])
 
     def get_flags(self, mailbox_id: str, provider_message_id: str) -> dict[str, bool]:
         self._ensure_mailbox(mailbox_id)
@@ -418,6 +724,403 @@ class ImapSmtpDriver(EmailDriver):
         self._ensure_imap_ok(typ, data)
         typ, data = self._imap_client.expunge()
         self._ensure_imap_ok(typ, data)
+
+    def copy_message(self, mailbox_id: str, provider_message_id: str, target_folder: str) -> str | None:
+        """Put a copy of the message in ``target_folder`` and leave the original where it is.
+        On Gmail that adds the folder's label to the same message. Returns the copy's id when
+        the server says it (COPYUID), else None."""
+        self._ensure_mailbox(mailbox_id)
+        folder_name, uid = self._parse_provider_message_id(provider_message_id)
+        if folder_name == target_folder:
+            return provider_message_id
+        self._select_folder(folder_name)
+        self._drain_response("COPYUID")
+        typ, data = self._imap_client.uid("COPY", uid, _mailbox_arg(target_folder))
+        self._ensure_imap_ok(typ, data)
+        new_uid = _copyuid_mapping([*_bytes_items(data), *self._drain_response("COPYUID")]).get(int(uid))
+        return self._provider_message_id(target_folder, str(new_uid)) if new_uid is not None else None
+
+    def has_message(self, mailbox_id: str, provider_message_id: str) -> bool:
+        """Whether the message is still at this id (in this folder)."""
+        try:
+            return provider_message_id in self.get_flags_bulk(mailbox_id, [provider_message_id])
+        except EmailNotFoundError:
+            return False
+
+    def remove_from_folder(self, mailbox_id: str, provider_message_id: str) -> str:
+        """Take the message out of the folder it is in and keep it everywhere else.
+
+        Gmail: the message moves to All Mail, which removes only this folder's label (Inbox
+        or any other); its other labels stay. Moving it to Trash would remove all of them.
+        Elsewhere every folder holds its own copy: when another folder holds a copy of it
+        (same Message-ID), this one goes to Trash; when none does, it is archived instead,
+        so ``remove`` never makes a message disappear. Returns ``archived`` or ``deleted``.
+        """
+        self._ensure_mailbox(mailbox_id)
+        if self._is_gmail():
+            target = self.special_folders(mailbox_id).get("all_mail") or self._config.archive_folder
+            self.move_message(mailbox_id, provider_message_id, target)
+            return "archived"
+        if self._copied_elsewhere(mailbox_id, provider_message_id):
+            self.delete_message(mailbox_id, provider_message_id)
+            return "deleted"
+        self.archive_message(mailbox_id, provider_message_id)
+        return "archived"
+
+    def _copied_elsewhere(self, mailbox_id: str, provider_message_id: str) -> bool:
+        folder_name, uid = self._parse_provider_message_id(provider_message_id)
+        self._select_folder(folder_name)
+        typ, data = self._imap_client.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+        self._ensure_imap_ok(typ, data)
+        raw = b"".join(part[1] for part in data or [] if isinstance(part, tuple) and len(part) > 1)
+        value = (BytesHeaderParser().parsebytes(raw).get("Message-ID") or "").strip()
+        if not value:
+            return False
+        value = " ".join(value.split()).strip("<>")
+        skip = {folder_name, self._config.trash_folder, *(v for v in self.special_folders(mailbox_id).values() if v)}
+        for name in self.list_folders(mailbox_id):
+            if not name or name in skip:
+                continue
+            try:
+                self._select_folder(name)
+                if self._search_uids(f"HEADER Message-ID {_imap_quote(f'<{value}>')}"):
+                    return True
+            except EmailDriverError:  # e.g. a \Noselect folder holds no copy
+                continue
+        return False
+
+    def folder_uid_state(self, mailbox_id: str, folder: str | None = None) -> dict[str, Any]:
+        """The folder's UIDVALIDITY and every message's ``[uid, read, flagged, received]``
+        (received: INTERNALDATE, epoch seconds): the cheap pass of an incremental catalog
+        refresh (no headers), so a refresh fetches headers just for new UIDs and knows which
+        messages left and which changed. Also the folder's STATUS, to resume from later."""
+        self._ensure_mailbox(mailbox_id)
+        folder_name = folder or self._config.inbox_folder
+        self._select_folder(folder_name)
+        uidvalidity = None
+        response = getattr(self._imap_client, "response", None)
+        if callable(response):
+            try:
+                _typ, values = response("UIDVALIDITY")
+                if values and values[0] is not None:
+                    raw = values[0]
+                    uidvalidity = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
+            except Exception:  # noqa: BLE001 - unknown validity just means a full rescan
+                uidvalidity = None
+        uids = sorted(self._search_uids("ALL"), key=int)
+        state: list[list[Any]] = []
+        for start in range(0, len(uids), _FLAGS_UID_CHUNK):
+            chunk = uids[start : start + _FLAGS_UID_CHUNK]
+            typ, data = self._imap_client.uid("FETCH", _uid_set(chunk), "(UID FLAGS INTERNALDATE)")
+            self._ensure_imap_ok(typ, data)
+            state.extend(_flag_state_rows(data))
+        try:
+            status = self.folder_status(folder_name)
+        except Exception:  # noqa: BLE001 - without it the next sync just does this pass again
+            status = {}
+        return {"folder": folder_name, "uidvalidity": uidvalidity, "messages": state, "status": status}
+
+    def folder_status(self, folder: str) -> dict[str, int | str]:
+        """MESSAGES, UIDNEXT, UIDVALIDITY and (with CONDSTORE) HIGHESTMODSEQ, without
+        selecting the folder: one round trip that says whether anything changed."""
+        items = "(MESSAGES UIDNEXT UIDVALIDITY HIGHESTMODSEQ)" if self._condstore() else "(MESSAGES UIDNEXT UIDVALIDITY)"
+        typ, data = self._imap_client.status(_mailbox_arg(folder), items)
+        self._ensure_imap_ok(typ, data)
+        text = " ".join(part.decode("utf-8", errors="ignore") if isinstance(part, bytes) else str(part) for part in data or [])
+        out: dict[str, int | str] = {}
+        for name in ("MESSAGES", "UIDNEXT", "HIGHESTMODSEQ"):
+            match = re.search(rf"{name} (\d+)", text)
+            if match:
+                out[name.lower()] = int(match.group(1))
+        validity = re.search(r"UIDVALIDITY (\d+)", text)
+        if validity:
+            out["uidvalidity"] = validity.group(1)
+        return out
+
+    def folder_changes(self, mailbox_id: str, folder: str, since: dict[str, Any]) -> dict[str, Any] | None:
+        """What changed in ``folder`` since a sync that saw STATUS ``since``: its new
+        STATUS, ``changed`` ``[uid, read, flagged, received]`` rows (new mail included) and,
+        only when messages may have left, every UID still there (``uids``). Nothing to
+        fetch when STATUS is unchanged; None when a full pass is needed instead (no
+        CONDSTORE, or the folder was renumbered)."""
+        self._ensure_mailbox(mailbox_id)
+        status = self.folder_status(folder)
+        if not since or "highestmodseq" not in status or "highestmodseq" not in since:
+            return None
+        if str(status.get("uidvalidity")) != str(since.get("uidvalidity")):
+            return None
+        if all(status.get(key) == since.get(key) for key in ("messages", "uidnext", "highestmodseq")):
+            return {"status": status, "changed": [], "uids": None}
+        self._select_folder(folder)
+        typ, data = self._imap_client.uid(
+            "FETCH", "1:*", f"(UID FLAGS INTERNALDATE) (CHANGEDSINCE {int(since['highestmodseq'])})"
+        )
+        self._ensure_imap_ok(typ, data)
+        changed = _flag_state_rows(data)
+        new = sum(1 for row in changed if row[0] >= int(since.get("uidnext") or 0))
+        # Messages only leave by expunge, which CHANGEDSINCE doesn't report: when the count
+        # doesn't add up, list the UIDs that remain (UIDs only, cheap).
+        uids = None
+        if int(status.get("messages") or 0) != int(since.get("messages") or 0) + new:
+            uids = [int(uid) for uid in self._search_uids("ALL")]
+        return {"status": status, "changed": changed, "uids": uids}
+
+    def _condstore(self) -> bool:
+        """Whether the server does CONDSTORE. Servers (Gmail) list it only once logged in,
+        and imaplib keeps the list from before login, so ask again once per connection."""
+        known = self.__dict__.get("_condstore_for")
+        if known is not None and known[0] is self._imap_client:
+            return known[1]
+        names = {str(cap).upper() for cap in getattr(self._imap_client, "capabilities", ()) or ()}
+        capability = getattr(self._imap_client, "capability", None)
+        if not names & {"CONDSTORE", "QRESYNC"} and callable(capability):
+            try:
+                typ, data = capability()
+                if typ == "OK":
+                    for part in data or []:
+                        text = part.decode("ascii", errors="ignore") if isinstance(part, bytes) else str(part or "")
+                        names.update(text.upper().split())
+            except Exception:  # noqa: BLE001 - no CONDSTORE then; syncs use the flag pass
+                pass
+        found = bool(names & {"CONDSTORE", "QRESYNC"})
+        self.__dict__["_condstore_for"] = (self._imap_client, found)
+        return found
+
+    def scan_folder_headers(
+        self, mailbox_id: str, folder: str | None = None, uids: list[Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Every message in ``folder`` (or just ``uids``) as a triage row (sender, subject,
+        date, read state, unsubscribe headers), newest first. Headers only, fetched in bulk
+        with BODY.PEEK so nothing is marked read: a few round trips for thousands of
+        messages, where listing downloads each whole message."""
+        self._ensure_mailbox(mailbox_id)
+        folder_name = folder or self._config.inbox_folder
+        self._select_folder(folder_name)
+        if uids is not None:
+            uids = sorted({str(uid) for uid in uids}, key=int, reverse=True)
+        else:
+            uids = sorted(self._search_uids("ALL"), key=int, reverse=True)
+        fields = " ".join(TRIAGE_HEADER_FIELDS)
+        rows: list[dict[str, Any]] = []
+        for start in range(0, len(uids), _BULK_UID_CHUNK):
+            chunk = uids[start : start + _BULK_UID_CHUNK]
+            typ, data = self._imap_client.uid(
+                "FETCH", _uid_set(chunk), f"(UID FLAGS BODY.PEEK[HEADER.FIELDS ({fields})])"
+            )
+            self._ensure_imap_ok(typ, data)
+            by_uid = {uid: (header, flags) for uid, header, flags in _parse_bulk_header_fetch(data)}
+            for uid in chunk:
+                if uid not in by_uid:
+                    continue  # expunged between SEARCH and FETCH
+                header, flags = by_uid[uid]
+                lowered = {flag.lower() for flag in flags}
+                rows.append(
+                    header_row(
+                        self._provider_message_id(folder_name, uid),
+                        header,
+                        read="\\seen" in lowered,
+                        flagged="\\flagged" in lowered,
+                    )
+                )
+        return rows
+
+    def move_messages(
+        self, mailbox_id: str, provider_message_ids: list[str], target_folder: str
+    ) -> int:
+        """Move many messages in as few commands as the server allows (see
+        :meth:`move_messages_mapped`). Returns how many were moved."""
+        return len(self.move_messages_mapped(mailbox_id, provider_message_ids, target_folder))
+
+    def move_messages_mapped(
+        self, mailbox_id: str, provider_message_ids: list[str], target_folder: str
+    ) -> dict[str, str | None]:
+        """Move many messages: UID MOVE on a UID set when the server has MOVE (Gmail does),
+        else COPY + \\Deleted + expunge per chunk. Returns ``{old id: new id}`` for every
+        moved message; the new id comes from the server's COPYUID answer (UIDPLUS) and is
+        None when the server gives none. A move is undone by moving the new ids back."""
+        self._ensure_mailbox(mailbox_id)
+        by_folder: dict[str, list[str]] = {}
+        for provider_message_id in provider_message_ids:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            by_folder.setdefault(folder_name, []).append(uid)
+        capabilities = {str(c).upper() for c in getattr(self._imap_client, "capabilities", ()) or ()}
+        # On Gmail a folder is a label, and every message is in All Mail: taking one OUT of
+        # All Mail (expunge, which MOVE does) deletes it. "Moving" from there means adding
+        # the target label, i.e. a COPY that leaves All Mail alone.
+        all_mail = self.special_folders(mailbox_id).get("all_mail") if self._is_gmail() else None
+        moved: dict[str, str | None] = {}
+        for folder_name, uids in by_folder.items():
+            if folder_name == target_folder:
+                continue
+            self._select_folder(folder_name)
+            for start in range(0, len(uids), _BULK_UID_CHUNK):
+                chunk = uids[start : start + _BULK_UID_CHUNK]
+                uid_set = _uid_set(chunk)
+                self._drain_response("COPYUID")
+                if all_mail is not None and folder_name == all_mail:
+                    typ, data = self._imap_client.uid("COPY", uid_set, _mailbox_arg(target_folder))
+                    self._ensure_imap_ok(typ, data)
+                    answers = [*_bytes_items(data), *self._drain_response("COPYUID")]
+                elif "MOVE" in capabilities:
+                    typ, data = self._imap_client.uid("MOVE", uid_set, _mailbox_arg(target_folder))
+                    self._ensure_imap_ok(typ, data)
+                    answers = [*self._drain_response("COPYUID"), *_bytes_items(data)]
+                else:
+                    typ, data = self._imap_client.uid("COPY", uid_set, _mailbox_arg(target_folder))
+                    self._ensure_imap_ok(typ, data)
+                    answers = [*_bytes_items(data), *self._drain_response("COPYUID")]
+                    typ, data = self._imap_client.uid("STORE", uid_set, "+FLAGS", r"(\Deleted)")
+                    self._ensure_imap_ok(typ, data)
+                    if "UIDPLUS" in capabilities:
+                        # Expunge only these messages, not anything else flagged \Deleted.
+                        typ, data = self._imap_client.uid("EXPUNGE", uid_set)
+                    else:
+                        typ, data = self._imap_client.expunge()
+                    self._ensure_imap_ok(typ, data)
+                mapping = _copyuid_mapping(answers)
+                for uid in chunk:
+                    new_uid = mapping.get(int(uid))
+                    moved[self._provider_message_id(folder_name, uid)] = (
+                        self._provider_message_id(target_folder, str(new_uid)) if new_uid is not None else None
+                    )
+        return moved
+
+    def copy_messages_mapped(
+        self, mailbox_id: str, provider_message_ids: list[str], target_folder: str
+    ) -> dict[str, str | None]:
+        """Copy many messages to ``target_folder`` with one UID COPY per folder chunk; the
+        originals stay put. On Gmail a copy adds the folder's label to the same message.
+        Returns ``{original id: copy's id}`` (None when the server gives no COPYUID)."""
+        self._ensure_mailbox(mailbox_id)
+        by_folder: dict[str, list[str]] = {}
+        for provider_message_id in provider_message_ids:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            by_folder.setdefault(folder_name, []).append(uid)
+        copied: dict[str, str | None] = {}
+        for folder_name, uids in by_folder.items():
+            if folder_name == target_folder:
+                continue
+            self._select_folder(folder_name)
+            for start in range(0, len(uids), _BULK_UID_CHUNK):
+                chunk = uids[start : start + _BULK_UID_CHUNK]
+                self._drain_response("COPYUID")
+                typ, data = self._imap_client.uid("COPY", _uid_set(chunk), _mailbox_arg(target_folder))
+                self._ensure_imap_ok(typ, data)
+                mapping = _copyuid_mapping([*_bytes_items(data), *self._drain_response("COPYUID")])
+                for uid in chunk:
+                    new_uid = mapping.get(int(uid))
+                    copied[self._provider_message_id(folder_name, uid)] = (
+                        self._provider_message_id(target_folder, str(new_uid)) if new_uid is not None else None
+                    )
+        return copied
+
+    def is_gmail(self, mailbox_id: str) -> bool:
+        """Whether this is Gmail, where folders are labels on one message (copy adds a label)."""
+        self._ensure_mailbox(mailbox_id)
+        return self._is_gmail()
+
+    def set_flags_bulk(self, mailbox_id: str, provider_message_ids: list[str], flags: dict[str, bool]) -> int:
+        """Set or clear ``flags`` (read, starred, ...) on many messages with one UID STORE
+        per folder chunk. Returns how many messages it was applied to."""
+        self._ensure_mailbox(mailbox_id)
+        by_folder: dict[str, list[str]] = {}
+        for provider_message_id in provider_message_ids:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            by_folder.setdefault(folder_name, []).append(uid)
+        changes = [
+            ("+FLAGS.SILENT" if enabled else "-FLAGS.SILENT", server_flag)
+            for name, enabled in flags.items()
+            if (server_flag := _normalize_to_server_flag(name)) is not None
+        ]
+        done = 0
+        for folder_name, uids in by_folder.items():
+            self._select_folder(folder_name)
+            for start in range(0, len(uids), _STORE_UID_CHUNK):
+                chunk = uids[start : start + _STORE_UID_CHUNK]
+                for command, server_flag in changes:
+                    typ, data = self._imap_client.uid("STORE", _uid_set(chunk), command, f"({server_flag})")
+                    self._ensure_imap_ok(typ, data)
+                done += len(chunk)
+            self._forget_cached([(folder_name, uid) for uid in uids])
+        return done
+
+    def mark_folder_read(self, mailbox_id: str, folder: str) -> list[str]:
+        """Mark every unread message in ``folder`` read; returns their provider ids (so the
+        change can be shown, or undone with ``set_flags_bulk(..., {"read": False})``)."""
+        self._ensure_mailbox(mailbox_id)
+        self._select_folder(folder)
+        ids = [self._provider_message_id(folder, uid) for uid in self._search_uids("UNSEEN")]
+        if ids:
+            self.set_flags_bulk(mailbox_id, ids, {"read": True})
+        return ids
+
+    def get_flags_bulk(self, mailbox_id: str, provider_message_ids: list[str]) -> dict[str, dict[str, bool]]:
+        """``{id: {read, starred, draft, answered}}`` for many messages, one UID FETCH FLAGS
+        per folder chunk. Messages no longer there are left out."""
+        self._ensure_mailbox(mailbox_id)
+        by_folder: dict[str, list[str]] = {}
+        for provider_message_id in provider_message_ids:
+            folder_name, uid = self._parse_provider_message_id(provider_message_id)
+            by_folder.setdefault(folder_name, []).append(uid)
+        result: dict[str, dict[str, bool]] = {}
+        for folder_name, uids in by_folder.items():
+            self._select_folder(folder_name)
+            for start in range(0, len(uids), _FLAGS_UID_CHUNK):
+                typ, data = self._imap_client.uid("FETCH", _uid_set(uids[start : start + _FLAGS_UID_CHUNK]), "(UID FLAGS)")
+                self._ensure_imap_ok(typ, data)
+                for item in data or []:
+                    line = item[0] if isinstance(item, tuple) else item
+                    text = line.decode("utf-8", errors="ignore") if isinstance(line, bytes) else str(line or "")
+                    uid_match = FETCH_UID_RE.search(text)
+                    if uid_match is None:
+                        continue
+                    flags_match = FETCH_FLAGS_RE.search(text)
+                    flags = flags_match.group("flags").split() if flags_match else []
+                    result[self._provider_message_id(folder_name, uid_match.group("uid"))] = self._normalize_flags(flags)
+        return result
+
+    def special_folders(self, mailbox_id: str) -> dict[str, str | None]:
+        """Where archive, trash, spam and "all mail" live: the configured archive/trash
+        names, and the server's special-use flags (RFC 6154: \\Junk, \\All) for the rest,
+        falling back to common names."""
+        self._ensure_mailbox(mailbox_id)
+        typ, data = self._imap_client.list()
+        self._ensure_imap_ok(typ, data)
+        by_use: dict[str, str] = {}
+        names: list[str] = []
+        for item in data or []:
+            name = _parse_list_mailbox_name(item)
+            names.append(name)
+            head = item[0] if isinstance(item, tuple) else item
+            text = head.decode("utf-8", errors="ignore") if isinstance(head, bytes) else str(head or "")
+            flags_match = re.match(r"\s*\((?P<flags>[^)]*)\)", text)
+            for flag in (flags_match.group("flags").split() if flags_match else []):
+                by_use.setdefault(flag.lower(), name)
+        lowered = {name.lower(): name for name in names}
+        spam = by_use.get("\\junk") or next(
+            (lowered[c] for c in ("[gmail]/spam", "[google mail]/spam", "junk", "junk email", "junk e-mail", "spam", "inbox.junk", "inbox.spam") if c in lowered),
+            None,
+        )
+        return {
+            "archive": self._config.archive_folder,
+            "trash": self._config.trash_folder,
+            "spam": spam,
+            "all_mail": by_use.get("\\all"),
+        }
+
+    def _drain_response(self, code: str) -> list[bytes]:
+        """Take (and clear) the untagged ``[code ...]`` answers imaplib has collected."""
+        response = getattr(self._imap_client, "response", None)
+        if not callable(response):
+            return []
+        try:
+            _typ, values = response(code)
+        except Exception:  # noqa: BLE001 - a client without response codes just gives no mapping
+            return []
+        # imaplib files "* OK [COPYUID 7 1:2 9:10]" under COPYUID with the keyword stripped
+        # ("7 1:2 9:10"); put it back so one parser reads both these and tagged answers.
+        prefix = code.encode("ascii") + b" "
+        return [item if item.upper().startswith(prefix) else prefix + item for item in _bytes_items(values)]
 
     def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
         self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
@@ -764,6 +1467,17 @@ class ImapSmtpDriver(EmailDriver):
         return []
 
     def _fetch_message(self, folder_name: str, uid: str) -> tuple[bytes, list[str]]:
+        # Opening a message reads it several times (details, body, attachment list, each
+        # attachment): keep recently read messages. A UID's content never changes.
+        cache: _RawMessageCache = self.__dict__.setdefault("_raw_cache", _RawMessageCache())
+        hit = cache.get((folder_name, uid))
+        if hit is not None:
+            return hit
+        raw_bytes, flags = self._fetch_message_uncached(folder_name, uid)
+        cache.put((folder_name, uid), raw_bytes, flags)
+        return raw_bytes, flags
+
+    def _fetch_message_uncached(self, folder_name: str, uid: str) -> tuple[bytes, list[str]]:
         self._select_folder(folder_name)
         # BODY.PEEK[] — unlike RFC822 / BODY[] it does not set \\Seen, so reading mail for
         # the agent never marks it read in the user's own mail client.
@@ -1040,3 +1754,210 @@ def _normalize_to_server_flag(flag_name: str) -> str | None:
         "answered": r"\Answered",
     }
     return mapping.get(flag_name)
+
+
+_COPYUID_RE = re.compile(r"COPYUID\s+\d+\s+(?P<src>[\d:,]+)\s+(?P<dst>[\d:,]+)", re.IGNORECASE)
+
+
+def _bytes_items(values: Any) -> list[bytes]:
+    items = []
+    for value in values or []:
+        if isinstance(value, tuple):
+            value = value[0]
+        if isinstance(value, bytes):
+            items.append(value)
+        elif isinstance(value, str):
+            items.append(value.encode("utf-8", errors="ignore"))
+    return items
+
+
+def _expand_uid_set(text: str) -> list[int]:
+    numbers: list[int] = []
+    for part in text.split(","):
+        if ":" in part:
+            low, high = (int(x) for x in part.split(":", 1))
+            step = 1 if high >= low else -1
+            numbers.extend(range(low, high + step, step))
+        elif part:
+            numbers.append(int(part))
+    return numbers
+
+
+def _copyuid_mapping(answers: list[bytes]) -> dict[int, int]:
+    """``{source uid: destination uid}`` from COPYUID answers (RFC 4315): the two sets
+    list corresponding UIDs in the same order."""
+    mapping: dict[int, int] = {}
+    for answer in answers:
+        for match in _COPYUID_RE.finditer(answer.decode("ascii", errors="ignore")):
+            sources, targets = _expand_uid_set(match.group("src")), _expand_uid_set(match.group("dst"))
+            if len(sources) == len(targets):
+                mapping.update(zip(sources, targets))
+    return mapping
+
+
+_LIST_SHOW_CRITERIA = {"unread": "UNSEEN", "read": "SEEN", "flagged": "FLAGGED", "unflagged": "UNFLAGGED"}
+_INTERNALDATE_RE = re.compile(r'INTERNALDATE "([^"]+)"')
+
+
+_FETCH_START_RE = re.compile(rb"^\d+ \(")
+_ATTACHMENT_DISPOSITION_RE = re.compile(r'\(\s*"(?:attachment|inline)"', re.IGNORECASE)
+_NAME_PARAM_RE = re.compile(r'"(?:file)?name"\s', re.IGNORECASE)
+
+
+def _bodystructure_attachment_counts(data: Any) -> dict[str, int]:
+    """Attachment parts per UID from a ``UID FETCH (UID BODYSTRUCTURE)`` response: parts
+    marked attachment or inline, else parts with a file name (what the full-message parse
+    counts). A literal inside the structure (a long or non-ASCII file name) arrives as a
+    tuple item, so each message's text is stitched back together before counting."""
+    segments: list[str] = []
+    for item in data or []:
+        head = item[0] if isinstance(item, tuple) else item
+        if not isinstance(head, bytes):
+            continue
+        text = b" ".join(part for part in (item if isinstance(item, tuple) else (item,)) if isinstance(part, bytes))
+        if _FETCH_START_RE.match(head) or not segments:
+            segments.append(text.decode("utf-8", errors="ignore"))
+        else:
+            segments[-1] += " " + text.decode("utf-8", errors="ignore")
+    counts: dict[str, int] = {}
+    for segment in segments:
+        uid_match = FETCH_UID_RE.search(segment)
+        if uid_match is None:
+            continue
+        dispositions = len(_ATTACHMENT_DISPOSITION_RE.findall(segment))
+        named = len(_NAME_PARAM_RE.findall(segment)) // 2 if dispositions else len(_NAME_PARAM_RE.findall(segment))
+        counts[uid_match.group("uid")] = max(dispositions, named)
+    return counts
+
+
+def _parse_internaldate(value: str) -> float | None:
+    try:
+        return datetime.strptime(value.strip(), "%d-%b-%Y %H:%M:%S %z").timestamp()
+    except ValueError:
+        return None
+
+
+class _RawMessageCache:
+    """Recently read raw messages, least recently used out, bounded by total size."""
+
+    def __init__(self, max_bytes: int = 64 * 1024 * 1024, max_entries: int = 500) -> None:
+        self._items: "OrderedDict[tuple[str, str], tuple[bytes, list[str]]]" = OrderedDict()
+        self._bytes = 0
+        self._max_bytes = max_bytes
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[str, str]) -> tuple[bytes, list[str]] | None:
+        with self._lock:
+            found = self._items.get(key)
+            if found is not None:
+                self._items.move_to_end(key)
+            return found
+
+    def put(self, key: tuple[str, str], raw: bytes, flags: list[str]) -> None:
+        if len(raw) > self._max_bytes // 4:
+            return  # one huge message would push out everything else
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._bytes -= len(old[0])
+            self._items[key] = (raw, list(flags))
+            self._bytes += len(raw)
+            while self._items and (self._bytes > self._max_bytes or len(self._items) > self._max_entries):
+                _, (dropped, _) = self._items.popitem(last=False)
+                self._bytes -= len(dropped)
+
+    def drop(self, key: tuple[str, str]) -> None:
+        with self._lock:
+            found = self._items.pop(key, None)
+            if found is not None:
+                self._bytes -= len(found[0])
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._bytes = 0
+
+
+def _flag_state_rows(data: Any) -> list[list[Any]]:
+    """``[uid, read, flagged, received]`` from a UID FETCH of (UID FLAGS INTERNALDATE)."""
+    rows: list[list[Any]] = []
+    for item in data or []:
+        line = item[0] if isinstance(item, tuple) else item
+        text = line.decode("utf-8", errors="ignore") if isinstance(line, bytes) else str(line or "")
+        uid_match = FETCH_UID_RE.search(text)
+        if uid_match is None:
+            continue
+        flags_match = FETCH_FLAGS_RE.search(text)
+        flags = {flag.lower() for flag in (flags_match.group("flags").split() if flags_match else [])}
+        date_match = _INTERNALDATE_RE.search(text)
+        received = _parse_internaldate(date_match.group(1)) if date_match else None
+        rows.append([int(uid_match.group("uid")), "\\seen" in flags, "\\flagged" in flags, received])
+    return rows
+
+
+def _encode_list_cursor(key: tuple[int, float, int]) -> str:
+    return f"k:{key[0]}:{key[1]!r}:{key[2]}"
+
+
+def _decode_list_cursor(cursor: str) -> tuple[int, float, int] | None:
+    parts = cursor.split(":")
+    if len(parts) != 4 or parts[0] != "k":
+        return None
+    try:
+        return (int(parts[1]), float(parts[2]), int(parts[3]))
+    except ValueError:
+        return None
+
+
+def _uid_set(uids: list[str]) -> str:
+    """A compact IMAP UID set: ``["1", "2", "3", "7"]`` -> ``"1:3,7"``."""
+    numbers = sorted({int(uid) for uid in uids})
+    parts: list[str] = []
+    index = 0
+    while index < len(numbers):
+        end = index
+        while end + 1 < len(numbers) and numbers[end + 1] == numbers[end] + 1:
+            end += 1
+        parts.append(str(numbers[index]) if end == index else f"{numbers[index]}:{numbers[end]}")
+        index = end + 1
+    return ",".join(parts)
+
+
+def _parse_bulk_header_fetch(data: Any) -> list[tuple[str, bytes, list[str]]]:
+    """``(uid, header_bytes, flags)`` per message from a multi-message UID FETCH."""
+    return [(uid, payload, flags) for uid, payload, flags, _size in _parse_bulk_fetch(data)]
+
+
+def _parse_bulk_fetch(data: Any) -> list[tuple[str, bytes, list[str], int]]:
+    """``(uid, literal_bytes, flags, rfc822_size or -1)`` per message from a multi-message
+    UID FETCH.
+
+    imaplib returns each message as ``(b'<seq> (UID n FLAGS (...) BODY[...] {len}', b'<headers>')``
+    followed by ``b')'`` — or by ``b' UID n FLAGS (...))'`` when the server sends those
+    items after the literal, so both parts are searched for UID and FLAGS."""
+    rows: list[tuple[str, bytes, list[str], int]] = []
+    items = list(data or [])
+    for index, item in enumerate(items):
+        if not (isinstance(item, tuple) and len(item) >= 2):
+            continue
+        prefix = item[0].decode("utf-8", errors="ignore") if isinstance(item[0], bytes) else str(item[0])
+        trailer = items[index + 1] if index + 1 < len(items) else b""
+        trailer_text = trailer.decode("utf-8", errors="ignore") if isinstance(trailer, bytes) else ""
+        meta = f"{prefix} {trailer_text}"
+        uid_match = FETCH_UID_RE.search(meta)
+        if uid_match is None:
+            continue
+        flags_match = FETCH_FLAGS_RE.search(meta)
+        flags = [flag for flag in flags_match.group("flags").split() if flag] if flags_match else []
+        size_match = FETCH_SIZE_RE.search(meta)
+        payload = item[1] if isinstance(item[1], bytes) else str(item[1]).encode("utf-8")
+        rows.append((uid_match.group("uid"), payload, flags, int(size_match.group("size")) if size_match else -1))
+    return rows
+
+
+def _imap_quote(value: str) -> str:
+    """An IMAP quoted string (RFC 3501): backslash and double quote escaped. ASCII only,
+    no CR/LF; callers send anything else as a literal."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+

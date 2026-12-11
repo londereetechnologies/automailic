@@ -16,6 +16,8 @@ section of ``tool_framework``).
 
 from __future__ import annotations
 
+import json
+
 import asyncio
 import hashlib
 import html
@@ -73,6 +75,13 @@ class FileReadInput(ToolInput):
     )
     pages: str | None = Field(
         default=None, description="Page slice for multi-page mail attachments, e.g. '1' or '2-4'."
+    )
+    lines: str | None = Field(
+        default=None,
+        description=(
+            "Line range of a workspace text file, e.g. '1-200'. A long file comes back in chunks: "
+            "keep reading with the `next_lines` range each result gives until it is absent."
+        ),
     )
 
 
@@ -340,6 +349,7 @@ class FileToolService:
             str(args["ref"]),
             mode=str(args.get("mode") or "text"),
             pages=args.get("pages"),
+            lines=args.get("lines"),
         )
 
     async def file_write(self, args: dict[str, Any], context: ToolExecutionContext) -> dict[str, Any]:
@@ -496,8 +506,15 @@ class FileToolService:
 
     async def _completed_result_has_url(self, context: ToolExecutionContext, payload: Any, url: str) -> bool:
         data = getattr(payload, "result", None)
-        if getattr(payload, "result_truncated", False) and isinstance(data, dict) and data.get("artifact_id"):
-            # Oversized results are stored whole as a tool_result artifact; the event keeps a preview.
+        if getattr(payload, "result_truncated", False) and isinstance(data, dict) and data.get("full_result"):
+            # Oversized results are saved whole under /workspace/results/; the event keeps a preview.
+            try:
+                saved = await self._vfs.resolve_file(context.tenant_id, context.conversation_id, str(data["full_result"]))
+                data = json.loads(saved.data.decode("utf-8"))
+            except Exception:  # noqa: BLE001 - fall back to the preview
+                pass
+        elif getattr(payload, "result_truncated", False) and isinstance(data, dict) and data.get("artifact_id"):
+            # Results spilled before full_result existed were stored as a tool_result artifact.
             try:
                 artifact = await context.persistence.get_artifact(context.tenant_id, str(data["artifact_id"]))
                 if artifact.conversation_id == context.conversation_id:
@@ -762,8 +779,11 @@ async def register_builtin_file_tools(
                 tenant_id=tenant_id,
                 name="file.read",
                 description=(
-                    "Read a VFS file. Workspace files return text or base64 bytes; mail attachments "
-                    "render via the attachment viewer (text/image, page-sliceable)."
+                    "Read a VFS file by path: '/workspace/…' (files you or tools wrote, including "
+                    "'/workspace/results/…' where an oversized tool result is saved whole) or "
+                    "'/mail/<agent_message_id>/body.md' and '/mail/<agent_message_id>/<attachment filename>'. "
+                    "Long workspace text comes back in line chunks; pass `lines` (e.g. '1-200') and follow "
+                    "`next_lines`. Mail attachments render via the attachment viewer (text/image, `pages`)."
                 ),
                 source=ToolSource.BUILTIN,
                 category=ToolCategory.MEDIA_READING,

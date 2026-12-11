@@ -1018,7 +1018,7 @@ def test_runner_passes_multimodal_list_when_turns_carry_images(tmp_path, monkeyp
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        async def run(self, prompt):
+        async def run(self, prompt, **_kwargs):
             captured["prompt"] = prompt
             return _FakeResult()
 
@@ -1081,7 +1081,7 @@ def test_runner_passes_string_when_no_images(tmp_path, monkeypatch) -> None:
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        async def run(self, prompt):
+        async def run(self, prompt, **_kwargs):
             captured["prompt"] = prompt
             return _FakeResult()
 
@@ -1471,7 +1471,7 @@ def test_pydantic_ai_runner_honors_model_override(tmp_path, monkeypatch) -> None
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        async def run(self, prompt):
+        async def run(self, prompt, **_kwargs):
             captured["prompt"] = prompt
             return _FakeResult()
 
@@ -1519,7 +1519,7 @@ def test_pydantic_ai_runner_no_override_uses_model_default(tmp_path, monkeypatch
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        async def run(self, prompt):
+        async def run(self, prompt, **_kwargs):
             return _FakeResult()
 
     monkeypatch.setattr(agent_runtime_mod, "Agent", _FakeAgent)

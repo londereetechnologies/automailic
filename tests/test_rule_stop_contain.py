@@ -127,6 +127,48 @@ def test_stop_and_contain_suppress_the_first_wake_at_creation(tmp_path) -> None:
     asyncio.run(scenario())
 
 
+def test_the_user_can_still_reach_the_agent_when_the_program_turned_it_off(tmp_path) -> None:
+    """assistant: off (stop_automation) silences automated wakes only. The person's own chat
+    message, or their answer to a card, must still start a turn in that conversation."""
+    from automailic.events import (
+        ApprovalGrantedPayload,
+        EventSource,
+        EventType,
+        UserChatPayload,
+        create_event,
+    )
+
+    persistence, engine, manager = _make_manager(tmp_path)
+    reset_alert_store()
+
+    async def scenario() -> None:
+        await engine.create_rule(
+            RuleDefinition(
+                id="off",
+                tenant_id="tenant_a",
+                name="Assistant off",
+                match=RuleMatchConditions(sender_domain="example.com"),
+                effects=RuleEffects(stop_automation=True),
+            )
+        )
+        result = await manager.ingest_message("mailbox_a", _raw("promo@example.com", "m-off"))
+        assert result.wake_requested is False
+        conversation = await manager.get_conversation("tenant_a", result.conversation_id)
+        assert conversation.non_actionable is True
+        user = EventSource(kind="user", identity="local-user")
+
+        chat = create_event(conversation.id, EventType.USER_CHAT, user, UserChatPayload(text="why Promotions?"))
+        assert manager._should_wake(conversation, chat) is True
+        granted = create_event(
+            conversation.id, EventType.APPROVAL_GRANTED, user, ApprovalGrantedPayload(request_id="r1", granted_by="local-user")
+        )
+        assert manager._should_wake(conversation, granted) is True
+        viewed = create_event(conversation.id, EventType.CONVERSATION_VIEWED, user, {"viewed_by": "local-user"})
+        assert manager._should_wake(conversation, viewed) is False
+
+    asyncio.run(scenario())
+
+
 def test_set_contained_clears_the_freeze(tmp_path) -> None:
     persistence, engine, manager = _make_manager(tmp_path)
     reset_alert_store()

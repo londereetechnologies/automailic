@@ -377,6 +377,10 @@ def create_app(
         # rule or skill needs them — otherwise they stay UNAVAILABLE until someone
         # remembers to run mcp.refresh.
         mcp_task = asyncio.create_task(_refresh_mcp_servers_in_background(runtime), name="mcp-refresh")
+        # Programs' `later:` actions (automailic/delayed_actions.py): due ones run about once a minute.
+        later_task: asyncio.Task[None] | None = None
+        if resolved_settings.mail_watch_enabled and getattr(runtime, "delayed_action_service", None) is not None:
+            later_task = asyncio.create_task(runtime.delayed_action_service.run_forever(), name="program-later")
         # --- mcp oauth --- periodic sign-in checks: refresh ahead of expiry, and raise the
         # Reconnect alert before customer work hits a dead connection (docs/mcp-oauth.md).
         mcp_oauth_checks = asyncio.create_task(
@@ -390,6 +394,8 @@ def create_app(
                 reconcile_task.cancel()
             if not mcp_task.done():
                 mcp_task.cancel()
+            if later_task is not None and not later_task.done():
+                later_task.cancel()
             if not mcp_oauth_checks.done():  # --- mcp oauth ---
                 mcp_oauth_checks.cancel()
             # Stop warm MCP server processes / connections (the pool stays usable).
@@ -1041,6 +1047,10 @@ def create_app(
         payload = item.model_dump(mode="json")
         payload["summary"] = record.summary if record is not None else None
         payload["brief"] = record.brief if record is not None else None
+        tags = list(getattr(record, "tags", None) or []) if record is not None else []
+        if not tags and conversation is not None:
+            tags = [str(tag) for tag in conversation.metadata.get("tags") or []]
+        payload["tags"] = tags
         payload["conversation"] = await summarize_conversation(conversation) if conversation is not None else None
         return payload
 
@@ -1552,6 +1562,9 @@ def create_app(
     register_drafts(app, deps)
     register_search(app, deps)
     register_mail(app, deps)
+    from automailic.api.routes.catalog import register as register_catalog  # noqa: PLC0415
+
+    register_catalog(app, deps)
     register_org(app, deps)
     # Claude Code bridge (docs/claude-code-bridge.md): app registrations + scoped app tokens,
     # delegated tasks, and the app-token gate middleware.

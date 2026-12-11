@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from functools import partial
 
@@ -303,21 +304,43 @@ class OrchestrationMixin:
         """Carry out a program's `move:` as the message arrives, so the program means
         what it says even when no agent run follows (e.g. `assistant: off`). Best
         effort: on failure the move is left to the next agent run, as before."""
-        if rule_evaluation is None or self._route is None:
+        if rule_evaluation is None:
             return
-        route = rule_evaluation.merged_effects.route
-        if route is None or route.action is not RoutingAction.MOVE_TO_FOLDER or not route.folder:
-            return
-        current = folder_name_of(raw_message)
-        if current is not None and current.strip().lower() == route.folder.strip().lower():
-            return
-        try:
-            await self._route(mailbox.tenant_id, mailbox.id, raw_message.provider_message_id, route.folder)
-        except Exception:  # noqa: BLE001 - never let a provider hiccup break ingestion
-            logger.warning(
-                "program move of %s to %r failed; the next agent run will retry", message_id, route.folder,
-                exc_info=True,
-            )
+        effects = rule_evaluation.merged_effects
+        provider_id: str | None = raw_message.provider_message_id
+        # Copies first, from where the message arrived; it stays there (a later move takes it on).
+        if effects.copy_to and self._copy is not None:
+            for folder in effects.copy_to:
+                try:
+                    await self._copy(mailbox.tenant_id, mailbox.id, raw_message.provider_message_id, folder)
+                except Exception:  # noqa: BLE001 - never let a provider hiccup break ingestion
+                    logger.warning("program copy of %s to %r failed", message_id, folder, exc_info=True)
+        # Flags next, before a move changes the message's id.
+        marks = {
+            {"read": "read", "unread": "read", "flagged": "starred", "unflagged": "starred"}[word]: word in ("read", "flagged")
+            for word in effects.mark
+        }
+        if marks and self._mark is not None:
+            try:
+                await self._mark(mailbox.tenant_id, mailbox.id, raw_message.provider_message_id, marks)
+            except Exception:  # noqa: BLE001 - never let a provider hiccup break ingestion
+                logger.warning("program mark of %s as %s failed", message_id, effects.mark, exc_info=True)
+        route = effects.route
+        moved = False
+        if self._route is not None and route is not None and route.action is RoutingAction.MOVE_TO_FOLDER and route.folder:
+            current = folder_name_of(raw_message)
+            if current is None or current.strip().lower() != route.folder.strip().lower():
+                try:
+                    provider_id = await self._route(mailbox.tenant_id, mailbox.id, raw_message.provider_message_id, route.folder)
+                    moved = True
+                except Exception:  # noqa: BLE001 - never let a provider hiccup break ingestion
+                    logger.warning(
+                        "program move of %s to %r failed; the next agent run will retry", message_id, route.folder,
+                        exc_info=True,
+                    )
+                    provider_id = None
+        await self._schedule_later(mailbox, provider_id, message_id, conversation_id, rule_evaluation)
+        if not moved:
             return
         conversation = await self._persistence.get_conversation(mailbox.tenant_id, conversation_id)
         applied = list(conversation.metadata.get("applied_routing", []))
@@ -354,6 +377,41 @@ class OrchestrationMixin:
                 )
         except Exception:  # noqa: BLE001 - the move is done; only the thread's record of it failed
             logger.warning("could not record the program move of %s on its thread", message_id, exc_info=True)
+
+    async def _schedule_later(
+        self,
+        mailbox: Any,
+        provider_id: str | None,
+        message_id: str,
+        conversation_id: str,
+        rule_evaluation: RuleEvaluationResult,
+    ) -> None:
+        """Queue each `later:` of the steps that fired, against where the message is now."""
+        entries = rule_evaluation.merged_effects.later
+        if not entries or self._delayed_actions is None:
+            return
+        if provider_id is None:
+            logger.warning("program later: can't tell where %s went after its move; nothing scheduled", message_id)
+            return
+        for entry in entries:
+            step = next(
+                (rule.name for rule in rule_evaluation.matched_rules if entry in rule.effects.later), None
+            )
+            signature = f"{step or '-'}:{json.dumps(entry, sort_keys=True)}"
+            try:
+                await self._delayed_actions.schedule(
+                    mailbox.tenant_id,
+                    mailbox.id,
+                    provider_id,
+                    after_seconds=int(entry["after"]),
+                    actions=list(entry["do"]),
+                    signature=signature,
+                    message_id=message_id,
+                    conversation_id=conversation_id,
+                    step=step,
+                )
+            except Exception:  # noqa: BLE001 - never let the scheduler break ingestion
+                logger.warning("program later: couldn't schedule %s for %s", entry, message_id, exc_info=True)
 
     async def _evaluate_message_rules(
         self,

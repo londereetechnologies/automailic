@@ -52,6 +52,12 @@ MAX_INLINE_TOOL_RESULT_BYTES = 8 * 1024
 # Tools whose result shape is a frontend contract (never previewed/artifact-wrapped).
 STRUCTURED_RESULT_TOOLS = frozenset({"search.query", "search.retrieve", "search.reveal"})
 
+# Tools whose result is a document the agent must read whole (the automation program). The
+# model gets it as text with real line breaks, not a JSON string, and it is only saved to a
+# file past DOCUMENT_RESULT_MAX_BYTES.
+DOCUMENT_RESULT_TOOLS = frozenset({"program.get"})
+DOCUMENT_RESULT_MAX_BYTES = 64 * 1024
+
 # A tool result may carry rendered images as ``data:image/...;base64,...`` URLs
 # (e.g. ``attachment.view`` in image mode). These are delivered to the model as
 # real image content via ``ToolReturn``; pydantic-ai then renders them per model
@@ -1647,6 +1653,8 @@ class ToolRegistry:
                 # Hand the model the textual result plus the image(s). pydantic-ai
                 # renders these per model family (see _IMAGE_DATA_URL_RE note).
                 return ToolReturn(return_value=data, content=image_content)
+            if definition.name in DOCUMENT_RESULT_TOOLS and isinstance(data, dict) and isinstance(data.get("text"), str):
+                return _document_for_model(data)
             return data
 
         return executor
@@ -1919,7 +1927,8 @@ class ToolRegistry:
         if tool_name and tool_name in STRUCTURED_RESULT_TOOLS:
             return result
         payload = json.dumps(result.data, sort_keys=True, default=str).encode("utf-8") if result.data is not None else b""
-        if len(payload) <= MAX_INLINE_TOOL_RESULT_BYTES:
+        limit = DOCUMENT_RESULT_MAX_BYTES if tool_name in DOCUMENT_RESULT_TOOLS else MAX_INLINE_TOOL_RESULT_BYTES
+        if len(payload) <= limit:
             return result
         artifact_id = generate_event_id()
         await self._persistence.create_artifact(
@@ -1931,14 +1940,94 @@ class ToolRegistry:
                 content={"tool_result": result.data},
             )
         )
-        preview = payload[:MAX_INLINE_TOOL_RESULT_BYTES].decode("utf-8", errors="ignore")
+        # The model gets a short, readable path to the whole result (pretty-printed so
+        # file.read can page it by lines), never the artifact's id: an opaque id with no
+        # tool that reads it sent agents guessing at file.read and attachment tools.
+        pretty = json.dumps(result.data, indent=2, sort_keys=True, default=str)
+        path = await self._write_result_file(conversation, tool_name or "tool", pretty)
+        # A long multi-line text field (program.get's `text`, a rendered document) is one line in
+        # JSON; save it on its own too so it reads by its real lines.
+        texts: dict[str, str] = {}
+        if isinstance(result.data, dict):
+            for key, value in sorted(result.data.items()):
+                if isinstance(value, str) and "\n" in value and len(value) > 2000:
+                    stem = path.rsplit(".json", 1)[0]
+                    texts[key] = await self._write_result_file(
+                        conversation, tool_name or "tool", value, path=f"{stem}.{key}.md", mime_type="text/markdown"
+                    )
+        # About half the cap: escaping newlines and quotes grows the text when it is sent.
+        preview = pretty[: MAX_INLINE_TOOL_RESULT_BYTES // 2]
+        preview = preview[: preview.rfind("\n") + 1] or preview
+        lines = pretty.count("\n") + 1
         return result.model_copy(
             update={
-                "data": {"preview": preview, "artifact_id": artifact_id},
+                "data": {
+                    "preview": preview,
+                    "full_result": path,
+                    **({"text_fields": texts} if texts else {}),
+                    "size_bytes": len(pretty.encode("utf-8")),
+                    "lines": lines,
+                    "how_to_read": (
+                        f"The result was too long to show whole; the preview above is its start. "
+                        f"Read the rest with file.read(ref='{path}', lines='1-200'), then the "
+                        "`next_lines` range it returns."
+                        + (
+                            " Long text fields are saved on their own, readable line by line: "
+                            + ", ".join(f"{key} -> {ref}" for key, ref in texts.items())
+                            + "."
+                            if texts
+                            else ""
+                        )
+                    ),
+                },
                 "artifact_id": artifact_id,
                 "truncated": True,
             }
         )
+
+    async def _write_result_file(
+        self,
+        conversation: ConversationRecord,
+        tool_name: str,
+        text: str,
+        *,
+        path: str | None = None,
+        mime_type: str = "application/json",
+    ) -> str:
+        """Save an oversized tool result as /workspace/results/<tool>-<n>.json (or at ``path``)
+        and return the path."""
+        from automailic.domain import FileRecord  # noqa: PLC0415
+
+        if path is None:
+            prefix = "/workspace/results/"
+            stem = re.sub(r"[^a-z0-9._-]+", "-", tool_name.lower()).strip("-") or "tool"
+            existing = await self._persistence.list_files_by_conversation(conversation.tenant_id, conversation.id)
+            taken = {getattr(record, "path", "") for record in existing}
+            number = 1 + sum(
+                1 for known in taken if known.startswith(f"{prefix}{stem}-") and known.endswith(".json")
+            )
+            path = f"{prefix}{stem}-{number}.json"
+            while path in taken:
+                number += 1
+                path = f"{prefix}{stem}-{number}.json"
+        data = text.encode("utf-8")
+        await self._persistence.create_file(
+            FileRecord(
+                id=generate_event_id(),
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                path=path,
+                version=1,
+                blob_ref=await self._persistence.put_blob(conversation.tenant_id, data),
+                filename=path.rsplit("/", 1)[-1],
+                mime_type=mime_type,
+                size_bytes=len(data),
+                kind="generated",
+                state="current",
+                provenance={"tool_result": tool_name},
+            )
+        )
+        return path
 
     def _email_metadata(self, message: MessageRecord | None) -> dict[str, Any] | None:
         """The inbound email object exposed to tool executors (US-ER-F01/F03)."""
@@ -2174,3 +2263,24 @@ class ToolRegistry:
             execution = _with_file_input(execution, position, encoded)
             payloads.append(encoded)
         return execution, payloads
+
+
+def _document_for_model(data: dict[str, Any]) -> str:
+    """A document tool's result as the model reads it: a few status lines, then the document
+    itself with real line breaks (a JSON string would show every newline as an escape)."""
+    lines: list[str] = []
+    for key in ("scope", "title"):
+        if data.get(key):
+            lines.append(f"{key}: {data[key]}")
+    if "can_edit" in data:
+        lines.append(f"can_edit: {'yes' if data.get('can_edit') else 'no'}")
+    for key in ("errors", "warnings"):
+        values = data.get(key) or []
+        lines.append(f"{key}: " + ("; ".join(str(value) for value in values) if values else "none"))
+    programs = data.get("programs") or []
+    if programs:
+        described = [
+            f"{entry.get('scope')} ({entry.get('step_count', 0)} steps)" for entry in programs if isinstance(entry, dict)
+        ]
+        lines.append("programs: " + ", ".join(described))
+    return "\n".join(lines) + "\n\n" + str(data["text"])

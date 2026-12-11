@@ -117,6 +117,9 @@ def compile_program(
     ``check`` can take effect (``None`` = not checked)."""
     result = CompileResult()
     declared: dict[str, str] = dict(org_tags or {}) if not program.is_org else {}
+    # Tags each classify step declares: two classifiers with the same class overlap; a
+    # `tag:` rule giving a class the classifier also has is THE PATTERN, not a duplicate.
+    classified: dict[str, str] = {}
     org_declared = dict(org_tags or {})
     refs_above: set[str] = {step_id_for(ref) for ref in org_step_refs or []}
     all_refs = {step.id for step in program.steps} | refs_above
@@ -177,6 +180,10 @@ def compile_program(
                         f"{loc}'{step.name}' uses '{effect}', which only the organization program may use."
                     )
 
+        # Tags a `tag:` action gives the message count as declared for the steps below.
+        for tag in step.effects.add_tags:
+            declared.setdefault(tag, step.name)
+
         # Declarations: shadowing and duplicates.
         for spec in step.effects.classify:
             for tag in spec.declared_tags:
@@ -185,10 +192,11 @@ def compile_program(
                         f"{loc}'{step.name}' declares tag '{tag}', which the organization program already "
                         f"declares (in '{org_declared[tag]}'); use that tag as it is, or pick another name."
                     )
-                elif tag in declared and declared[tag] != step.name:
+                elif tag in classified and classified[tag] != step.name:
                     result.warnings.append(
-                        f"{loc}'{step.name}' declares tag '{tag}' again (first declared by '{declared[tag]}')."
+                        f"{loc}'{step.name}' declares tag '{tag}' again (first declared by '{classified[tag]}')."
                     )
+                classified.setdefault(tag, step.name)
                 declared.setdefault(tag, step.name)
 
         # Live references: folders.

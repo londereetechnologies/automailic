@@ -532,8 +532,19 @@ class RuleEffects(RulesModel):
     # Inline classifiers this step runs (in order). Executed by the program run; the
     # produced tags become facts for the steps below. Never merged into a result.
     classify: list[ClassifySpec] = Field(default_factory=list)
+    # Tags this step gives the message outright (the program's `tag:`): what is known for
+    # certain (a sender, a header) becomes a tag that tag steps and gated classifiers below
+    # act on. Like classifier tags, facts for the steps below; never merged.
+    add_tags: list[str] = Field(default_factory=list)
     force_tool: dict[str, Any] | None = None
     route: RoutingPolicy | None = None
+    # Put a copy of the message in these folders as it arrives; it stays where it is too.
+    copy_to: list[str] = Field(default_factory=list)
+    # Flags to set on the message as it arrives: read, unread, flagged, unflagged.
+    mark: list[str] = Field(default_factory=list)
+    # Mail actions to carry out on this message after a wait: [{after: seconds, do: [...]}].
+    # The program language's `later:`; see automailic/delayed_actions.py.
+    later: list[dict[str, Any]] = Field(default_factory=list)
     notify: list[dict[str, Any]] = Field(default_factory=list)
     set_label: list[str] = Field(default_factory=list)
     set_priority: str | None = None
@@ -582,10 +593,14 @@ class RuleEffects(RulesModel):
         out: list[str] = []
         for spec in self.classify:
             out.extend(spec.declared_tags)
+        out.extend(tag for tag in self.add_tags if tag not in out)
         return out
 
 
 LIST_EFFECT_FIELDS: tuple[str, ...] = (
+    "copy_to",
+    "mark",
+    "later",
     "enable_tools",
     "disable_tools",
     "auto_approve_tools",
@@ -613,7 +628,7 @@ def apply_effects(accumulated: dict[str, Any], effects: RuleEffects) -> None:
     elif effects.initialization_policy is not None:
         accumulated.pop("stop_automation", None)
     for field, value in effects.model_dump().items():
-        if field == "classify" or not _effect_is_set(value):
+        if field in ("classify", "add_tags") or not _effect_is_set(value):
             continue
         if field in LIST_EFFECT_FIELDS or field == "notify":
             current = list(accumulated.get(field) or [])
@@ -1132,6 +1147,17 @@ async def run_rule_set(
             entry.reasons.append(
                 f"classify '{spec.name}' -> {entry.produced_tags or 'no tags'}{_outcome_note(outcome)}"
             )
+
+        given = [tag for tag in rule.effects.add_tags if tag not in ctx.tags]
+        for tag in rule.effects.add_tags:
+            if tag not in ctx.tags:
+                ctx.tags.append(tag)
+            if tag not in produced:
+                produced.append(tag)
+            if tag not in entry.produced_tags:
+                entry.produced_tags.append(tag)
+        if rule.effects.add_tags:
+            entry.reasons.append(f"tagged {', '.join(rule.effects.add_tags)}" + ("" if given else " (already had them)"))
 
         apply_effects(accumulated, rule.effects)
         # Facts follow the actions: a moved message is in its new folder, a labelled one

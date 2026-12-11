@@ -131,6 +131,12 @@ export interface MailMessageSummary {
   thread_id?: string | null;
   conversation?: ConversationSummary | null;
   flags?: Record<string, boolean>;
+  // Tags the program's classifier gave this message on arrival (empty for older mail).
+  tags?: string[];
+  // The Message-ID header (stored previews are keyed by it).
+  message_id?: string | null;
+  // True while the row has no preview yet; the list streams one in (POST .../previews).
+  preview_pending?: boolean;
 }
 
 

@@ -67,7 +67,7 @@ def test_skill_allowed_tools_exist_on_the_server(tmp_path) -> None:
     server = build_server(
         client,
         LocalFilePolicy([tmp_path], project=tmp_path),
-        scopes={"approvals:decide", "mail:search", "admin:read"},  # every scope-gated tool
+        scopes={"approvals:decide", "mail:search", "admin:read", "mail:triage"},  # every scope-gated tool
     )
     names = {tool.name for tool in asyncio.run(server.list_tools())}
     asyncio.run(client.aclose())
@@ -81,7 +81,9 @@ def test_skill_allowed_tools_exist_on_the_server(tmp_path) -> None:
             assert tool.startswith(prefix), tool
             assert tool.removeprefix(prefix) in names, tool
             # Never pre-approve anything that acts on automailic.
-            assert tool.removeprefix(prefix) not in {"decide_approval", "send_message", "upload_file", "complete_task"}
+            assert tool.removeprefix(prefix) not in {
+                "decide_approval", "send_message", "upload_file", "complete_task", "request_batch", "request_undo",
+            }
     command = _frontmatter(PLUGIN / "commands" / "automailic-tasks.md")
     assert command["description"]
 

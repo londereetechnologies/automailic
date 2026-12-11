@@ -29,6 +29,7 @@ SCOPE_APPROVALS_READ = "approvals:read"
 SCOPE_APPROVALS_DECIDE = "approvals:decide"
 SCOPE_MAIL_SEARCH = "mail:search"
 SCOPE_ADMIN_READ = "admin:read"
+SCOPE_MAIL_TRIAGE = "mail:triage"
 
 #: Every scope an app may be granted, in canonical (display) order.
 ALL_SCOPES: tuple[str, ...] = (
@@ -41,10 +42,11 @@ ALL_SCOPES: tuple[str, ...] = (
     SCOPE_APPROVALS_DECIDE,
     SCOPE_MAIL_SEARCH,
     SCOPE_ADMIN_READ,
+    SCOPE_MAIL_TRIAGE,
 )
 
 #: The admin-console scopes (docs/claude-admin-console.md): opt-in, never granted by default.
-ADMIN_CONSOLE_SCOPES: tuple[str, ...] = (SCOPE_MAIL_SEARCH, SCOPE_ADMIN_READ)
+ADMIN_CONSOLE_SCOPES: tuple[str, ...] = (SCOPE_MAIL_SEARCH, SCOPE_ADMIN_READ, SCOPE_MAIL_TRIAGE)
 
 #: What a new app gets unless the operator says otherwise. ``approvals:decide`` is OFF by
 #: default: approvals stay a human decision made in automailic unless explicitly delegated.
@@ -71,6 +73,12 @@ SCOPE_DESCRIPTIONS: dict[str, str] = {
         "the owner must be an org admin or the workspace owner (off by default)."
     ),
 }
+
+SCOPE_DESCRIPTIONS[SCOPE_MAIL_TRIAGE] = (
+    "Count and select across the owner's whole mailbox, and REQUEST batch actions (archive, move, "
+    "spam, mark, star, unsubscribe, undo): each runs only after the owner approves it in automailic "
+    "(off by default)."
+)
 
 _QUALIFIER_KINDS = ("conversation", "task")
 
@@ -210,6 +218,22 @@ _APP_ROUTE_RULES: tuple[_RouteRule, ...] = (
     _rule("GET", r"^/api/bridge/admin/status$", (SCOPE_ADMIN_READ,), "plain"),
     _rule("GET", r"^/api/bridge/admin/program$", (SCOPE_ADMIN_READ,), "plain"),
     _rule("POST", r"^/api/bridge/admin/program/explain$", (SCOPE_ADMIN_READ,), "plain"),
+    # Whole-mailbox triage: counts and selections are read here; a batch or undo is only a
+    # REQUEST, which automailic puts in front of the owner as an approval card.
+    _rule("POST", r"^/api/bridge/triage/stats$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/select$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("GET", r"^/api/bridge/triage/selections/(?P<selection_id>[A-Za-z0-9_\-]+)$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("GET", r"^/api/bridge/triage/batches$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/batch$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/undo$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/combine$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    # Folders: listing reads; creating one adds an empty folder (no approval, as in the app).
+    _rule("GET", r"^/api/bridge/triage/folders$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/folders$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/plan$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/plan-program$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("GET", r"^/api/bridge/triage/plans$", (SCOPE_MAIL_TRIAGE,), "plain"),
+    _rule("POST", r"^/api/bridge/triage/apply$", (SCOPE_MAIL_TRIAGE,), "plain"),
     # A one-time link for the operator to type a pending secret into automailic (never via the app).
     _rule("POST", r"^/api/bridge/admin/secret-link$", (SCOPE_ADMIN_READ,), "plain"),
 )

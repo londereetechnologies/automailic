@@ -148,3 +148,32 @@ def test_retrieve_respects_max_chars() -> None:
     service = _service(_StubDriver(search="full", items=_items(), bodies={}))
     out = asyncio.run(service.retrieve({"text": "quote", "max_chars": 5}, _ctx(service)))
     assert all(len(d["body"]) <= 5 for d in out["documents"])
+
+
+class _SlowDriver(_StubDriver):
+    async def search_messages(self, mailbox_id, query, folder=None, page_cursor=None):  # type: ignore[no-untyped-def]
+        await asyncio.sleep(5)
+        return list(self._items)
+
+
+class _BrokenDriver(_StubDriver):
+    async def search_messages(self, mailbox_id, query, folder=None, page_cursor=None):  # type: ignore[no-untyped-def]
+        raise RuntimeError("BAD Could not parse command")
+
+
+def test_a_slow_mailserver_search_falls_back_to_the_local_index(monkeypatch) -> None:
+    """Seen live on Gmail: the mail-server search outran the tool timeout and the search bar
+    showed nothing. A bounded provider search must leave time to answer from the index."""
+    import automailic.search_tools as search_tools
+
+    monkeypatch.setattr(search_tools, "_PROVIDER_SEARCH_TIMEOUT_SECONDS", 0.05)
+    service = _service(_SlowDriver(search="basic", items=_items(), bodies={}))
+    out = asyncio.run(service.query({"text": "widgets"}, _ctx(service)))
+    assert [r["source"] for r in out["results"]] == ["index"]
+    assert out["results"][0]["conversation_id"] == "c1"
+
+
+def test_a_failing_mailserver_search_falls_back_to_the_local_index() -> None:
+    service = _service(_BrokenDriver(search="basic", items=_items(), bodies={}))
+    out = asyncio.run(service.query({"text": "widgets"}, _ctx(service)))
+    assert [r["source"] for r in out["results"]] == ["index"]

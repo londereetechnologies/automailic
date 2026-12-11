@@ -23,6 +23,8 @@ Scope boundary: the platform owns file capture, storage, delivery, and audit; do
 
 from __future__ import annotations
 
+import re
+
 import hashlib
 from dataclasses import dataclass, field
 from typing import Any
@@ -198,8 +200,10 @@ class VirtualFileSystem:
         *,
         mode: str = "text",
         pages: str | None = None,
+        lines: str | None = None,
     ) -> dict[str, Any]:
-        """Read a file's content. Delegates mail-attachment rendering to ``attachment.view``."""
+        """Read a file's content. Delegates mail-attachment rendering to ``attachment.view``.
+        Workspace text longer than one chunk comes back a range of lines at a time."""
         norm = normalize_path(ref)
         if norm.startswith(MOUNT_WORKSPACE + "/"):
             record = await self._current_workspace_file(tenant_id, conversation_id, norm)
@@ -214,11 +218,12 @@ class VirtualFileSystem:
                     "encoding": "base64", "content": base64.b64encode(data).decode("ascii"),
                     "size_bytes": record.size_bytes, "version": record.version,
                 }
-            return {
+            text = data.decode("utf-8", errors="replace")
+            result = {
                 "path": norm, "filename": record.filename, "mime_type": record.mime_type,
-                "content": data.decode("utf-8", errors="replace"),
                 "size_bytes": record.size_bytes, "version": record.version,
             }
+            return {**result, **_line_chunk(text, lines)}
         if norm.startswith(MOUNT_MAIL + "/"):
             agent_id, leaf = self._split_mail(norm)
             if leaf == BODY_FILENAME:
@@ -502,3 +507,45 @@ class VirtualFileSystem:
             if descriptor.filename == filename:
                 return descriptor, mailbox.id, provider_message_id, driver
         raise EmailNotFoundError(f"no attachment named {filename!r} on message {agent_id!r}")
+
+
+# Workspace text is returned at most this many characters at a time, so a read stays under
+# the tool-result cap and is never itself swapped for a preview.
+READ_CHUNK_CHARS = 5000
+
+
+def _line_chunk(text: str, lines: str | None) -> dict[str, Any]:
+    """``content`` for a line range of ``text`` (1-based, inclusive), cut to READ_CHUNK_CHARS,
+    with ``next_lines`` when more follows. No range and a short file: the whole text."""
+    # A line longer than one chunk is split into chunk-sized pieces, each counted as a line,
+    # so paging never drops text.
+    all_lines = [
+        piece
+        for line in text.splitlines(keepends=True)
+        for piece in (line[i : i + READ_CHUNK_CHARS] for i in range(0, len(line), READ_CHUNK_CHARS))
+    ]
+    total = len(all_lines)
+    if lines is None and len(text) <= READ_CHUNK_CHARS:
+        return {"content": text, "total_lines": total}
+    start, end = 1, total
+    if lines:
+        match = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d*)\s*)?", str(lines))
+        if match is None:
+            raise ValueError(f"lines must look like '1-200' or '50', not {lines!r}")
+        start = max(1, int(match.group(1)))
+        end = int(match.group(2)) if match.group(2) else (start if "-" not in str(lines) else total)
+    end = min(max(end, start), total)
+    picked: list[str] = []
+    size = 0
+    last = start - 1
+    for number in range(start, end + 1):
+        line = all_lines[number - 1]
+        if picked and size + len(line) > READ_CHUNK_CHARS:
+            break
+        picked.append(line)
+        size += len(line)
+        last = number
+    out: dict[str, Any] = {"content": "".join(picked), "lines": f"{start}-{last}", "total_lines": total}
+    if last < total:
+        out["next_lines"] = f"{last + 1}-{min(total, last + 200)}"
+    return out

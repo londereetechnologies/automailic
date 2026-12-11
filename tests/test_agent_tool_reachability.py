@@ -310,3 +310,69 @@ def test_search_results_are_never_replaced_by_a_preview(tmp_path) -> None:
     assert kept.data["results"] == rows and not kept.truncated
     wrapped = asyncio.run(runtime.tool_registry._store_large_result_if_needed(conversation, result, tool_name="other.tool"))
     assert wrapped.truncated and "preview" in wrapped.data
+
+
+def test_an_oversized_result_is_saved_where_file_read_can_page_through_it(tmp_path) -> None:
+    """The agent got {'preview', 'artifact_id': '<long id>'} and nothing that read it, so it
+    guessed file.read('/workspace/<id>') and attachment tools. Now it gets a short path that
+    file.read pages by lines, each chunk small enough not to be spilled again."""
+    import json
+
+    from automailic.tool_framework import MAX_INLINE_TOOL_RESULT_BYTES, ToolResult
+    from automailic.vfs import READ_CHUNK_CHARS, VirtualFileSystem
+
+    runtime, _, conversation_id = seed_setup_runtime(tmp_path)
+    conversation = asyncio.run(runtime.persistence.get_conversation("tenant_a", conversation_id))
+    steps = [{"name": f"Step {i}", "when": {"sender": f"s{i}@x.com"}, "do": ["stop"]} for i in range(200)]
+    result = ToolResult(success=True, data={"steps": steps})
+    registry = runtime.tool_registry
+    first = asyncio.run(registry._store_large_result_if_needed(conversation, result, tool_name="rules.list"))
+    second = asyncio.run(registry._store_large_result_if_needed(conversation, result, tool_name="rules.list"))
+    assert first.truncated and "artifact_id" not in first.data
+    assert first.data["full_result"] == "/workspace/results/rules.list-1.json"
+    assert second.data["full_result"] == "/workspace/results/rules.list-2.json"
+    assert "file.read" in first.data["how_to_read"]
+    assert len(json.dumps(first.data)) <= MAX_INLINE_TOOL_RESULT_BYTES
+
+    vfs = VirtualFileSystem(runtime.persistence, None)
+    text, lines, chunks = "", "1-200", 0
+    while lines:
+        chunk = asyncio.run(vfs.read("tenant_a", conversation_id, first.data["full_result"], lines=lines))
+        assert len(chunk["content"]) <= READ_CHUNK_CHARS
+        assert len(json.dumps(chunk)) <= MAX_INLINE_TOOL_RESULT_BYTES
+        text += chunk["content"]
+        lines = chunk.get("next_lines")
+        chunks += 1
+    assert chunks > 1 and json.loads(text) == {"steps": steps}
+
+
+def test_a_long_text_field_is_saved_on_its_own_and_no_long_line_is_cut(tmp_path) -> None:
+    """program.get's `text` is a whole markdown program in one JSON string: one line of the
+    saved JSON. It is also saved as its own file, and paging splits long lines, never cuts them."""
+    from automailic.tool_framework import ToolResult
+    from automailic.vfs import READ_CHUNK_CHARS, VirtualFileSystem
+
+    runtime, _, conversation_id = seed_setup_runtime(tmp_path)
+    conversation = asyncio.run(runtime.persistence.get_conversation("tenant_a", conversation_id))
+    program = "".join(f"## Step {i}\n\n```yaml\nwhen:\n  sender: s{i}@x.com\ndo: [stop]\n```\n\n" for i in range(300))
+    result = ToolResult(success=True, data={"text": program, "scope": "mailbox:primary"})
+    saved = asyncio.run(runtime.tool_registry._store_large_result_if_needed(conversation, result, tool_name="rules.list"))
+    text_ref = saved.data["text_fields"]["text"]
+    assert text_ref == "/workspace/results/rules.list-1.text.md" and text_ref in saved.data["how_to_read"]
+
+    vfs = VirtualFileSystem(runtime.persistence, None)
+
+    def read_all(ref: str) -> str:
+        out, lines = "", "1-200"
+        while lines:
+            chunk = asyncio.run(vfs.read("tenant_a", conversation_id, ref, lines=lines))
+            assert len(chunk["content"]) <= READ_CHUNK_CHARS
+            out += chunk["content"]
+            lines = chunk.get("next_lines")
+        return out
+
+    assert read_all(text_ref) == program
+    # The JSON copy holds the same text on one very long line; paging still returns all of it.
+    import json
+
+    assert json.loads(read_all(saved.data["full_result"]))["text"] == program

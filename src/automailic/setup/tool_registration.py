@@ -434,7 +434,12 @@ async def register_builtin_setup_tools(
             context.tenant_id, scope=_program_scope(args), actor_user_id=context.actor_user_id
         )
         # The agent reads the document itself; the structured step list is for the UI.
-        return {key: document[key] for key in ("scope", "title", "can_edit", "text", "errors", "warnings", "programs")}
+        result = {key: document[key] for key in ("scope", "title", "can_edit", "text", "errors", "warnings", "programs")}
+        if not args.get("reference"):
+            # The language reference opens every document; the Automation Program skill already
+            # gives the agent the same text, so leave it out unless asked for.
+            result["text"] = _without_reference(str(result.get("text") or ""))
+        return result
 
     def _names(value: Any) -> list[str]:
         if isinstance(value, str):
@@ -1727,11 +1732,12 @@ async def register_builtin_setup_tools(
                 name="program.get",
                 description=(
                     "Read an automation program: the ordered steps that run for every arriving message. "
-                    "Returns `text`: ONE document, a `## Name` heading plus one yaml block per step, run "
-                    "top to bottom (position is the order; there is no priority). It opens with the full "
-                    "language reference and, for a mailbox program, what the organization program does "
-                    "BEFORE it. Also returns `errors`, `warnings`, `can_edit`, and `programs` (every program "
-                    "there is). Change a program with program.upsert_step (one step), program.remove_step, "
+                    "Returns the program as ONE readable document: a `## Name` heading plus one yaml block "
+                    "per step, run top to bottom (position is the order; there is no priority). For a "
+                    "mailbox program it notes what the organization program does BEFORE it and which model "
+                    "classify steps run on. Status lines above it give errors, warnings, whether you can "
+                    "edit it, and every program there is. The language reference is in the skill; pass "
+                    "reference=true to include it. Change a program with program.upsert_step (one step), program.remove_step, "
                     "or program.put (the whole document)."
                 ),
                 source=ToolSource.BUILTIN,
@@ -1739,7 +1745,10 @@ async def register_builtin_setup_tools(
                 tags=[SKILL_GATED_TAG],
                 parameters={
                     "type": "object",
-                    "properties": {"scope": {"type": "string", "description": "Omit for your own mailbox's program; 'org' for the organization program; 'mailbox:<id>' for another mailbox."}},
+                    "properties": {
+                        "scope": {"type": "string", "description": "Omit for your own mailbox's program; 'org' for the organization program; 'mailbox:<id>' for another mailbox."},
+                        "reference": {"type": "boolean", "description": "Include the language reference comment that opens the document (it is already in the Automation Program skill). Default false."},
+                    },
                     "additionalProperties": False,
                 },
             ),
@@ -2475,3 +2484,15 @@ async def register_builtin_setup_tools(
         )
         registered.append(await tool_registry.register_tool(handoff_definition, executor=executor, persist=persist))
     return registered
+
+
+def _without_reference(text: str) -> str:
+    from automailic.program.reference import LANGUAGE_REFERENCE  # noqa: PLC0415
+
+    """Drop the language-reference comment that opens a program document, if present."""
+    stripped = text.lstrip()
+    if stripped.startswith("<!--") and LANGUAGE_REFERENCE.split("\n", 1)[0] in stripped[:200]:
+        end = stripped.find("-->")
+        if end != -1:
+            return stripped[end + 3 :].lstrip("\n")
+    return text

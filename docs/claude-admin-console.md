@@ -181,6 +181,88 @@ The link's rules:
 - Pages are `no-store`, `no-referrer`, can't be framed and load nothing (CSP `default-src 'none'`).
   The value is never logged or echoed.
 
+## 4a. Whole-mailbox triage (`mail:triage`, built)
+
+A third opt-in scope, **off by default**, lets Claude Code count and sort the *whole* mailbox (every
+message on the mail server, from the mail catalog, not only what automailic ingested) and ask for
+batch actions on it.
+
+| Route | MCP tool | CLI |
+| --- | --- | --- |
+| `POST /api/bridge/triage/stats` | `mail_stats` | `automailic triage stats --by sender\|domain\|list\|subject\|month\|year\|folder\|read\|unsubscribe` |
+| `POST /api/bridge/triage/select` | `select_mail` | `automailic triage select "<name>" --domain … --until 1y` |
+| `GET /api/bridge/triage/selections/{id}` | `get_selection` | `automailic triage selection <id>` |
+| `GET /api/bridge/triage/batches` | `list_batches` | `automailic triage batches` |
+| `POST /api/bridge/triage/batch` | `request_batch` | `automailic triage batch <selection> archive\|move\|copy\|trash\|spam\|mark_read\|…` |
+| `POST /api/bridge/triage/undo` | `request_undo` | `automailic triage undo <batch or plan>` |
+| `POST /api/bridge/triage/combine` | `combine_selections` | `automailic triage combine minus <sel> <sel> --name …` |
+| `POST /api/bridge/triage/plan` | `build_plan` | `automailic triage plan "<name>" --step <sel>:copy:Receipts --step <sel>:archive` |
+| `POST /api/bridge/triage/plan-program` | `plan_program` | `automailic triage plan-program <selection> [--only-step <name>]` |
+| `GET /api/bridge/triage/plans` | `list_plans` | `automailic triage plans [<plan>]` |
+| `POST /api/bridge/triage/apply` | `request_apply_plan` | `automailic triage apply <plan>` |
+
+The same tools exist for automailic's own agent (skill `builtin.inbox_triage`): `mail.stats`,
+`mail.select`, `mail.selection`, `mail.combine`, `mail.batch`, `mail.undo_batch`, `mail.batches`,
+`mail.plan`, `mail.plan_program`, `mail.apply_plan`, `mail.plans`.
+
+**Deciding without a model.** Old mail is never sent through a model. Stats group by subject
+*template* (`subject_pattern`: reply prefixes dropped, numbers and dates blanked, so a daily
+notification is one group), every group carries `read_share`, and `sender_min_messages` /
+`sender_max_read_share` / `order_by: least_read` find bulk senders the owner never opens.
+`within_selection` narrows stats to a selection; `combine` does union / intersect / minus.
+
+**The program over old mail** (`program_backlog.py`, `mail.plan_program`). The program normally
+runs once per message on arrival; mail from before it existed never went through it. The replay
+follows each catalogued message down the org and mailbox programs from its headers (sender,
+subject, date, folder) and stops it at the first `classify` step ("needs a model") or at a step
+whose conditions need more than headers (recipient, attachments, labels, thread length…). Both are
+left alone and saved as selections to study. Steps that fire become batch steps: `move`, `copy`, and
+`later` (done now when its wait, counted from the message's date, ran out; scheduled otherwise, with
+the arrival signature so nothing is scheduled twice). Forward, notify, escalate, run, labels and
+assistant settings only happen on arrival and are reported, not applied. `steps` runs only named steps.
+
+**Plans.** A plan is an ordered list of batch steps over selections. Building one changes no mail.
+`mail.apply_plan` runs them in order behind ONE approval card; a failed step stops the plan and what
+ran can still be undone. `mail.undo_batch` with the plan id reverses every batch, newest first, and
+cancels the `later` actions it scheduled. `mail.apply_plan` is the third tool on
+`BRIDGE_REQUESTABLE_TOOLS`.
+
+**A second connection for bulk work.** Catalog scans and batches run on
+`AsyncPersistedMailboxDriverManager.get_bulk_driver`: its own IMAP connection, so a 50,000-message
+move doesn't hold the connection the mail watcher, the agent's tools and the inbox share. API drivers
+(Gmail API, Graph) use their usual driver.
+
+Grant it with `automailic apps register --allow-triage` (or `apps update <id> --add-scope mail:triage`).
+Like the other console scopes it can't carry a conversation or task qualifier.
+
+**Reads go straight to the catalog.** Stats, selections and the batch list call
+`MailCatalogService` directly, with no agent turn. The mailbox defaults to the app owner's connected
+mailbox; naming one the owner can't see is a 403, and another user's selection or batch is a 404.
+Sender names, subjects and selection names come back as `*_untrusted` fields with a trust notice. A
+folder whose first scan is still running answers `status: building`.
+
+**Writes are only requests (owner decision 1).** A batch or an undo never runs on the app's say-so:
+- The route builds a chat message itself, in a per-app chat on the system mailbox called
+  "Triage requests from <app name>" (created on first use and reused), and attaches
+  `requested_tool = {tool_name, arguments}` to the event's metadata.
+- At run start, `agent_runtime.rules.bridge_tool_request` honours that marker only when the event
+  is a `USER_CHAT` with `via: claude_code_bridge` and the tool is on `BRIDGE_REQUESTABLE_TOOLS`
+  (`mail.batch`, `mail.undo_batch`, `mail.apply_plan`). All three are approval-gated, so the run calls the tool before
+  any model turn and parks on its approval card, exactly like a program step's forced tool.
+- No route copies client-supplied metadata into a chat event, so only these routes can set the
+  marker, and the most it can do is put a card in front of the owner.
+- The route waits up to 30 s for the card and returns `status: awaiting_approval` with the
+  `request_id`, the card's description and where to find it. The owner approves or denies it in
+  automailic; on approval the parked call runs and the agent reports the outcome in that chat.
+  Claude Code checks the result with `list_batches`. Without `approvals:decide` the app can't
+  approve its own request.
+
+Tests: `tests/test_bridge_triage.py` (scope gating; only server-made, allowlisted requests honoured;
+untrusted labels; no cross-user reach; request → card → nothing changed → approve → batch done; MCP
+tool gating; the CLI; plans built read-only and applied on one card). `tests/test_plan_tools.py`
+(subject templates, engagement filters, combine, copy/trash and their undo, the program replayed over
+old mail, plans applied and undone as one).
+
 ## 5. Security model
 
 | Threat | Mitigation |
@@ -192,6 +274,7 @@ The link's rules:
 | The app token lands in a transcript | `--no-show-token` saves it to the `0600` client config and prints nothing; the skill always uses it. |
 | Explain used as a message oracle | Conversation visibility is checked first; a `message_id` is pinned to that conversation; a described message's mailbox is checked. |
 | Claude (or an injected instruction) uses the secret link to plant its own value | The page refuses app tokens; in server mode it needs a signed-in person with authority over that secret; the link is single use and lasts 15 minutes. On the trusted local host any local process can already call the API, so the link adds no new reach there. |
+| Claude (or an injected instruction) mass-archives, spams or unsubscribes mail | `mail:triage` is opt-in; a batch, plan or undo is only a request that becomes an approval card in automailic; only `mail.batch`/`mail.undo_batch`/`mail.apply_plan` can be requested; the card pins the exact selection (or plan id) and target, and a plan's card lists every step. |
 | A secret leaks through the link flow | The value goes browser → automailic only; responses, pages and logs never contain it (tested); pages are `no-store`/`no-referrer`. |
 
 ## 6. Next phases

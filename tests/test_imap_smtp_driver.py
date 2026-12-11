@@ -134,33 +134,38 @@ class FakeImapClient:
         if command == "SEARCH":
             return "OK", [" ".join(entry["uid"] for entry in folder_entries).encode("ascii")]
         if command == "FETCH":
-            uid = str(args[0])
-            entry = self._find_entry(uid)
-            if entry is None:
-                return "NO", [b"[NONEXISTENT] no such message"]
-            flags = " ".join(entry["flags"])
+            # A real server accepts a UID set ("1:3,7") and always echoes "UID n" in a UID
+            # FETCH response (RFC 3501 6.4.8); one response per message, closed by b")".
             query = str(args[1])
-            if query == "(FLAGS)":
-                return "OK", [f'{uid} (FLAGS ({flags}))'.encode("utf-8")]
-            if "PEEK" not in query.upper() and ("RFC822" in query.upper() or "BODY[" in query.upper()):
-                # Real servers set \Seen on a non-PEEK body fetch.
-                if r"\Seen" not in entry["flags"]:
-                    entry["flags"].append(r"\Seen")
+            uids = self._expand_uid_set(str(args[0]))
+            if len(uids) == 1 and self._find_entry(uids[0]) is None:
+                return "NO", [b"[NONEXISTENT] no such message"]
+            data: list[object] = []
+            for seq, uid in enumerate(uids, 1):
+                entry = self._find_entry(uid)
+                if entry is None:
+                    continue
+                if query == "(FLAGS)":
+                    data.append(f'{seq} (UID {uid} FLAGS ({" ".join(entry["flags"])}))'.encode("utf-8"))
+                    continue
+                upper = query.upper()
+                if "PEEK" not in upper and ("RFC822" in upper or "BODY[" in upper):
+                    # Real servers set \Seen on a non-PEEK body fetch.
+                    if r"\Seen" not in entry["flags"]:
+                        entry["flags"].append(r"\Seen")
                 flags = " ".join(entry["flags"])
-            if "HEADER.FIELDS" in query.upper():
-                header_end = entry["raw"].find(b"\r\n\r\n")
-                header_end = entry["raw"].find(b"\n\n") if header_end < 0 else header_end
-                headers = entry["raw"][: header_end if header_end >= 0 else len(entry["raw"])]
-                return "OK", [(f"{uid} (BODY[HEADER] {{{len(headers)}}})".encode("utf-8"), headers)]
-            return (
-                "OK",
-                [
-                    (
-                        f'{uid} (FLAGS ({flags}) RFC822 {{{len(entry["raw"])}}})'.encode("utf-8"),
-                        entry["raw"],
-                    )
-                ],
-            )
+                size = f" RFC822.SIZE {len(entry['raw'])}" if "RFC822.SIZE" in upper else ""
+                if "HEADER.FIELDS" in upper:
+                    header_end = entry["raw"].find(b"\r\n\r\n")
+                    header_end = entry["raw"].find(b"\n\n") if header_end < 0 else header_end
+                    payload = entry["raw"][: header_end if header_end >= 0 else len(entry["raw"])]
+                    item = "BODY[HEADER]"
+                else:
+                    payload = entry["raw"]
+                    item = "BODY[]" if "BODY" in upper else "RFC822"
+                data.append((f"{seq} (UID {uid} FLAGS ({flags}){size} {item} {{{len(payload)}}}".encode("utf-8"), payload))
+                data.append(b")")
+            return "OK", data
         if command == "STORE":
             uid = str(args[0])
             op = str(args[1])
@@ -169,9 +174,10 @@ class FakeImapClient:
             if entry is None:
                 return "NO", [b"[NONEXISTENT] no such message"]
             for flag in flags_arg.split():
-                if op == "+FLAGS" and flag not in entry["flags"]:
+                # "+FLAGS.SILENT" is "+FLAGS" without the untagged FETCH reply.
+                if op.startswith("+FLAGS") and flag not in entry["flags"]:
                     entry["flags"].append(flag)
-                if op == "-FLAGS" and flag in entry["flags"]:
+                if op.startswith("-FLAGS") and flag in entry["flags"]:
                     entry["flags"].remove(flag)
             return "OK", [f'{uid} (FLAGS ({" ".join(entry["flags"])}))'.encode("utf-8")]
         if command == "COPY":
@@ -193,6 +199,16 @@ class FakeImapClient:
             )
             return "OK", [b"COPY completed"]
         raise AssertionError(f"unsupported IMAP UID command: {command}")
+
+    def _expand_uid_set(self, uid_set: str) -> list[str]:
+        existing = [entry["uid"] for entry in self.mailboxes[self.selected_folder]]
+        out: list[str] = []
+        for part in uid_set.split(","):
+            lo, _, hi = part.partition(":")
+            if hi == "*":
+                hi = max(existing, key=int) if existing else lo
+            out += [str(n) for n in range(int(lo), int(hi or lo) + 1)]
+        return out
 
     def _find_entry(self, uid: str) -> dict[str, object] | None:
         for entry in self.mailboxes[self.selected_folder]:
