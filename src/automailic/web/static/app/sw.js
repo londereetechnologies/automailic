@@ -86,9 +86,16 @@ self.addEventListener("notificationclick", (event) => {
   const target = sameOriginUrl(event.notification.data && event.notification.data.url);
   event.waitUntil(
     (async () => {
+      // An open workspace window handles the link in place (frontend/src/lib/notify.ts,
+      // listenForOpenRequests), so a half-written reply survives. With none open, open one.
       const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-      const exact = windows.find((client) => client.url === target);
-      if (exact) return exact.focus();
+      const scope = new URL("/ui", self.location.origin).href;
+      const open = windows.find((client) => client.url === scope || client.url.startsWith(scope + "?"));
+      if (open) {
+        const focused = await open.focus();
+        (focused || open).postMessage({ type: "automailic:open", url: target });
+        return focused;
+      }
       return self.clients.openWindow(target);
     })(),
   );

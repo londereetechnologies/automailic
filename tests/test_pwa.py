@@ -70,6 +70,15 @@ def test_service_worker_leaves_api_and_streams_alone() -> None:
     assert 'event.request.mode !== "navigate"' in source
 
 
+def test_notification_taps_reach_the_open_workspace() -> None:
+    # The service worker hands a tapped notification's link to an open workspace window as a
+    # message; the frontend listens for the same message type (frontend/src/lib/notify.ts).
+    worker = (APP_STATIC_ROOT / "sw.js").read_text()
+    frontend = (APP_STATIC_ROOT.parents[4] / "frontend" / "src" / "lib" / "notify.ts").read_text()
+    assert 'type: "automailic:open"' in worker
+    assert 'OPEN_MESSAGE = "automailic:open"' in frontend
+
+
 def test_workspace_page_links_the_manifest_and_registers_optionally(tmp_path) -> None:
     with _client(tmp_path) as client:
         html = client.get("/ui", params={"tenantId": "tenant_a"}).text

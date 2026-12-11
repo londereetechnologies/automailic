@@ -82,7 +82,7 @@ export const browserNotifier: Notifier = {
       const shown = new Notification(notification.title, options);
       shown.onclick = () => {
         window.focus();
-        if (notification.url) window.location.assign(notification.url);
+        if (notification.url) requestOpen(notification.url);
         shown.close();
       };
       return true;
@@ -108,8 +108,8 @@ export function isNotifySupported(): boolean {
   return getNotifier().permission() !== "unsupported";
 }
 
-// The page a notification opens: the workspace for the alert's tenant. `conversation` is
-// carried for the deep link; the workspace does not read it yet.
+// The page a notification opens: the workspace for the alert's tenant, with the alert's
+// conversation as `conversation` (the workspace opens it; see listenForOpenRequests).
 export function alertUrl(alert: Alert): string {
   const params = new URLSearchParams();
   if (alert.tenant_id) params.set("tenantId", alert.tenant_id);
@@ -132,4 +132,100 @@ export function notificationForAlert(alert: Alert): DeviceNotification {
 // unsupported, not permitted, or failed; callers keep their in-app display either way.
 export async function notify(alert: Alert): Promise<boolean> {
   return getNotifier().show(notificationForAlert(alert));
+}
+
+// --- Which alerts become device notifications -------------------------------------------
+//
+// Opt-in per device (this browser profile, installed app or desktop window): the person turns
+// it on from the Attention view, which also asks for permission from that tap.
+
+const ENABLED_KEY = "automailic.notify.enabled";
+
+export function isNotifyEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(ENABLED_KEY) === "1" && getNotifier().permission() === "granted";
+  } catch {
+    return false;
+  }
+}
+
+export function setNotifyEnabled(enabled: boolean): void {
+  try {
+    if (enabled) window.localStorage.setItem(ENABLED_KEY, "1");
+    else window.localStorage.removeItem(ENABLED_KEY);
+  } catch {
+    // Storage blocked (private mode): the toggle simply doesn't stick.
+  }
+}
+
+// True when an alert frame is news worth interrupting for: an alert that needs the person
+// (`needsYou`), still open, and either new to this page or seen again since (its count went
+// up), and raised or re-seen after the page started. Cold-loaded and replayed alerts are old
+// news: the in-app list already shows them.
+export function isNotifiable(
+  alert: Alert,
+  needsYou: boolean,
+  previousCount: number | undefined,
+  pageStartedAt: number,
+): boolean {
+  if (!needsYou) return false;
+  if (alert.state !== "raised" && alert.state !== "seen") return false;
+  if (previousCount !== undefined && alert.count <= previousCount) return false;
+  const lastSeen = Date.parse(alert.last_seen);
+  return Number.isFinite(lastSeen) && lastSeen >= pageStartedAt;
+}
+
+// --- Opening a notification's page inside the running app ---------------------------------
+//
+// A tap on a notification should land on its conversation without reloading the workspace
+// (and losing a half-written reply). Both paths end in one message the workspace listens for:
+//   - an in-page notification calls requestOpen(url) directly;
+//   - the service worker (static/app/sw.js) focuses an open window and posts
+//     {type: "automailic:open", url} to it, or opens a new window at the url when none is open.
+
+export const OPEN_MESSAGE = "automailic:open";
+
+export function requestOpen(url: string): void {
+  window.dispatchEvent(new CustomEvent<string>(OPEN_MESSAGE, { detail: url }));
+}
+
+export interface OpenRequest {
+  url: URL;
+  tenantId: string | null;
+  conversationId: string | null;
+}
+
+export function parseOpenUrl(raw: string): OpenRequest | null {
+  try {
+    const url = new URL(raw, window.location.origin);
+    if (url.origin !== window.location.origin) return null;
+    return {
+      url,
+      tenantId: url.searchParams.get("tenantId"),
+      conversationId: url.searchParams.get("conversation"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Subscribe to open requests from both paths. Returns the unsubscribe function.
+export function listenForOpenRequests(handler: (request: OpenRequest) => void): () => void {
+  const onWindow = (event: Event) => {
+    const request = parseOpenUrl(String((event as CustomEvent<string>).detail ?? ""));
+    if (request) handler(request);
+  };
+  const onWorker = (event: MessageEvent) => {
+    const data = event.data as { type?: string; url?: string } | null;
+    if (!data || data.type !== OPEN_MESSAGE || typeof data.url !== "string") return;
+    const request = parseOpenUrl(data.url);
+    if (request) handler(request);
+  };
+  window.addEventListener(OPEN_MESSAGE, onWindow);
+  const worker = "serviceWorker" in navigator ? navigator.serviceWorker : null;
+  worker?.addEventListener("message", onWorker);
+  return () => {
+    window.removeEventListener(OPEN_MESSAGE, onWindow);
+    worker?.removeEventListener("message", onWorker);
+  };
 }

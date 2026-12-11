@@ -52,6 +52,7 @@ import { AttentionView } from "@/features/attention/AttentionView";
 import { ProgramEditor } from "@/features/automation/ProgramEditor";
 import { AttentionBell } from "@/features/attention/AttentionBell";
 import { MyWatchesList } from "@/features/attention/MyWatchesList";
+import { DeviceNotifyToggle } from "@/features/attention/DeviceNotifyToggle";
 import { useAlertStream } from "@/features/attention/useAlertStream";
 import { transitionAlert } from "@/features/attention/api";
 import type { Alert } from "@/features/attention/types";
@@ -66,6 +67,7 @@ import { useIsMobile } from "@/lib/useIsMobile";
 import { useReducedMotion } from "@/lib/useReducedMotion";
 import { useViewTransition } from "@/lib/useViewTransition";
 import { getQueryParam } from "@/lib/context";
+import { listenForOpenRequests } from "@/lib/notify";
 import { useEventStream } from "@/lib/realtime";
 import { useAgentLiveness } from "@/lib/useAgentLiveness";
 import { senderDisplay } from "@/lib/format";
@@ -1187,6 +1189,24 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     }
   }, [viewStateKey, activeTab, currentFolder, conversationId]);
 
+  // A notification tapped while the workspace is already open (lib/notify.ts): open its
+  // conversation in place. A link for another workspace loads that workspace instead.
+  useEffect(() => {
+    return listenForOpenRequests(({ url, tenantId: linkTenant, conversationId: linked }) => {
+      if (linkTenant && tenantId && linkTenant !== tenantId) {
+        window.location.assign(url.toString());
+        return;
+      }
+      if (!linked) {
+        setActiveTab("attention");
+        return;
+      }
+      setConversationId(linked);
+      setActiveTab("chats");
+      setSidebarOpen(false);
+    });
+  }, [tenantId]);
+
   useEffect(() => {
     // StrictMode runs this twice in dev; only the live run may steer the view. (A stale run
     // finishing later snapped the selection back after the user had already moved on.)
@@ -1214,6 +1234,20 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
         setConversationId(chosen);
         setActiveTab("chats");
         resumed = true;
+      }
+      // Opened from a notification (lib/notify.ts alertUrl): go straight to its conversation.
+      // The parameter is dropped from the address so a later reload resumes normally.
+      const linked = getQueryParam("conversation");
+      if (linked) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("conversation");
+        window.history.replaceState(window.history.state, "", url);
+        if (!resumed && conversationIdRef.current === null) {
+          chosen = linked;
+          setConversationId(chosen);
+          setActiveTab("chats");
+          resumed = true;
+        }
       }
       const list = await loadChats();
       if (cancelled) return;
@@ -1854,7 +1888,8 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
           // Domain 13 — the first-class Attention surface: the cross-conversation alert
           // stream, banded (Needs you / Watching / FYI), draining to a confident "all clear".
           <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3 md:p-4">
-            <div className="mb-4">
+            <div className="mb-4 flex flex-col gap-3">
+              <DeviceNotifyToggle />
               <MyWatchesList tenantId={tenantId} />
             </div>
             <AttentionView

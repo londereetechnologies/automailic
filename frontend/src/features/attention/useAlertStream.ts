@@ -4,6 +4,7 @@ import type { StreamHealth } from "@/lib/vitals";
 import { SEVERITY_RANK, SEVERITY_TOKENS } from "@/features/attention/alertTokens";
 import { releaseAlert, useDecisionState } from "@/features/attention/decisions";
 import type { Alert } from "@/features/attention/types";
+import { isNotifiable, isNotifyEnabled, notify } from "@/lib/notify";
 
 // Live cross-conversation alert stream. Mirrors lib/realtime.ts (fetch + ReadableStream so
 // we can send X-Tenant-Id and read every `event: alert` frame), but the alert stream is a
@@ -54,6 +55,20 @@ export function useAlertStream(tenantId: string): AlertStreamState {
     let stopped = false;
     let aborter: AbortController | null = null;
     let backoff = 1000;
+    // Device notifications (lib/notify.ts): the last count seen per alert, so a cold load or a
+    // replay after reconnecting never notifies twice for the same occurrence.
+    const pageStartedAt = Date.now();
+    const seenCounts = new Map<string, number>();
+
+    const maybeNotify = (alert: Alert) => {
+      const previous = seenCounts.get(alert.id);
+      seenCounts.set(alert.id, Math.max(previous ?? 0, alert.count));
+      // Only when the person isn't looking at this window: a visible, focused workspace
+      // already shows the alert in the bell and the Attention view.
+      if (document.hasFocus() || !isNotifyEnabled()) return;
+      const needsYou = SEVERITY_TOKENS[alert.severity]?.needsYou ?? false;
+      if (isNotifiable(alert, needsYou, previous, pageStartedAt)) void notify(alert);
+    };
 
     const upsertLive = (alert: Alert) => {
       setById((prev) => {
@@ -91,7 +106,10 @@ export function useAlertStream(tenantId: string): AlertStreamState {
             const frame = buf.slice(0, idx);
             buf = buf.slice(idx + 2);
             const alert = parseAlertFrame(frame);
-            if (alert) upsertLive(alert);
+            if (alert) {
+              maybeNotify(alert);
+              upsertLive(alert);
+            }
           }
         }
       } catch (err) {
@@ -123,7 +141,12 @@ export function useAlertStream(tenantId: string): AlertStreamState {
         });
         if (!resp.ok) return;
         const body = (await resp.json()) as { alerts?: Alert[] };
-        if (!stopped) for (const alert of body.alerts ?? []) upsertLive(alert);
+        if (!stopped) {
+          for (const alert of body.alerts ?? []) {
+            seenCounts.set(alert.id, Math.max(seenCounts.get(alert.id) ?? 0, alert.count));
+            upsertLive(alert);
+          }
+        }
       } catch {
         // The stream's own retry covers transient failures once the page is visible.
       }
