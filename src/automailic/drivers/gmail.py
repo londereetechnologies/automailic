@@ -25,10 +25,12 @@ from automailic.email import (
     EmailModel,
     EmailNotFoundError,
     EmailWatchEvent,
+    FolderExistsError,
     MailboxDescriptor,
     MailPollResult,
     MessageListItem,
     OutboundMessage,
+    ProtectedFolderError,
     ProviderError,
     QuotaExceededError,
     RateLimitError,
@@ -307,22 +309,68 @@ class GmailApiDriver(EmailDriver):
 
     async def create_folder(self, mailbox_id: str, name: str, parent_id: str | None = None) -> str:
         # Gmail has labels, not folders. Nesting is by "Parent/Child" naming, so a
-        # parent_id (an existing label id) is resolved to its name and prefixed.
+        # parent (a label id, or a name as the folder tree gives it) is resolved to its
+        # name and prefixed.
         self._ensure_mailbox(mailbox_id)
         full_name = name
         if parent_id:
-            parent = await self._request_json("GET", f"/labels/{parent_id}")
+            parent = self._find_label(await self._all_labels(), parent_id)
             full_name = f"{parent['name']}/{name}"
         payload = await self._request_json("POST", "/labels", json_body={"name": full_name})
         return payload["id"]
 
     async def delete_folder(self, mailbox_id: str, folder_id: str) -> None:
+        """Delete a user label and its nested labels. Gmail only takes the label off its
+        messages: they stay in All Mail and under any other labels they carry."""
         self._ensure_mailbox(mailbox_id)
-        await self._request_json("DELETE", f"/labels/{folder_id}")
+        labels = await self._all_labels()
+        label = self._find_label(labels, folder_id, user_only="deleted")
+        prefix = f"{label['name']}/"
+        nested = [item for item in labels if str(item.get("name") or "").startswith(prefix)]
+        for item in [*nested, label]:
+            await self._request_json("DELETE", f"/labels/{item['id']}")
 
-    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
+    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str:
+        """Rename a user label in place (*new_name* is the new leaf; the label keeps its
+        parent) and carry its nested labels along, as Gmail's own UI does. Returns the new
+        full name: the folder tree names Gmail labels by name."""
         self._ensure_mailbox(mailbox_id)
-        await self._request_json("PATCH", f"/labels/{folder_id}", json_body={"name": new_name})
+        labels = await self._all_labels()
+        label = self._find_label(labels, folder_id, user_only="renamed")
+        old_name = str(label["name"])
+        parent = old_name.rsplit("/", 1)[0] if "/" in old_name else None
+        renamed = f"{parent}/{new_name}" if parent else new_name
+        if renamed == old_name:
+            return old_name
+        if any(
+            str(item.get("name") or "").casefold() == renamed.casefold() and item["id"] != label["id"]
+            for item in labels
+        ):
+            raise FolderExistsError(f"label {renamed!r} already exists")
+        nested = [item for item in labels if str(item.get("name") or "").startswith(f"{old_name}/")]
+        await self._request_json("PATCH", f"/labels/{label['id']}", json_body={"name": renamed})
+        for item in nested:
+            moved = renamed + str(item["name"])[len(old_name):]
+            await self._request_json("PATCH", f"/labels/{item['id']}", json_body={"name": moved})
+        return renamed
+
+    async def _all_labels(self) -> list[dict[str, Any]]:
+        payload = await self._request_json("GET", "/labels")
+        return [item for item in payload.get("labels", []) if item.get("id")]
+
+    @staticmethod
+    def _find_label(labels: list[dict[str, Any]], value: str, *, user_only: str | None = None) -> dict[str, Any]:
+        """The label *value* names, by id or by name (Gmail names are unique ignoring case).
+        With *user_only* (the verb, "renamed"/"deleted"), refuse Gmail's system labels."""
+        folded = value.casefold()
+        label = next((item for item in labels if item["id"] == value), None) or next(
+            (item for item in labels if str(item.get("name") or "").casefold() == folded), None
+        )
+        if label is None:
+            raise EmailNotFoundError(f"unknown label {value!r}")
+        if user_only and label.get("type") == "system":
+            raise ProtectedFolderError(f"{label.get('name') or value!r} is a Gmail system label and cannot be {user_only}")
+        return label
 
     async def set_flags(
         self, mailbox_id: str, provider_message_id: str, flags: dict[str, bool]

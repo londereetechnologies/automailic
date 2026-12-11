@@ -1036,6 +1036,18 @@ class MailCatalog:
                 [(tenant_id, mailbox_id, pid) for pid in provider_message_ids],
             )
 
+    def forget_folder(self, tenant_id: str, mailbox_id: str, folder: str) -> None:
+        """Drop a renamed or deleted folder, and its subfolders, from the catalog: their
+        rows and scan state name a folder that no longer exists."""
+        prefix = f"{folder}/"
+        with self._lock, self._conn:
+            for table in ("catalog_messages", "catalog_folders"):
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE tenant_id = ? AND mailbox_id = ? "  # noqa: S608 - fixed table names
+                    "AND (folder = ? OR substr(folder, 1, ?) = ?)",
+                    (tenant_id, mailbox_id, folder, len(prefix), prefix),
+                )
+
     def previews(self, tenant_id: str, mailbox_id: str, keys: list[str]) -> dict[str, dict[str, Any]]:
         """Stored list previews by message key (the Message-ID, which survives moves)."""
         found: dict[str, dict[str, Any]] = {}
@@ -1330,6 +1342,14 @@ class MailCatalogService:
         running = loops.get((tenant_id, mailbox_id))
         if running is None or running.done():
             loops[(tenant_id, mailbox_id)] = asyncio.create_task(self._sync_loop(tenant_id, mailbox_id))
+
+    def forget_folder(self, tenant_id: str, mailbox_id: str, folder: str) -> None:
+        """A folder was renamed or deleted: drop it (and its subfolders) from the catalog and
+        from the background sync, which would otherwise keep selecting a folder that's gone."""
+        self._catalog.forget_folder(tenant_id, mailbox_id, folder)
+        viewed = self.__dict__.get("_viewed", {}).get((tenant_id, mailbox_id), {})
+        for name in [name for name in viewed if name == folder or name.startswith(f"{folder}/")]:
+            viewed.pop(name, None)
 
     def note_changed(self, tenant_id: str, mailbox_id: str, folders: list[str]) -> None:
         """Record that ``folders`` changed (a sync found something, or a change made here)

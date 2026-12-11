@@ -29,11 +29,13 @@ from automailic.email import (
     EmailDriverError,
     EmailNotFoundError,
     EmailWatchEvent,
+    FolderExistsError,
     FolderNode,
     MailboxDescriptor,
     MailPollResult,
     MessageListItem,
     OutboundMessage,
+    ProtectedFolderError,
     ProviderError,
     QuotaExceededError,
     RateLimitError,
@@ -99,6 +101,8 @@ class MicrosoftGraphDriver(EmailDriver):
         # folder as an opaque id; automation conditions (`folder: Inbox`) are written
         # against names.
         self._folder_names: dict[str, str] = {}
+        # Well-known folder id -> its well-known name ("inbox"), looked up on first need.
+        self._well_known_folder_ids: dict[str, str] | None = None
         self._watch_tasks: dict[str, asyncio.Task[None]] = {}
         self._watch_stop_events: dict[str, asyncio.Event] = {}
 
@@ -540,12 +544,42 @@ class MicrosoftGraphDriver(EmailDriver):
         return payload["id"]
 
     async def delete_folder(self, mailbox_id: str, folder_id: str) -> None:
+        """Delete a folder. Exchange moves it — subfolders and messages included — into
+        Deleted Items, where it can be restored from."""
         self._ensure_mailbox(mailbox_id)
+        await self._refuse_well_known_folder(folder_id, "deleted")
         await self._request_json("DELETE", f"/me/mailFolders/{folder_id}")
 
-    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
+    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str:
+        """Rename in place (``displayName``); Graph folder ids survive a rename."""
         self._ensure_mailbox(mailbox_id)
+        await self._refuse_well_known_folder(folder_id, "renamed")
         await self._request_json("PATCH", f"/me/mailFolders/{folder_id}", json_body={"displayName": new_name})
+        self._folder_names.clear()  # its path and its subfolders' paths changed
+        return folder_id
+
+    # Folders Exchange itself relies on. Their display names are localized ("Posteingang"),
+    # so they are told apart by id, looked up through their well-known names.
+    _WELL_KNOWN_FOLDERS = (
+        "inbox", "sentitems", "drafts", "deleteditems", "junkemail", "archive", "outbox",
+        "msgfolderroot", "conversationhistory", "scheduled", "clutter",
+    )
+
+    async def _refuse_well_known_folder(self, folder_id: str, verb: str) -> None:
+        known = self._well_known_folder_ids
+        if known is None:
+            async def lookup(name: str) -> tuple[str, str | None]:
+                try:
+                    payload = await self._request_json("GET", f"/me/mailFolders/{name}", params={"$select": "id"})
+                except EmailNotFoundError:  # not every mailbox has every one (clutter, archive)
+                    return name, None
+                return name, payload.get("id")
+
+            found = await asyncio.gather(*(lookup(name) for name in self._WELL_KNOWN_FOLDERS))
+            known = {folder: name for name, folder in found if folder}
+            self._well_known_folder_ids = known
+        if folder_id in known or folder_id.lower() in self._WELL_KNOWN_FOLDERS:
+            raise ProtectedFolderError(f"the {known.get(folder_id, folder_id)!r} folder is a system folder and cannot be {verb}")
 
     async def search_contacts(self, mailbox_id: str, query: str, *, limit: int = 10) -> list[dict[str, str]]:
         # Graph /me/people is relevance-ranked and spans contacts + frequent
@@ -1067,6 +1101,8 @@ class MicrosoftGraphDriver(EmailDriver):
             return AuthorizationError(message)
         if response.status_code == 404 or code == "MailboxNotFound":
             return EmailNotFoundError(message)
+        if code == "ErrorFolderExists":
+            return FolderExistsError(message)
         if response.status_code == 429:
             parsed = parse_retry_after(response.headers.get("Retry-After"))
             retry_after = int(parsed) if parsed else None

@@ -285,6 +285,43 @@ class QuotaExceededError(EmailDriverError):
     pass
 
 
+class ProtectedFolderError(EmailDriverError):
+    """A folder the provider (or the app) relies on — Inbox, Sent, Trash… — that the user
+    may not rename or delete, or a new folder name that would collide with one."""
+
+
+class FolderExistsError(EmailDriverError):
+    """A folder by that name already exists where the new or renamed one would go."""
+
+
+# Top-level folder names every provider reserves, lower-cased. Drivers also know their own
+# system folders precisely (special-use flags, Gmail system labels, Graph well-known ids);
+# this is the shared floor the API checks before calling any driver.
+SYSTEM_FOLDER_NAMES: frozenset[str] = frozenset(
+    {
+        "inbox", "sent", "sent items", "sent mail", "sent messages", "drafts", "trash",
+        "deleted", "deleted items", "deleted messages", "junk", "junk email", "junk e-mail",
+        "spam", "archive", "outbox", "all mail", "starred", "important",
+        # Gmail's system label ids, which its folder tree lists by name.
+        "draft", "unread", "chat",
+    }
+)
+
+
+def is_system_folder_path(path: str) -> bool:
+    """Whether a folder path ("Inbox", "Projects/2026") names a provider system folder.
+
+    Only the top level counts ("Projects/Archive" is the user's own), plus Gmail's
+    ``[Gmail]``/``[Google Mail]`` IMAP namespace and ``CATEGORY_*`` labels, which hold
+    nothing but system folders.
+    """
+    text = (path or "").strip().strip("/")
+    lowered = text.lower()
+    if lowered.startswith(("[gmail]", "[google mail]", "category_")):
+        return True
+    return "/" not in text and lowered in SYSTEM_FOLDER_NAMES
+
+
 @runtime_checkable
 class EmailDriver(Protocol):
     def connect(self, credentials: CredentialBundle) -> None: ...
@@ -393,7 +430,10 @@ class EmailDriver(Protocol):
     def delete_folder(self, mailbox_id: str, folder_id: str) -> None:
         raise EmailDriverError("driver does not support folder management")
 
-    def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
+    def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str:
+        """Rename a folder/label in place: *new_name* is the new leaf name, the folder keeps
+        its parent. Returns the folder's id afterwards (a path-addressed provider's id
+        changes with the name)."""
         raise EmailDriverError("driver does not support folder management")
 
     def search_contacts(self, mailbox_id: str, query: str, *, limit: int = 10) -> list[dict[str, str]]:
@@ -583,7 +623,7 @@ class AsyncEmailDriver(Protocol):
 
     async def delete_folder(self, mailbox_id: str, folder_id: str) -> None: ...
 
-    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None: ...
+    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str: ...
 
     async def search_contacts(
         self, mailbox_id: str, query: str, *, limit: int = 10
