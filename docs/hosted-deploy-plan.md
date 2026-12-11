@@ -49,7 +49,7 @@
 | Live-credential runs (G7) | **Open** (needs your accounts) | runbook §8 |
 | Google sign-in pinned to a client ID | **Open** | container-deployment.md §5 |
 | Installable phone app (PWA), offline page, shared `notify()` hook | Built | `mobile-app-exploration` branch |
-| Desktop shell (Tauri), MCP sign-in in system browser | In progress | Local app desktop conversion session |
+| Desktop shell (Tauri): finds or starts the local server, native window, tray | Spike working, local mode only, not committed | Local app desktop conversion session |
 | Claude Code bridge: MCP server, plugin, delegated tasks | Built (stdio; talks to a server URL) | `docs/claude-code-bridge.md` |
 | Device-code pairing for remote CLI, `/device` approval page, self sign-out | Built, not committed yet | `claude/cli-remote-service-access-7d4de0` |
 | Mail caught up after downtime from per-mailbox cursors | In progress | Mail processing during server downtime session |
@@ -267,7 +267,7 @@ customers.
 |---|---|---|
 | Web browser | Entra/Google sign-in at the cell | 12 h session cookie (as today) |
 | Phone (PWA) | The same sign-in, inside the installed app. iOS keeps a separate cookie jar for installed apps, so this is a second sign-in. | A **device session**: long-lived, renewed on use |
-| Desktop app | Sign-in in the system browser, then the app gets a device session (desktop session's flow) | Device session in the OS keychain |
+| Desktop app | Sign-in in the system browser, then the app gets a device session (desktop session's flow). The window's page has its own cookies, so the shell hands the session to it through a **one-time exchange** (below). | Device session in the OS keychain; the page holds an ordinary session cookie |
 | CLI / Claude Code | `automailic login <url>`: device-code pairing (RFC 8628) per cell. The CLI shows a code, and the user types it at `<cell>/device` while signed in. (CLI session; being built.) | A bridge app token with scopes, minted with spawn disabled |
 | Outlook / Gmail add-ins | The existing plugin session handshake | Plugin session |
 
@@ -283,6 +283,16 @@ customers.
 platform, created and last-seen time, renewed on use (30 days idle, 90 days at most, then sign in
 again). This lands in `auth.py`, built on top of PR #5's sign-in changes (or after it merges).
 The containerized session has nothing else in flight there.
+
+**Desktop sign-in handoff (to build, with device sessions).** The desktop window shows a web page
+from the cell, and that page authenticates with its own cookies. A token held by the shell in
+the OS keychain can't be attached to the page's requests. Without a handoff, the user signs in
+twice: once in the system browser and again in the window.
+- The shell asks the cell for a one-time code, authenticating with its device token.
+- The shell opens `/auth/device-exchange?code=<code>` in the window. The cell checks the code,
+  sets a session cookie for the page, and redirects to `/ui`.
+- Codes are single-use, short-lived (60 s) and bound to the device record, so revoking the
+  device also ends the page's sessions.
 
 **One device list.** Settings shows device sessions next to bridge apps, so one screen answers
 "what can reach my mail":
@@ -305,6 +315,10 @@ The containerized session has nothing else in flight there.
   is waiting for approval" or the subject line.
 - **Desktop app:** native notifications from the open event stream, through the same `notify()`
   interface.
+  - The shell supplies `window.automailicNotifier`, and a click calls `requestOpen(url)`.
+  - The page comes from the server's origin, so the shell grants it **only** the notification
+    permission. It's granted only to the configured origin (the local loopback server, or the
+    one cell URL); no other native access goes to the page.
 - **Native phone apps (phase 4, only if needed):** APNs/FCM need credentials we hold, so they go
   through a control-plane relay that forwards **opaque, already-encrypted** payloads.
   - The device generates its own key pair and registers the public key with the cell.
@@ -341,8 +355,13 @@ One image serves every cell. One pipeline:
   contract: a release adds columns, and a later release removes old ones. Then rolling back the
   code never needs rolling back the schema; the snapshot is only for a failed migration.
 - **Version negotiation for separately shipped clients.** `/health` already returns `version`.
-  Add `api_version` and `min_client_versions`. The desktop app, the CLI and the add-ins send
-  `X-Automailic-Client: desktop/1.4.0` and show "update needed" below the minimum. The API stays
+  Add `api_version` and `min_client_versions`.
+  - The CLI and the add-ins send `X-Automailic-Client: cli/1.4.0` and show "update needed" below
+    the minimum.
+  - The desktop shell can't add headers to its page's requests. Instead it sets a user-agent
+    suffix, `AutomailicDesktop/<version>`, and the server reads that.
+  - The UI itself comes from the cell, so the desktop minimum only matters for shell features:
+    the notifier and the sign-in handoff. The API stays
   compatible with the previous release (N−1), because rings mean cells run different versions
   for up to a few days.
 - **Fast shutdown with the UI open.** Stopping the server hung until it was killed (exit 137 after
@@ -360,7 +379,7 @@ One image serves every cell. One pipeline:
 | Client | Ships as | Updates |
 |---|---|---|
 | Web + phone (PWA) | Served by the cell | With the cell; nothing to install |
-| Desktop | Tauri app, signed and notarized (Apple Developer ID; Windows code signing) | Tauri updater from the control plane's signed feed. It's a shell around the cell's UI, so most changes arrive with the server. |
+| Desktop | Tauri app, signed and notarized (Apple Developer ID; Windows code signing) | Tauri updater from the control plane's signed feed, one per OS and architecture. It's a shell around the cell's UI, so most changes arrive with the server. |
 | CLI / Claude Code | `pipx install automailic` for `automailic login` and `mcp-serve`; the Claude Code plugin from our marketplace, with the cell URL as a plugin option. A slim client-only package is worth splitting out: `bridge/client.py` needs only httpx, so it can wrap the client, the `remote` commands and `mcp-serve` (unassigned). | pipx / plugin marketplace |
 | Outlook add-in | Manifest pointing at the cell URL; admin-deployed (`docs/outlook-add-in-deployment.md`) | With the cell |
 | Gmail extension | Chrome Web Store (G9 still open) | Store |
