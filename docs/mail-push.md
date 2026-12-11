@@ -29,6 +29,30 @@ on one).
   notification URL, or a subscription Graph refused, the loop polls at the normal cadence. (Until
   Sep 2026 a Graph mailbox without push was polled only every 5 minutes.)
 
+### While the server is off
+
+The cursor is saved after every good round, so mail that arrives while the server is down
+(stopped, crashed, or the laptop shut) is picked up by the first round after it starts again,
+and goes through the program and the agent like any new mail. Agent turns that a shutdown cut
+off before they started are run again at start-up (`reconcile_pending_wakes`).
+
+A program's arrival work (copy, mark, move, `later:`) runs after the agent's turn on the
+message, by which time the watch has moved past it. So it is recorded before the message is
+stored (tenant config `arrival_pending:<conversation>:<Message-ID>`: ids, folder names and the
+program's effects, no mail content) and cleared once done. At start-up,
+`resume_pending_arrivals` does what is left: after the re-run turn for a conversation that
+reconciliation woke, at once for the rest. A record whose message was never stored is dropped,
+since that message arrives again.
+
+Providers keep their change history for a limited time: Gmail's `historyId` about a week, a
+Graph delta token some days. After a longer outage the provider refuses the saved cursor
+(Gmail 404, Graph 410 `syncStateNotFound`); the driver raises `CursorExpiredError`. The watch
+then starts a fresh feed and ingests, as live mail, every inbox message received since its last
+good poll (less an hour for clock skew), up to the newest 500; ingest de-duplicates the
+overlap. The watch state's `extra.cursor_reset` records when and how many. (Until Dec 2026 the
+watch retried the refused cursor forever and stopped bringing in mail.) IMAP's UID cursor does
+not expire; if the server renumbers the inbox (UIDVALIDITY), the last 3 days are re-scanned.
+
 ## Sync now
 
 A quiet refresh button beside the folder title in the inbox header checks for new mail at once.

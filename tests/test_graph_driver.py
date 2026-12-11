@@ -5,6 +5,8 @@ import asyncio
 import base64
 from copy import deepcopy
 
+import pytest
+
 from automailic.drivers.graph import MicrosoftGraphDriver, MicrosoftGraphDriverConfig
 from automailic.drivers.rest import HttpResponse
 from automailic.email import CredentialBundle
@@ -655,3 +657,33 @@ def test_requests_are_bounded_per_mailbox() -> None:
 
     run(burst())
     assert in_flight["peak"] <= 3
+
+
+def test_graph_poll_changes_reports_an_expired_delta_token() -> None:
+    """Graph answers 410 Gone for a delta token it no longer keeps: the driver says the
+    cursor expired and forgets its own copy, so a poll with no cursor primes afresh."""
+    from automailic.email import CursorExpiredError
+
+    stale = "https://graph.microsoft.com/v1.0/delta/inbox/stale"
+
+    class _ExpiredDelta(FakeGraphHttpClient):
+        async def request(self, method, url, **kwargs):
+            if url == stale:
+                return HttpResponse(
+                    410, json_body={"error": {"code": "SyncStateNotFound", "message": "sync state gone"}}
+                )
+            return await super().request(method, url, **kwargs)
+
+    driver = MicrosoftGraphDriver(
+        MicrosoftGraphDriverConfig(mailbox_id="mailbox_graph", email_address="ops@example.com", max_retries=0),
+        http_client=_ExpiredDelta(),
+        sleep_func=_noop_sleep,
+    )
+    run(driver.connect(CredentialBundle(kind="oauth2", values={"access_token": "token"})))
+
+    with pytest.raises(CursorExpiredError):
+        run(driver.poll_changes("mailbox_graph", since_state=stale))
+
+    fresh = run(driver.poll_changes("mailbox_graph"))
+    assert fresh.events == []
+    assert fresh.cursor == "https://graph.microsoft.com/v1.0/delta/inbox/1"

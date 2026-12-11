@@ -23,6 +23,7 @@ from automailic.email import (
     AuthorizationError,
     CredentialBundle,
     CredentialProvider,
+    CursorExpiredError,
     DriverCapabilities,
     EmailConnectionError,
     EmailDriver,
@@ -786,7 +787,13 @@ class MicrosoftGraphDriver(EmailDriver):
                 f"/me/mailFolders/{self._config.inbox_folder}/messages/delta",
             )
         else:
-            response = await self._request_json("GET", cursor)
+            try:
+                response = await self._request_json("GET", cursor)
+            except CursorExpiredError:
+                # The delta token is past what Graph keeps: forget it, so the next poll
+                # with no cursor primes a fresh feed.
+                self._delta_links.pop(mailbox_id, None)
+                raise
 
         delta_link = response.get("@odata.deltaLink")
         next_link = response.get("@odata.nextLink")
@@ -1065,6 +1072,9 @@ class MicrosoftGraphDriver(EmailDriver):
             return AuthenticationError(message)
         if response.status_code == 403 or code == "SendAsDenied":
             return AuthorizationError(message)
+        if response.status_code == 410 or code.lower() in _DELTA_RESYNC_CODES:
+            # A delta token Graph no longer keeps (410 Gone, "syncStateNotFound").
+            return CursorExpiredError(message)
         if response.status_code == 404 or code == "MailboxNotFound":
             return EmailNotFoundError(message)
         if response.status_code == 429:
@@ -1181,6 +1191,9 @@ class MicrosoftGraphDriver(EmailDriver):
             json_body={"categories": sorted(categories)},
         )
 
+
+# Graph error codes that mean "this delta token is gone; start the sync again".
+_DELTA_RESYNC_CODES = frozenset({"syncstatenotfound", "syncstateinvalid", "resyncrequired"})
 
 # Graph caps mail-folder subscriptions at ~4230 minutes; request just under so the
 # supervisor's renew loop has a comfortable margin before the provider expires it.

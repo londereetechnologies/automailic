@@ -19,6 +19,7 @@ from automailic.email import (
     AuthorizationError,
     CredentialBundle,
     CredentialProvider,
+    CursorExpiredError,
     DriverCapabilities,
     EmailConnectionError,
     EmailDriver,
@@ -487,7 +488,14 @@ class GmailApiDriver(EmailDriver):
             }
             if page_token:
                 params["pageToken"] = page_token
-            payload = await self._request_json("GET", "/history", params=params)
+            try:
+                payload = await self._request_json("GET", "/history", params=params)
+            except EmailNotFoundError as exc:
+                # Gmail answers 404 when startHistoryId is older than the history it keeps
+                # (about a week): retrying it can never work. Forget it, so the next poll
+                # with no cursor starts a fresh baseline.
+                self._history_state.pop(mailbox_id, None)
+                raise CursorExpiredError(f"Gmail history {history_id} has expired") from exc
             head_cursor = _max_history_id(head_cursor, str(payload.get("historyId") or ""))
             for item in payload.get("history") or []:
                 if item.get("id"):
