@@ -100,6 +100,9 @@ import {
   type DraftState,
 } from "@/timeline";
 
+/** What /api/mail/{mailbox}/changes answers: a cursor, the folders that changed, and whether to reload everything. */
+type MailChanges = { cursor: string | null; folders: string[]; reset: boolean };
+
 const SYSTEM_MAILBOX_ID = "__system__";
 
 
@@ -242,8 +245,8 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
     void (async () => {
       while (!controller.signal.aborted) {
         try {
-          const query = cursor ? `?since=${encodeURIComponent(cursor)}&wait=25` : "";
-          const result = await apiRequest<{ cursor: string | null; folders: string[]; reset: boolean }>(
+          const query: string = cursor ? `?since=${encodeURIComponent(cursor)}&wait=25` : "";
+          const result: MailChanges = await apiRequest<MailChanges>(
             `/api/mail/${encodeURIComponent(mailboxId)}/changes${query}`,
             { tenantId, signal: controller.signal },
           );
@@ -978,7 +981,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
         // The server marked the thread's mail read in the mailbox; show it read here too.
         setMessages((prev) =>
           prev.map((m) =>
-            m.conversation?.id === conversationId && m.flags?.read === false
+            m.conversation?.conversation_id === conversationId && m.flags?.read === false
               ? { ...m, flags: { ...m.flags, read: true } }
               : m,
           ),
