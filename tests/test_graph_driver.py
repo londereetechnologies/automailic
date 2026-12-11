@@ -126,6 +126,15 @@ class FakeGraphHttpClient:
                    "parentFolderId": parent, "childFolderCount": 0}
             self.child_folders.setdefault(parent, []).append(new)
             return HttpResponse(201, json_body=new)
+        if path.startswith("/me/mailFolders/") and path.count("/") == 3 and method == "GET":
+            # One folder, by id or well-known name (the fake's well-known folders use the
+            # well-known name as their id; real Graph answers with the opaque id).
+            fid = path.split("/")[-1]
+            every = [*self.folders, *(child for children in self.child_folders.values() for child in children)]
+            found = next((folder for folder in every if folder["id"] == fid), None)
+            if found is None:
+                return HttpResponse(404, json_body={"error": {"code": "ErrorItemNotFound", "message": "not found"}})
+            return HttpResponse(200, json_body=deepcopy(found))
         if path.startswith("/me/mailFolders/") and method == "PATCH":
             fid = path.split("/")[-1]
             for folder in self.folders:

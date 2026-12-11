@@ -20,7 +20,14 @@ from automailic.api.visibility import ConversationVisibility  # Domain 14 — ma
 from automailic.persistence.base import PersistenceNotFoundError  # Domain 14 — connection authority
 from automailic.api.models import ConfirmConnectionRequest, MailFlagsRequest, MailForwardRequest, MailMoveRequest, MailReplyRequest, MailSendRequest, SsoCallbackRequest
 from automailic.domain import AutomationMode, ConversationRecord, ConversationState
-from automailic.email import AuthorizationError, MessageListItem, OutboundMessage
+from automailic.email import (
+    AuthorizationError,
+    FolderExistsError,
+    MessageListItem,
+    OutboundMessage,
+    ProtectedFolderError,
+    is_system_folder_path,
+)
 from automailic.events import ConversationCreatedPayload, EmailArchivedPayload, EmailDeletedPayload, EmailFlaggedPayload, EmailForwardedPayload, EmailMovedPayload, EmailSentPayload, EventSource, EventType, create_event, generate_event_id
 from fastapi import HTTPException, Header, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
@@ -32,6 +39,25 @@ class MailMarkReadRequest(BaseModel):
     folder: str | None = Field(default=None, description="Mark every unread message in this folder read.")
     ids: list[str] = Field(default_factory=list, max_length=5000, description="Or just these provider ids.")
     read: bool = True
+
+
+class MailFolderCreateRequest(BaseModel):
+    name: str = Field(description="The new folder's name (one level: no '/').")
+    parent_id: str | None = Field(default=None, description="Create it inside this folder (a folder-tree id).")
+
+
+class MailFolderRenameRequest(BaseModel):
+    name: str = Field(description="The folder's new name; it keeps its parent.")
+
+
+def _folder_leaf(name: str) -> str:
+    """A folder name one level deep: trimmed, not empty, no path separators or controls."""
+    leaf = (name or "").strip()
+    if not leaf or len(leaf) > 128:
+        raise HTTPException(status_code=400, detail="a folder name needs 1 to 128 characters")
+    if "/" in leaf or "\\" in leaf or any(ord(char) < 32 for char in leaf):
+        raise HTTPException(status_code=400, detail="a folder name can't contain / or \\")
+    return leaf
 
 
 class MailPreviewsRequest(BaseModel):
@@ -333,6 +359,115 @@ def register(app, deps):
             "folders": folders,
             "labels": labels,
         }
+
+    # --- Folder management: create, rename, delete. Folder ids are the folder tree's (Graph
+    # folder ids, IMAP/local paths, Gmail label names). The provider's system folders
+    # (Inbox, Sent, Trash...) are refused here by name and again by each driver precisely.
+
+    async def _folder_paths(driver: Any, mailbox_id: str) -> dict[str, str]:
+        """Folder-tree id -> path ("Projects/2026") for every folder in the mailbox."""
+        if not hasattr(driver, "list_folder_tree"):
+            return {name: name for name in await driver.list_folders(mailbox_id)}
+        paths: dict[str, str] = {}
+
+        def walk(nodes: list[Any], parent: str) -> None:
+            for node in nodes:
+                path = f"{parent}/{node.name}" if parent else node.name
+                paths[node.id] = path
+                walk(list(node.children or []), path)
+
+        walk(await driver.list_folder_tree(mailbox_id), "")
+        return paths
+
+    async def _folder_driver(request: Request, resolved_tenant_id: str, mailbox_id: str) -> Any:
+        """The mailbox's driver, once the caller may change that mailbox."""
+        await visibility.require_mailbox_visible(request, resolved_tenant_id, mailbox_id)
+        deps._require_mailbox_access(request, mailbox_id)
+        return await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
+
+    def _refuse_system_folder(path: str, verb: str) -> None:
+        if is_system_folder_path(path):
+            raise HTTPException(status_code=400, detail=f"{path!r} is a system folder and can't be {verb}")
+
+    def _refuse_system_name(name: str) -> None:
+        """A new top-level folder can't take a system folder's name: it would shadow (or
+        collide with) the real one."""
+        if is_system_folder_path(name):
+            raise HTTPException(status_code=400, detail=f"{name!r} is the name of a system folder; choose another name")
+
+    async def _folder_call(call: Any) -> Any:
+        """Run a driver folder call, turning its refusals into answers the UI can show."""
+        try:
+            return await call
+        except ProtectedFolderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FolderExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def _folders_changed(request: Request, tenant_id: str, mailbox_id: str, gone: str | None, *changed: str) -> None:
+        """Tell the mail index and watching clients: ``gone`` no longer exists (renamed or
+        deleted), and ``changed`` folders did."""
+        index = getattr(deps.get_runtime(request), "mail_catalog_service", None)
+        if index is None:
+            return
+        if gone:
+            index.forget_folder(tenant_id, mailbox_id, gone)
+        index.note_changed(tenant_id, mailbox_id, [name for name in (gone, *changed) if name])
+
+    @app.post("/api/mail/{mailbox_id}/folders")
+    async def create_mail_folder(
+        mailbox_id: str,
+        payload: MailFolderCreateRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        driver = await _folder_driver(request, resolved_tenant_id, mailbox_id)
+        leaf = _folder_leaf(payload.name)
+        parent_id = payload.parent_id or None
+        if parent_id is None:
+            _refuse_system_name(leaf)
+        folder_id = await _folder_call(driver.create_folder(mailbox_id, leaf, parent_id))
+        _folders_changed(request, resolved_tenant_id, mailbox_id, None, str(folder_id))
+        return {"mailbox_id": mailbox_id, "folder_id": folder_id, "name": leaf, "parent_id": parent_id}
+
+    @app.patch("/api/mail/{mailbox_id}/folders/{folder_id:path}")
+    async def rename_mail_folder(
+        mailbox_id: str,
+        folder_id: str,
+        payload: MailFolderRenameRequest,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        driver = await _folder_driver(request, resolved_tenant_id, mailbox_id)
+        leaf = _folder_leaf(payload.name)
+        path = (await _folder_paths(driver, mailbox_id)).get(folder_id, folder_id)
+        _refuse_system_folder(path, "renamed")
+        if "/" not in path:
+            _refuse_system_name(leaf)
+        new_id = await _folder_call(driver.rename_folder(mailbox_id, folder_id, leaf))
+        new_id = str(new_id or folder_id)
+        _folders_changed(request, resolved_tenant_id, mailbox_id, folder_id if new_id != folder_id else None, new_id)
+        return {"mailbox_id": mailbox_id, "folder_id": new_id, "previous_folder_id": folder_id, "name": leaf}
+
+    @app.delete("/api/mail/{mailbox_id}/folders/{folder_id:path}")
+    async def delete_mail_folder(
+        mailbox_id: str,
+        folder_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """Delete a folder and its subfolders. What happens to the mail inside is the
+        provider's: IMAP servers delete it for good, Outlook moves the folder to Deleted
+        Items, Gmail only removes the label, the local sandbox moves it to Deleted."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        driver = await _folder_driver(request, resolved_tenant_id, mailbox_id)
+        path = (await _folder_paths(driver, mailbox_id)).get(folder_id, folder_id)
+        _refuse_system_folder(path, "deleted")
+        await _folder_call(driver.delete_folder(mailbox_id, folder_id))
+        _folders_changed(request, resolved_tenant_id, mailbox_id, folder_id)
+        return {"mailbox_id": mailbox_id, "folder_id": folder_id, "deleted": True}
 
     @app.post("/api/mail/{mailbox_id}/send")
     async def send_mail(

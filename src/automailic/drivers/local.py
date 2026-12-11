@@ -85,12 +85,14 @@ from automailic.email import (
     EmailModel,
     EmailNotFoundError,
     EmailWatchEvent,
+    FolderExistsError,
     FolderNode,
     MailboxDescriptor,
     MailPollResult,
     MessageListItem,
     OutboundAttachment,
     OutboundMessage,
+    ProtectedFolderError,
     ProviderError,
     RawMessage,
 )
@@ -1394,10 +1396,10 @@ class LocalMailDriver(AsyncEmailDriver):
         def operation(index: dict[str, Any]) -> str:
             parent = self._mailbox.resolve_folder(index, parent_id) if parent_id else None
             full = f"{parent}/{leaf}" if parent else leaf
-            if any(existing.lower() == full.lower() for existing in index["folders"]) or (
-                parent is None and full.lower() in _FOLDER_ALIASES
-            ):
-                raise EmailDriverError(f"folder {full!r} already exists")
+            if parent is None and full.lower() in _FOLDER_ALIASES:
+                raise ProtectedFolderError(f"{full!r} is the name of a system folder")
+            if any(existing.lower() == full.lower() for existing in index["folders"]):
+                raise FolderExistsError(f"folder {full!r} already exists")
             index["folders"].append(full)
             return full
 
@@ -1411,7 +1413,7 @@ class LocalMailDriver(AsyncEmailDriver):
         def operation(index: dict[str, Any]) -> None:
             target = self._mailbox.resolve_folder(index, folder_id)
             if target in SYSTEM_FOLDERS:
-                raise EmailDriverError(f"{target!r} is a system folder and cannot be deleted")
+                raise ProtectedFolderError(f"{target!r} is a system folder and cannot be deleted")
             doomed = {name for name in index["folders"] if name == target or name.startswith(f"{target}/")}
             index["folders"] = [name for name in index["folders"] if name not in doomed]
             for row in index["messages"].values():
@@ -1422,23 +1424,25 @@ class LocalMailDriver(AsyncEmailDriver):
         await self._ensure_store()
         await self._mailbox.amutate(operation)
 
-    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
-        """Rename a user folder in place (``new_name`` is the new leaf name)."""
+    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str:
+        """Rename a user folder in place (``new_name`` is the new leaf name); returns its new
+        path, which is also its id."""
         self._ensure_mailbox(mailbox_id)
         leaf = _validate_folder_leaf(new_name)
 
-        def operation(index: dict[str, Any]) -> None:
+        def operation(index: dict[str, Any]) -> str:
             target = self._mailbox.resolve_folder(index, folder_id)
             if target in SYSTEM_FOLDERS:
-                raise EmailDriverError(f"{target!r} is a system folder and cannot be renamed")
+                raise ProtectedFolderError(f"{target!r} is a system folder and cannot be renamed")
             parent = target.rsplit("/", 1)[0] if "/" in target else None
             renamed = f"{parent}/{leaf}" if parent else leaf
             if renamed == target:
-                return
-            if any(name.lower() == renamed.lower() for name in index["folders"]) or (
-                parent is None and renamed.lower() in _FOLDER_ALIASES
-            ):
-                raise EmailDriverError(f"folder {renamed!r} already exists")
+                return target
+            if parent is None and renamed.lower() in _FOLDER_ALIASES:
+                raise ProtectedFolderError(f"{renamed!r} is the name of a system folder")
+            # A case-only change ("receipts" -> "Receipts") is the same folder, not a clash.
+            if any(name.lower() == renamed.lower() and name != target for name in index["folders"]):
+                raise FolderExistsError(f"folder {renamed!r} already exists")
 
             def rename(name: str) -> str:
                 if name == target:
@@ -1450,9 +1454,10 @@ class LocalMailDriver(AsyncEmailDriver):
             index["folders"] = [rename(name) for name in index["folders"]]
             for row in index["messages"].values():
                 row["folder"] = rename(row["folder"])
+            return renamed
 
         await self._ensure_store()
-        await self._mailbox.amutate(operation)
+        return await self._mailbox.amutate(operation)
 
     async def search_contacts(self, mailbox_id: str, query: str, *, limit: int = 10) -> list[dict[str, str]]:
         # No provider address book (capabilities.contacts is False): the contacts service

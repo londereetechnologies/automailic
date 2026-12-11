@@ -21,6 +21,7 @@ import { ThreadPeek } from "@/features/mail/ThreadPeek";
 import { ThreadPreviewRow } from "@/features/mail/ThreadPreviewRow";
 import { groupThreads, type MailThread } from "@/features/mail/threads";
 import { MailSyncButton } from "@/features/mail/MailSyncButton";
+import { flattenFolders, folderSubtreeIds } from "@/features/mail/folderActions";
 import {
   FolderViewControls,
   LoadMoreSentinel,
@@ -759,6 +760,137 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
       if (folderView.hide.includes("read")) void loadFolderList(mailboxId, folder.id, folderView);
     } catch (err) {
       pushToast(err instanceof Error && err.message ? `Couldn't mark them read: ${err.message}` : "Couldn't mark them read.");
+    }
+  }
+
+  // Mail dragged from the list onto a sidebar folder: move those messages there. The rows
+  // leave the list at once; any the server couldn't move come back, with a toast.
+  async function moveMessagesToFolder(target: FolderNode, ids: string[]) {
+    const mailboxId = currentMailboxId;
+    const source = currentFolder;
+    if (!mailboxId || !source || target.id === source.id) return;
+    const wanted = new Set(ids);
+    const moving = messages.filter((m) => wanted.has(m.provider_message_id));
+    if (!moving.length) return;
+    const request = listRequestRef.current;
+    const movingIds = new Set(moving.map((m) => m.provider_message_id));
+    setMessages((prev) => prev.filter((m) => !movingIds.has(m.provider_message_id)));
+    setMessagesTotal((total) => (total == null ? total : Math.max(0, total - moving.length)));
+
+    const results = await Promise.allSettled(
+      moving.map((m) =>
+        apiRequest(
+          `/api/mail/${encodeURIComponent(mailboxId)}/messages/${encodeURIComponent(m.provider_message_id)}/move`,
+          { method: "POST", tenantId, body: { folder: target.id } },
+        ),
+      ),
+    );
+    const failed = moving.filter((_, i) => results[i].status === "rejected");
+    const moved = moving.length - failed.length;
+
+    // The destination's cached list is stale now (the source's follows `messages`).
+    for (const key of [...folderListCache.keys()]) {
+      const [cachedMailbox, cachedFolder] = key.split("\u0000");
+      if (cachedMailbox === mailboxId && cachedFolder === target.id) folderListCache.delete(key);
+    }
+    if (moved) void loadFolders(mailboxId);
+
+    if (failed.length) {
+      // Put the rows back only if the user is still on the folder they came from.
+      if (request === listRequestRef.current) {
+        setMessages((prev) => {
+          const present = new Set(prev.map((m) => m.provider_message_id));
+          const restored = [...prev, ...failed.filter((m) => !present.has(m.provider_message_id))];
+          // The list is newest-first; keep it that way.
+          return restored.sort(
+            (a, b) =>
+              Date.parse(b.received_at || b.date || b.created_at || "") -
+              Date.parse(a.received_at || a.date || a.created_at || ""),
+          );
+        });
+        setMessagesTotal((total) => (total == null ? total : total + failed.length));
+      }
+      const reason = results.find((r): r is PromiseRejectedResult => r.status === "rejected")?.reason;
+      const detail = reason instanceof Error && reason.message ? `: ${reason.message}` : ".";
+      pushToast(
+        moved
+          ? `Moved ${moved} of ${moving.length} messages to ${target.name}; the rest couldn't be moved${detail}`
+          : `Couldn't move to ${target.name}${detail}`,
+      );
+      return;
+    }
+    pushToast(
+      moved === 1 ? `Moved to ${target.name}.` : `Moved ${moved} messages to ${target.name}.`,
+      "info",
+    );
+  }
+
+  // --- Folder management (sidebar): create, rename, delete. Each throws the server's refusal
+  // so the sidebar can show it in place; the tree reloads after a change.
+  function forgetCachedFolderLists(mailboxId: string, folderIds: Iterable<string>) {
+    const gone = new Set(folderIds);
+    for (const key of [...folderListCache.keys()]) {
+      const [cachedMailbox, cachedFolder] = key.split("\u0000");
+      if (cachedMailbox === mailboxId && gone.has(cachedFolder)) folderListCache.delete(key);
+    }
+  }
+
+  async function createFolder(name: string, parent: FolderNode | null) {
+    const mailboxId = currentMailboxId;
+    if (!mailboxId) return;
+    await apiRequest(`/api/mail/${encodeURIComponent(mailboxId)}/folders`, {
+      method: "POST",
+      tenantId,
+      body: { name, parent_id: parent?.id ?? null },
+    });
+    await loadFolders(mailboxId);
+    pushToast(parent ? `Created ${name} in ${parent.name}.` : `Created ${name}.`, "info");
+  }
+
+  async function renameFolder(node: FolderNode, name: string) {
+    const mailboxId = currentMailboxId;
+    if (!mailboxId) return;
+    const result = await apiRequest<{ folder_id: string }>(
+      `/api/mail/${encodeURIComponent(mailboxId)}/folders/${encodeURIComponent(node.id)}`,
+      { method: "PATCH", tenantId, body: { name } },
+    );
+    const affected = folderSubtreeIds(node);
+    forgetCachedFolderLists(mailboxId, affected);
+    const tree = await loadFolders(mailboxId);
+    pushToast(`Renamed ${node.name} to ${name}.`, "info");
+    // The open folder was this one or inside it: follow it to its new name (IMAP, Gmail and
+    // the sandbox address folders by path, so the id changes with the name; Outlook's not).
+    const open = currentFolder;
+    if (!open || !affected.includes(open.id)) return;
+    const movedId = result.folder_id === node.id ? open.id : result.folder_id + open.id.slice(node.id.length);
+    const target = flattenFolders(tree).find((n) => n.id === movedId);
+    if (!target) return void openFallbackFolder(mailboxId, tree);
+    if (target.id === open.id) setCurrentFolder({ id: target.id, name: target.name });
+    else void selectFolder(target, mailboxId);
+  }
+
+  async function deleteFolder(node: FolderNode) {
+    const mailboxId = currentMailboxId;
+    if (!mailboxId) return;
+    await apiRequest(`/api/mail/${encodeURIComponent(mailboxId)}/folders/${encodeURIComponent(node.id)}`, {
+      method: "DELETE",
+      tenantId,
+    });
+    const affected = folderSubtreeIds(node);
+    forgetCachedFolderLists(mailboxId, affected);
+    const tree = await loadFolders(mailboxId);
+    pushToast(`Deleted ${node.name}.`, "info");
+    // The open folder is gone: show the Inbox instead.
+    if (currentFolder && affected.includes(currentFolder.id)) openFallbackFolder(mailboxId, tree);
+  }
+
+  function openFallbackFolder(mailboxId: string, tree: FolderNode[]) {
+    const flat = flattenFolders(tree);
+    const inbox = flat.find((n) => n.name.toLowerCase() === "inbox") ?? flat[0];
+    if (inbox) void selectFolder(inbox, mailboxId);
+    else {
+      setCurrentFolder(null);
+      setMessages([]);
     }
   }
 
@@ -1656,6 +1788,11 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
           setSidebarOpen(false);
           void selectFolder(node);
         }}
+        onDropMessages={(node, ids) => void moveMessagesToFolder(node, ids)}
+        mailProvider={activeMailbox?.provider ?? null}
+        onCreateFolder={createFolder}
+        onRenameFolder={renameFolder}
+        onDeleteFolder={deleteFolder}
       />
 
       {/* Main pane */}
@@ -1995,6 +2132,8 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
                       // During a close transition, the row matching the thread being closed
                       // carries the shared morph name so the header morphs back into it (G4).
                       morph={thread.key === morphThreadKey}
+                      // Drag onto a sidebar folder to move the thread (desktop; touch has no HTML5 drag).
+                      draggable={!isMobile}
                       // Stash the list scroll offset before the thread takes over, so
                       // collapsing back restores the user's place (see useLayoutEffect).
                       onClick={() => {
