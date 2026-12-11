@@ -143,14 +143,28 @@ customers.
 | Web browser | Entra/Google sign-in at the cell | 12 h session cookie (as today) |
 | Phone (PWA) | The same sign-in, inside the installed app. iOS keeps a separate cookie jar for installed apps, so this is a second sign-in. | A **device session**: long-lived, renewed on use |
 | Desktop app | Sign-in in the system browser, then the app gets a device session (desktop session's flow) | Device session in the OS keychain |
-| CLI / Claude Code | `automailic login <email or URL>`: device-code pairing approved in the browser (CLI session's flow) | A bridge app token with scopes, as the bridge has today |
+| CLI / Claude Code | `automailic login <url>`: device-code pairing (RFC 8628) per cell. The CLI shows a code, and the user types it at `<cell>/device` while signed in. (CLI session; being built.) | A bridge app token with scopes, minted with spawn disabled |
 | Outlook / Gmail add-ins | The existing plugin session handshake | Plugin session |
 
-**To build:** device sessions. These are records with name, platform, created and last-seen time,
-renewed on use (30 days idle, 90 days at most, then sign in again). Settings gets a device list
-with a revoke button for each. Bridge tokens appear in the same list, so one screen answers
-"what can reach my mail". This lands in `auth.py`, which the containerized session has touched,
-so we coordinate before editing.
+**Device pairing (CLI session).**
+- `POST /api/auth/device/start` returns a `user_code` and `verification_uri` (`<cell>/device`).
+- `POST /api/auth/device/token` is polled and returns the standard RFC 8628 errors until the user
+  approves the code.
+- Pending requests live in the cell's own config store, so the control plane never takes part.
+- To support "log in with your email", `automailic login <email>` asks the control plane's
+  `/where` for the cell URL first, then runs the same flow.
+
+**To build: device sessions** for the phone and the desktop app. These are records with name,
+platform, created and last-seen time, renewed on use (30 days idle, 90 days at most, then sign in
+again). This lands in `auth.py`, which the containerized session has touched, so we coordinate
+before editing.
+
+**One device list.** Settings shows device sessions next to bridge apps, so one screen answers
+"what can reach my mail":
+- Bridge apps are listed by `GET /api/bridge/apps`, which returns `name`, `client_kind`,
+  `last_seen_at`, `token_hint` and `status`. They are revoked with
+  `POST /api/bridge/apps/{id}/revoke`, which kills the token at once.
+- Both routes need the cookie session. An app token can't list or revoke tokens.
 
 ### 4.5 Notifications
 
@@ -203,7 +217,7 @@ One image serves every cell. One pipeline:
 |---|---|---|
 | Web + phone (PWA) | Served by the cell | With the cell; nothing to install |
 | Desktop | Tauri app, signed and notarized (Apple Developer ID; Windows code signing) | Tauri updater from the control plane's signed feed. It's a shell around the cell's UI, so most changes arrive with the server. |
-| CLI / Claude Code | `pipx install automailic` for `automailic login` and `mcp-serve`; the Claude Code plugin from our marketplace, with the cell URL as a plugin option. A slim client-only package (no server dependencies) is worth splitting out. | pipx / plugin marketplace |
+| CLI / Claude Code | `pipx install automailic` for `automailic login` and `mcp-serve`; the Claude Code plugin from our marketplace, with the cell URL as a plugin option. A slim client-only package is worth splitting out: `bridge/client.py` needs only httpx, so it can wrap the client, the `remote` commands and `mcp-serve` (unassigned). | pipx / plugin marketplace |
 | Outlook add-in | Manifest pointing at the cell URL; admin-deployed (`docs/outlook-add-in-deployment.md`) | With the cell |
 | Gmail extension | Chrome Web Store (G9 still open) | Store |
 | Native phone apps | Capacitor wrapper, only if the PWA falls short (iOS push reliability, store presence) | App stores |
