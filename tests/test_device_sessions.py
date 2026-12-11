@@ -17,6 +17,7 @@ from automailic import devices as devices_module
 from automailic.api import ApiSettings, create_app
 from automailic.auth import AppAuthError, VerifiedIdentity
 from automailic.domain import utc_now
+from automailic.persistence import ensure_async_persistence
 
 from tests.support_bridge import bearer, register_app, seed_bridge_runtime
 from tests.support_setup_runtime import seed_setup_runtime
@@ -413,3 +414,25 @@ def test_the_confirm_page_does_not_spend_or_outlive_the_code(tmp_path, monkeypat
         clock.advance(timedelta(seconds=61))
         assert browser.get(f"/auth/device-exchange?code={code}").status_code == 400
         assert browser.post("/auth/device-exchange", data={"code": code}, follow_redirects=False).status_code == 400
+
+
+def test_is_live_follows_revoke_and_expiry(tmp_path, monkeypatch) -> None:
+    import asyncio
+
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    clock = _Clock(monkeypatch)
+    app = _app(runtime)
+    with TestClient(app) as phone, TestClient(app) as laptop:
+        idle = _sign_in(phone, remember_device=True, device_platform="pwa")["session"]["device_id"]
+        revoked = _sign_in(laptop, remember_device=True, device_platform="browser")["session"]["device_id"]
+        persistence = ensure_async_persistence(runtime.persistence)
+        devices = devices_module.DeviceService(persistence, auth_module.AppSessionService(persistence))
+        live = lambda device_id: asyncio.run(devices.is_live("tenant_a", device_id))  # noqa: E731
+        assert live(idle) and live(revoked)
+        assert not live("no-such-device")
+
+        laptop.post(f"/api/auth/devices/{revoked}/revoke", headers=_csrf(laptop))
+        assert not live(revoked)
+
+        clock.advance(timedelta(days=31))  # never revoked, just left idle
+        assert not live(idle)

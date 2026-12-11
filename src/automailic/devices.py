@@ -202,6 +202,16 @@ class DeviceService:
             last_seen = seen if last_seen is None or seen > last_seen else last_seen
         return live, last_seen
 
+    async def is_live(self, tenant_id: str, device_id: str) -> bool:
+        """Whether the device can still reach anything: it exists, isn't revoked and has at
+        least one unexpired session. A device whose sessions all lapsed (30 days idle or the
+        90-day cap) is never revoked, so callers that act on its behalf (push) check this."""
+        record = await self._load(tenant_id, device_id)
+        if record is None or record.revoked:
+            return False
+        live, _ = await self._live_sessions(record)
+        return bool(live)
+
     async def rename(self, tenant_id: str, user_id: str, device_id: str, name: str) -> DeviceRecord:
         record = await self.get_owned(tenant_id, user_id, device_id)
         record.name = clean_device_name(name, record.platform)
