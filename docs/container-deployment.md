@@ -1,0 +1,150 @@
+# Container & cloud deployment (Docker, Azure)
+
+**Status:** Live · **Companion to:** [deployment-runbook.md](deployment-runbook.md) (the hardening
+checklist) · **Verified:** 2026-12-10 on Docker Desktop 28.0.4 (in-app TLS and proxy-TLS shapes).
+
+One container = one workspace (one client). All state lives on the `/data` volume; everything
+else about a deployment comes from `AUTOMAILIC_*` environment variables, read on every start and
+never written back.
+
+---
+
+## 1. Run it on a Docker host
+
+```bash
+cp docker/automailic.env.example .env      # fill it in (gitignored)
+docker compose up -d --build
+docker compose logs -f
+```
+
+The default compose file publishes the port on the host's loopback only
+(`127.0.0.1:3000`); set `AUTOMAILIC_PUBLISH` to change that, or put a reverse proxy in front (§3).
+
+What the image does for you:
+
+| Control | How |
+|---|---|
+| No interactive setup | `serve --init-if-missing` creates the workspace config on first start |
+| Sign-in always required | It binds `0.0.0.0`, so every `/api/*` call needs a session; spoofed `X-Actor-Roles` / `X-Tenant-Id` headers are ignored |
+| Unprivileged | Runs as uid 10001; code is root-owned; compose adds `read_only`, `cap_drop: [ALL]`, `no-new-privileges` |
+| Owner-only files | The entrypoint sets `umask 077`: databases (which hold mail content) and any key file are `0600` |
+| Health | Docker `HEALTHCHECK` on `/health`; `/ready` reports persistence + agent runtime |
+| Clean shutdown | SIGTERM goes straight to uvicorn (≈1 s) |
+
+### Settings
+
+| Variable | Purpose |
+|---|---|
+| `AUTOMAILIC_MASTER_KEY` | Encryption root (base64, 32 bytes: `openssl rand -base64 32`). **Set it**, and keep it off the data volume. Without it a `0600` key file is minted on the volume, so a stolen volume carries its own key. |
+| `AUTOMAILIC_ENTRA_CLIENT_ID` / `AUTOMAILIC_ENTRA_TENANT_ID` | The Entra app you sign in with (§2). The tenant must be your directory ID, not `common`. |
+| `AUTOMAILIC_OWNER_EMAIL` | The operator account; must equal the Entra account's email/UPN. |
+| `AUTOMAILIC_TLS_TERMINATED_BY_PROXY` | `1` when a proxy/ingress terminates TLS (§3). |
+| `AUTOMAILIC_FORWARDED_ALLOW_IPS` | The proxy's address(es) or CIDR, so `X-Forwarded-*` and real client IPs are honoured. Never `*`. |
+| `AUTOMAILIC_SSL_CERTFILE` / `AUTOMAILIC_SSL_KEYFILE` | A real certificate for in-app TLS (mount it). Default is self-signed. |
+| `AUTOMAILIC_AGENT_BASE_URL`, `AUTOMAILIC_AGENT_MODEL`, `AUTOMAILIC_LLM_API_KEY` | Model provider (optional; can be set in the UI). The env key is never stored. |
+| `AUTOMAILIC_MAIL_WATCH_NOTIFICATION_URL` | Public HTTPS URL for Microsoft Graph push (`docs/mail-push.md`); unset = polling. |
+| `AUTOMAILIC_HOST`, `AUTOMAILIC_PORT` | Listen address (image default `0.0.0.0:3000`). |
+
+Precedence: `serve` flag > environment > `/data/config.json`.
+
+## 2. First sign-in (the Entra app)
+
+A fresh server has no mailbox yet, so it can't borrow a mailbox's app registration to sign you
+in. Register one app for operator sign-in:
+
+1. Entra admin center → App registrations → New registration → **Accounts in this
+   organizational directory only** (single tenant).
+2. Authentication → Add a platform → **Single-page application** → redirect URI = the exact URL
+   you open, e.g. `https://automailic.example.com/ui` (or `https://localhost:3000/ui`).
+3. API permissions: `User.Read` (delegated) is all sign-in needs.
+4. Put the Application (client) ID and Directory (tenant) ID in `AUTOMAILIC_ENTRA_*`, and your
+   account's email in `AUTOMAILIC_OWNER_EMAIL`.
+
+**Sign-in is pinned to that app + directory** (`auth.check_microsoft_issuer`). A Graph token is
+accepted only if its `tid` is a trusted directory and its `appid` a trusted app. Mailbox app
+registrations configured later are trusted the same way, but only when they name a directory
+ID. This blocks the "nOAuth" attack, where an admin of any other Entra tenant sets a user's
+`mail` to your address and signs in as you. It also blocks a Graph token issued to an unrelated
+app from being replayed here.
+
+## 3. TLS shapes
+
+**A. In-app TLS (default).** The container serves HTTPS on 3000 itself, with a self-signed
+certificate unless you mount a real one. Use this on a plain Docker host or VM.
+
+**B. Proxy / ingress terminates TLS.** Set `AUTOMAILIC_TLS_TERMINATED_BY_PROXY=1` and
+`AUTOMAILIC_FORWARDED_ALLOW_IPS=<proxy address or subnet>`. The container then serves plain HTTP,
+and **always** enforces sessions + rate limits and marks cookies `Secure`, *whatever the bind
+address*. That includes `127.0.0.1` behind nginx, which used to fall back to the trusted-localhost
+posture. Required on Azure Container Apps / App Service, whose ingress forwards plain HTTP.
+
+## 4. Moving an existing workspace into a container
+
+1. Stop the local server. Copy the whole workspace directory (default `~/.automailic`: `data/`
+   and `config.json`) into the volume. Everything moves as one unit, because the mail-watch
+   cursors (`mail_watch_state`) live in the same database; without them the watcher starts
+   fresh, and mail that arrived during the cutover is backfilled without automation.
+2. Rewrite the paths in `config.json` to `/data/...` (they are absolute), or delete
+   `config.json` and let `--init-if-missing` recreate it. Settings like the model come back from
+   the database.
+3. **Carry the encryption root.** A file-key workspace keeps its root in
+   `data/automailic.db.key`, in the same base64 format as `AUTOMAILIC_MASTER_KEY`. Put that value
+   in your secret store as `AUTOMAILIC_MASTER_KEY`, start the container, confirm `/ready` shows
+   `agent_runtime: ok`, **then delete the key file from the volume**. A keychain-backed workspace
+   (`AUTOMAILIC_KEY_PROVIDER=keychain`) must export the root from the keychain first.
+4. A wrong or missing root **fails closed**: the server refuses to start (`InvalidTag` from
+   `security/vault.py`) rather than overwrite or drop secrets. Two known rough edges (follow-ups):
+   the message doesn't say "wrong master key"; and with *no* key set, a new useless key file is
+   minted on the volume before the failure (delete it).
+
+## 5. Azure assessment
+
+**Verdict:** the container is cloud-ready on security: authenticated front door, pinned
+sign-in, encryption root injectable from Key Vault, owner-only data, non-root, no secret
+leakage to subprocesses. **Storage and replica constraints decide which Azure service fits.**
+
+### Constraints that come from the app
+
+| Constraint | Why | Consequence |
+|---|---|---|
+| **Exactly one running instance** per workspace | SQLite, an in-process mail-watch poll lock, in-process schedulers | No autoscale; no rolling deploy that briefly runs two instances on one volume |
+| **SQLite (WAL) on a local block disk** | WAL relies on shared memory/locking that network filesystems (SMB/NFS) don't provide reliably | Avoid Azure Files for `/data` |
+| Postgres isn't selectable yet | `PostgresAsyncPersistenceDriver` + at-rest encryption exist, but `serve` always builds SQLite (`cli.ensure_local_runtime`) | Managed Postgres needs a small wiring change first |
+| Public HTTPS URL for Graph push | Optional; polling works without | Set `AUTOMAILIC_MAIL_WATCH_NOTIFICATION_URL` once you have a hostname |
+
+### Recommended targets
+
+| Option | Fit | Notes |
+|---|---|---|
+| **Azure VM + Docker (this compose file)** | ✅ Best today | Managed disk for `/data`, in-app TLS with a real cert (or Caddy in front, proxy mode). Identical to the local Docker setup that was verified. |
+| **AKS, 1 replica, Azure Disk PVC** | ✅ | `strategy: Recreate` (never two pods on the disk), `ReadWriteOnce` volume, Key Vault CSI driver for `AUTOMAILIC_MASTER_KEY`. Ingress in proxy mode. |
+| **Azure Container Apps** | ⚠️ Not until Postgres is wired | Ingress handles TLS (use proxy mode, `min=max=1` replica), Key Vault secret refs + managed identity are a good fit. But persistent volumes are Azure Files (network FS → SQLite risk), and a revision change briefly overlaps two replicas. |
+| **App Service for Containers** | ⚠️ Same as ACA | Persistent `/home` is network storage. |
+
+### Secrets on Azure
+
+- `AUTOMAILIC_MASTER_KEY`, `AUTOMAILIC_LLM_API_KEY` and the Entra IDs go in **Key Vault**,
+  referenced by the platform through a **managed identity**. They never go in an image,
+  compose file or repo.
+- Keep key loading behind `KeyProvider` (`security/keyprovider.py`). A future provider (e.g.
+  Key Vault Secure Key Release on confidential containers) can replace the env-injected root
+  without touching the rest.
+- Subprocesses can't reach the managed identity: spawned Claude Code bridge workers get an
+  environment without `AUTOMAILIC_MASTER_KEY`, `AUTOMAILIC_*` keys, `IDENTITY_ENDPOINT`/`IDENTITY_HEADER`,
+  `MSI_*` or `AZURE_CLIENT_*` (`bridge/spawn.py`). MCP stdio servers get a minimal environment
+  (`mcp_sandbox.safe_env`). Outbound fetches driven by mail content block loopback and
+  link-local addresses, which covers the instance metadata endpoint (`net_guard.py`).
+
+### Before go-live on Azure (still open)
+
+- [ ] Choose VM or AKS (or wire Postgres first for ACA). Restrict inbound to 443 and the proxy.
+- [ ] Image from a private registry (ACR), referenced **by digest**. Python dependencies are
+      ranges in `pyproject.toml` with no lock file, so two builds can differ; add a lock or
+      constraints file for reproducible images.
+- [ ] Backups: snapshot the managed disk, and/or the app's encrypted backup. Rehearse a restore
+      with the key from Key Vault.
+- [ ] Ship container logs + `GET /api/audit` to Log Analytics.
+- [ ] Run the live-credential checks in [deployment-runbook.md §8](deployment-runbook.md) against
+      real Graph/Gmail.
+- [ ] Google sign-in (`/api/auth/oauth/google`, plugin sessions) is not pinned to a Google client
+      ID yet. Leave it unused on an internet-facing instance until it is.

@@ -254,12 +254,36 @@ _WORKER_ENV_SESSION_NAMES = frozenset(
 )
 
 
+# The server's own secrets never reach a worker: the encryption root, env-injected upstream
+# keys, and a cloud host's managed-identity / service-principal credentials (Azure Container
+# Apps / App Service expose IDENTITY_ENDPOINT + IDENTITY_HEADER; a worker holding them could
+# mint tokens for every resource the server's identity can reach, e.g. its Key Vault).
+_WORKER_ENV_SECRET_NAMES = frozenset(
+    {
+        "AUTOMAILIC_TOKEN",
+        "AUTOMAILIC_MASTER_KEY",
+        "AUTOMAILIC_LLM_API_KEY",
+        "AUTOMAILIC_EMBEDDING_API_KEY",
+        "IDENTITY_ENDPOINT",
+        "IDENTITY_HEADER",
+        "IDENTITY_SERVER_THUMBPRINT",
+        "MSI_ENDPOINT",
+        "MSI_SECRET",
+        "AZURE_CLIENT_SECRET",
+        "AZURE_CLIENT_CERTIFICATE_PATH",
+        "AZURE_CLIENT_CERTIFICATE_PASSWORD",
+        "AZURE_FEDERATED_TOKEN_FILE",
+    }
+)
+_WORKER_ENV_SECRET_PREFIXES = ("CLAUDE_PLUGIN_OPTION_", "AUTOMAILIC_SECRET__")
+
+
 def worker_environment(parent: Mapping[str, str]) -> dict[str, str]:
-    """The environment a spawned ``claude -p`` worker starts with (see the comment above)."""
+    """The environment a spawned ``claude -p`` worker starts with (see the comments above)."""
     inside_session = bool(parent.get("CLAUDECODE"))
     env: dict[str, str] = {}
     for key, value in parent.items():
-        if key == "AUTOMAILIC_TOKEN" or key.startswith("CLAUDE_PLUGIN_OPTION_"):
+        if key in _WORKER_ENV_SECRET_NAMES or key.startswith(_WORKER_ENV_SECRET_PREFIXES):
             continue
         if (
             inside_session

@@ -1,0 +1,45 @@
+#cloud-config
+# First-boot setup for the Automailic VM. main.bicep fills the __…_B64__ placeholders with the
+# base64 of the files beside this one. This file holds no settings and no secrets: start.sh
+# reads those from the VM's tags and Key Vault on every start.
+
+package_update: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - jq
+  - curl
+
+write_files:
+  - path: /usr/local/lib/automailic/prepare-disk.sh
+    permissions: "0700"
+    encoding: b64
+    content: __PREPARE_DISK_B64__
+  - path: /usr/local/lib/automailic/install-cosign.sh
+    permissions: "0700"
+    encoding: b64
+    content: __INSTALL_COSIGN_B64__
+  - path: /usr/local/lib/automailic/start.sh
+    permissions: "0700"
+    encoding: b64
+    content: __START_B64__
+  - path: /etc/automailic/compose.yaml
+    permissions: "0644"
+    encoding: b64
+    content: __COMPOSE_B64__
+  - path: /etc/systemd/system/automailic.service
+    permissions: "0644"
+    encoding: b64
+    content: __SERVICE_B64__
+  # Docker's own logs stay local and bounded.
+  - path: /etc/docker/daemon.json
+    permissions: "0644"
+    content: |
+      {"log-driver": "local", "log-opts": {"max-size": "20m", "max-file": "5"}}
+
+runcmd:
+  - [/usr/local/lib/automailic/prepare-disk.sh]
+  - [/usr/local/lib/automailic/install-cosign.sh]
+  - [systemctl, restart, docker]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, automailic.service]
