@@ -1,6 +1,6 @@
 # Run Automailic in your own Azure subscription
 
-**Status:** Draft, not yet run end to end against a live subscription (see §10) · **Companion
+**Status:** Draft: passes Azure's what-if preflight, not yet deployed end to end (see §10) · **Companion
 to:** [container-deployment.md](container-deployment.md) (the container contract) and
 [deployment-runbook.md](deployment-runbook.md) (the hardening checklist)
 
@@ -294,8 +294,10 @@ Files: [`deploy/azure/main.bicep`](../deploy/azure/main.bicep), [`deploy/azure/v
 
 ## 10. Known limits
 
-- **Not yet run against a live subscription.** The template and scripts are linted, but a first
-  real deployment may surface fixes. Please report anything that breaks.
+- **Not yet deployed end to end.** The template builds and lints cleanly (Bicep 0.49.2), the
+  scripts pass shellcheck, and Azure's `what-if` preflight accepted the template (every resource
+  would be created; nothing was). A first real deployment (first boot, certificate, sign-in) may
+  still surface fixes. Please report anything that breaks.
 - **The encryption root is visible to root on the VM.** Docker stores a container's environment
   in its configuration on the OS disk (root-only, platform-encrypted). Reading the key from a
   file (`AUTOMAILIC_MASTER_KEY_FILE`) instead is a planned improvement.
