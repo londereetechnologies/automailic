@@ -177,7 +177,7 @@ Rules that keep it portable:
     to other cells, the control plane, or `169.254.0.0/16`;
   - a workload identity that can read only its own secret, `cell-<slug>-master-key`, through
     `cell-secrets`.
-- **Config:** `AUTOMAILIC_TLS_TERMINATED_BY_PROXY=1`, `AUTOMAILIC_FORWARDED_ALLOW_IPS=<ingress
+- **Config:** `AUTOMAILIC_LOG_EXPORT=scrubbed`, `AUTOMAILIC_TLS_TERMINATED_BY_PROXY=1`, `AUTOMAILIC_FORWARDED_ALLOW_IPS=<ingress
   CIDR>`, Entra client ID plus the customer's directory ID, `AUTOMAILIC_OWNER_EMAIL`,
   `AUTOMAILIC_MAIL_WATCH_NOTIFICATION_URL=https://<slug>.<cell-domain>/…`. The model key comes
   from the customer (set in the UI, stored in the vault) or from a platform key in `cell-secrets`
@@ -357,6 +357,16 @@ One image serves every cell. One pipeline:
   built by the Confidential cells session) emits only status codes, timings, queue depth,
   watcher lag and error *types*. No subjects, addresses, bodies or prompts. There is one
   exporter, not a second one at the collector.
+  - Every hosted cell sets `AUTOMAILIC_LOG_EXPORT=scrubbed`. Output is JSON lines on stderr:
+    - an `event` template with its arguments dropped;
+    - only allowlisted `fields`;
+    - for exceptions, the type and file:function:line frames, never the message.
+  - Metrics pass through `scrub_metrics` with an allowlist of names and labels.
+  - The launcher must hand uvicorn the scrubbed log config. Otherwise access lines print full
+    URLs and query strings. That's a `cli.py` change for the containerized session, and it's
+    required before phase 1.
+  - **Rule for all code:** log with %-style arguments and `extra={...}`, never f-strings. An
+    f-string message is reduced to a hash.
 - The OpenTelemetry Collector ships that stream to the provider's log service or any backend.
   The audit log stays in the cell, exportable by the customer.
 - Alerts: cell not ready for over 5 min, mail watcher lag over 15 min, disk over 80 %, certificate
