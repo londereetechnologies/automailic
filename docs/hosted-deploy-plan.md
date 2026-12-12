@@ -56,8 +56,8 @@
 | Customer-hosted (BYOC) packaging | Starting | Customer-hosted offering session |
 | Confidential cells, attested key release | Starting | Confidential cells session |
 | Schema migrations | **Missing.** Schema is `CREATE … IF NOT EXISTS`, `SCHEMA_VERSION = 1`, no upgrade steps | `persistence/sqlite.py` |
-| Long-lived per-device sessions, device list, revoke | **Missing.** Sessions are 12 h, one kind | `auth.py` |
-| Web Push channel | Built (`src/automailic/push/`); revoke hook lands with the device-sessions merge | Mobile session, phase 2 |
+| Long-lived per-device sessions, device list, revoke | Built (`src/automailic/devices.py`), with the desktop sign-in handoff | Device sessions session |
+| Web Push channel | Built (`src/automailic/push/`); signed-out devices stop getting pushes | Mobile session, phase 2 |
 | Control plane | **Missing** | Unassigned |
 | Signed release image (cosign, SBOM, provenance) | In progress | Customer-hosted session, `release.yml` |
 | Dependency lock for reproducible builds | **Missing** | container-deployment.md §5 |
@@ -279,12 +279,11 @@ customers.
 - To support "log in with your email", `automailic login <email>` asks the control plane's
   `/where` for the cell URL first, then runs the same flow.
 
-**To build: device sessions** for the phone and the desktop app. These are records with name,
+**Built: device sessions** (`src/automailic/devices.py`) for the phone and the desktop app. These are records with name,
 platform, created and last-seen time, renewed on use (30 days idle, 90 days at most, then sign in
-again). This lands in `auth.py`, built on top of PR #5's sign-in changes (or after it merges).
-The containerized session has nothing else in flight there.
+again).
 
-**Desktop sign-in handoff (to build, with device sessions).** The desktop window shows a web page
+**Desktop sign-in handoff (built, with device sessions).** The desktop window shows a web page
 from the cell, and that page authenticates with its own cookies. A token held by the shell in
 the OS keychain can't be attached to the page's requests. Without a handoff, the user signs in
 twice: once in the system browser and again in the window.
@@ -329,14 +328,11 @@ twice: once in the system browser and again in the window.
     a plain 12 h web session stays unlinked. `PushService.remove_for_device(tenant, device_id)`
     forgets a device's subscriptions, and each send also drops subscriptions whose device record
     (`device.<id>`) is revoked or gone.
-  - **Still to do, at the device-sessions merge** (two lines): device revoke and logout both go
-    through `DeviceService.revoke`, which runs its `on_revoke` callbacks after the sign-out. In
-    `api/app.py`, build it with
-    `on_revoke=[lambda t, d: app.state.push_service.remove_for_device(t, d)]`. The lookup is late
-    because `register_push` builds the push service after `deps`. In `api/routes/push.py`, pass
-    `device_is_live=deps.device_service.is_live` to `PushService`, so a device whose sessions
-    merely expired (30 days idle, 90-day cap) stops getting pushes too. Also a
-    per-device detail setting ("a reply is waiting for approval" vs the subject).
+  - **Signing out:** device revoke and logout both go through `DeviceService.revoke`, whose
+    `on_revoke` hook (wired in `api/app.py`) forgets that device's subscriptions. `PushService`
+    is also given `device_is_live=deps.device_service.is_live`, so a device whose sessions merely
+    expired (30 days idle, 90-day cap) stops getting pushes too.
+  - **Still to do:** a per-device detail setting ("a reply is waiting for approval" vs the subject).
     Today the body is the alert's one-line reason. The alert store is in memory, so after a
     restart a re-raised approval pushes once more.
 - **Desktop app:** native notifications from the open event stream, through the same `notify()`
@@ -494,9 +490,9 @@ specific to one cloud.
 
 ### Phase 2: phones and devices first-class (overlaps phase 1)
 
-- [ ] Device sessions with a device list and revoke (§4.4).
+- [x] Device sessions with a device list and revoke (§4.4).
 - [x] Web Push from the cell, wired into alerts through `notify()`; open the conversation from a
-      notification. (The revoke hook lands with the device-sessions merge.)
+      notification. Signed-out devices stop getting pushes.
 - [ ] Desktop app signed, notarized, auto-updating, pointing at a cell.
 - [ ] `automailic login` device pairing and the slim CLI package.
 - **Exit:** a customer installs the phone app and the desktop app and connects Claude Code with no

@@ -20,7 +20,12 @@ PUSH_CONTACT_ENV = "AUTOMAILIC_PUSH_CONTACT"
 
 
 def register(app, deps):
-    service = PushService(deps.async_persistence, contact=os.environ.get(PUSH_CONTACT_ENV) or None)
+    service = PushService(
+        deps.async_persistence,
+        contact=os.environ.get(PUSH_CONTACT_ENV) or None,
+        # Skip (and forget) subscriptions whose device has signed out or whose sessions expired.
+        device_is_live=deps.device_service.is_live,
+    )
 
     async def tenant_ids() -> list[str]:
         return [tenant.id for tenant in await deps.async_persistence.list_tenants()]

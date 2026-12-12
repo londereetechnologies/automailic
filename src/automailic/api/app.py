@@ -327,6 +327,19 @@ def create_app(
         identity_verifiers=resolved_verifiers,
     )
     app_auth_service = AppAuthService(async_persistence, app_session_service, resolved_verifiers)
+    # Remembered devices: long-lived phone/desktop/browser sign-ins (automailic.devices).
+    from automailic.devices import DeviceService  # noqa: PLC0415
+
+    async def _forget_device_push(tenant_id: str, device_id: str) -> None:
+        # A signed-out device stops getting alert pushes. The push service is built by
+        # register_push after this, so look it up when a device is signed out.
+        push_service = getattr(app.state, "push_service", None)
+        if push_service is not None:
+            await push_service.remove_for_device(tenant_id, device_id)
+
+    device_service = DeviceService(
+        async_persistence, app_session_service, on_revoke=[_forget_device_push]
+    )
 
     # Domain 13 — the process-wide cross-conversation alert store, publishing onto the shared
     # EventBus so the Attention stream is delivered regardless of which conversation is open.
@@ -1175,10 +1188,13 @@ def create_app(
             mailbox_ids=tuple(record.mailbox_ids),
             roles=tuple(user.roles or []),
             session_id=record.id,
+            device_id=record.device_id,
         )
 
     def _set_session_cookie(response: Response, request: Request, token: str, record: AppSessionRecord) -> None:
-        max_age = max(0, int((record.expires_at - datetime.now(timezone.utc)).total_seconds()))
+        # A device session's cookie lives to its hard cap; the server enforces the idle window.
+        cookie_expiry = record.absolute_expires_at or record.expires_at
+        max_age = max(0, int((cookie_expiry - datetime.now(timezone.utc)).total_seconds()))
         secure = request.url.scheme == "https"
         response.set_cookie(
             SESSION_COOKIE_NAME,
@@ -1239,6 +1255,7 @@ def create_app(
             "mailbox_ids": list(record.mailbox_ids),
             "auth_source": record.auth_source,
             "expires_at": record.expires_at.isoformat(),
+            "device_id": record.device_id,
         }
 
 
@@ -1525,6 +1542,7 @@ def create_app(
         alert_store=alert_store,
         app_auth_service=app_auth_service,
         app_session_service=app_session_service,
+        device_service=device_service,
         async_driver_manager=async_driver_manager,
         async_persistence=async_persistence,
         decode_cursor=decode_cursor,
