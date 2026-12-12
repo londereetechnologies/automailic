@@ -28,6 +28,8 @@ from typing import Any
 
 import pytest
 
+from tests.support_demo import demo_mcp_config
+
 DEMO = Path(__file__).resolve().parents[1] / "demo" / "travel_agency"
 sys.path.insert(0, str(DEMO))
 
@@ -487,7 +489,7 @@ def build_demo_workspace(config) -> None:
             LocalMailStore(root).create_mailbox(address, name)
         service = runtime.setup_service
         try:
-            report = await service.import_mcp_config(TENANT, path=str(DEMO / ".mcp.json"), actor="test")
+            report = await service.import_mcp_config(TENANT, config=demo_mcp_config(), project_dir=str(DEMO), actor="test")
             assert all(s["status"] == "connected" for s in report["servers"]), report["servers"]
             driver = await runtime.driver_manager.get_driver(TENANT, "primary")
             for folder in FOLDERS:

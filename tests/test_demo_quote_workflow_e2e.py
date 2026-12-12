@@ -26,6 +26,8 @@ from typing import Any
 
 import pytest
 
+from tests.support_demo import demo_mcp_config
+
 pytest.importorskip("mcp")
 pytest.importorskip("fastmcp")
 
@@ -110,7 +112,7 @@ def test_quote_request_to_approved_reply_with_generated_attachments(agency) -> N
         await bootstrap_all_tenants(runtime)  # what the server does at startup
         try:
             # 1. CONNECT — the agency's tools, imported from their Claude config.
-            report = await setup.import_mcp_config(TENANT, path=str(DEMO / ".mcp.json"), actor="test")
+            report = await setup.import_mcp_config(TENANT, config=demo_mcp_config(), project_dir=str(DEMO), actor="test")
             servers = {s["server_id"]: s for s in report["servers"]}
             assert set(servers) == {"resorts", "tickets", "dining", "flights", "design", "drive", "crm", "memory"}
             assert all(s["status"] == "connected" for s in servers.values()), servers

@@ -106,6 +106,19 @@ def _sign_in(client: TestClient, conversation_id: str | None) -> httpx.Response:
     return client.get(location[len(APP_ORIGIN):])
 
 
+def _startup_refresh_done(client: TestClient) -> None:
+    """Wait for the app's startup MCP refresh (it rediscovers every server in the
+    background). A sign-out that races it can have the refresh, finishing late on a slow
+    machine, register the server's tools again as healthy."""
+
+    async def wait() -> None:
+        pending = {task for task in asyncio.all_tasks() if task.get_name() == "mcp-refresh"}
+        if pending:
+            await asyncio.wait(pending)
+
+    client.portal.call(wait)
+
+
 def _stored_tokens(runtime) -> dict[str, Any]:
     return asyncio.run(runtime.persistence.get_config(TENANT, tokens_key("hub")))
 
@@ -286,6 +299,7 @@ def test_hosted_server_sign_in_refresh_revoke_and_step_up(tmp_path) -> None:
 
         # 8. Disconnect: tokens revoked at the hub and deleted here.
         with TestClient(app, raise_server_exceptions=True) as client:
+            _startup_refresh_done(client)
             last = _stored_tokens(runtime)
             gone = client.post("/api/mcp/servers/hub/oauth/disconnect")
             assert gone.status_code == 200 and gone.json() == {"status": "needs_sign_in"}
