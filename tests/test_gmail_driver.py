@@ -548,3 +548,28 @@ def test_gmail_driver_service_account_impersonates_mailbox_address() -> None:
     assert claims["sub"] == "ops@example.com"  # impersonates the configured mailbox
     # The connect()/health_check GET /profile carried the minted bearer token.
     assert fake.auth_headers and fake.auth_headers[0] == "Bearer sa-token"
+
+def test_gmail_poll_changes_reports_an_expired_history_id() -> None:
+    """A server off longer than Gmail keeps history gets 404 from history.list: the driver
+    says the cursor expired (retrying it can never work) and forgets its own copy."""
+    from automailic.email import CursorExpiredError
+
+    class _ExpiredHistory(FakeGmailHttpClient):
+        async def request(self, method, url, **kwargs):
+            if url.endswith("/history") and method == "GET":
+                return HttpResponse(404, json_body={"error": {"message": "Requested entity was not found."}})
+            return await super().request(method, url, **kwargs)
+
+    driver = GmailApiDriver(
+        GmailApiDriverConfig(mailbox_id="mailbox_gmail", email_address="ops@example.com", max_retries=0),
+        http_client=_ExpiredHistory(),
+        sleep_func=_noop_sleep,
+    )
+    run(driver.connect(CredentialBundle(kind="oauth2", values={"access_token": "token"})))
+
+    with pytest.raises(CursorExpiredError):
+        run(driver.poll_changes("mailbox_gmail", since_state="3"))
+
+    # With no cursor, the next poll starts a fresh baseline from the profile.
+    fresh = run(driver.poll_changes("mailbox_gmail"))
+    assert fresh.events == [] and fresh.cursor == "10"

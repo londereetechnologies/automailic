@@ -285,6 +285,17 @@ class QuotaExceededError(EmailDriverError):
     pass
 
 
+class CursorExpiredError(EmailDriverError):
+    """The stored change-feed cursor is too old for the provider to resume from.
+
+    Providers keep their change history for a limited time (Gmail's ``historyId``
+    about a week, a Graph delta token some days): a server that was off longer gets
+    this instead of the changes. The driver has dropped its own copy of the cursor by
+    the time it raises, so a poll with no cursor starts a fresh feed; the mail watch
+    then catches up from the inbox listing (``MailWatchSupervisor``).
+    """
+
+
 @runtime_checkable
 class EmailDriver(Protocol):
     def connect(self, credentials: CredentialBundle) -> None: ...
