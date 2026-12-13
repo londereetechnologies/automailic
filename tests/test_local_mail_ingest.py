@@ -301,3 +301,33 @@ def test_mail_list_keyword_search_pages_and_filters_in_the_open_folder(workspace
         assert len(page(q="highlands", show="unread")["messages"]) == 5
         # A blank box lists the whole folder.
         assert len(page(q="   ")["messages"]) == 6
+
+
+def test_reply_all_recipients_and_headers_for_the_composer(workspace) -> None:
+    """The composer's Reply all prefill (To = Reply-To/From, Cc = everyone else, never the
+    mailbox itself) and the View headers modal's /headers read, against the sandbox."""
+    runtime, root = workspace
+    message = compose_local_message(
+        sender="Jane Smith <jane@example.com>",
+        to=[f"Quotes <{AGENCY.upper()}>", '"Doe, Bob" <bob@example.com>'],
+        cc=["carol@example.com", "BOB@example.com"],
+        subject="Group trip",
+        text="Five of us this time.",
+    )
+    message["Reply-To"] = "Trips Desk <trips@example.com>"
+    provider_id = deliver_local_message(root, AGENCY, message)
+
+    app = create_app(runtime, ApiSettings(docs_enabled=False))
+    with TestClient(app) as client:
+        base = f"/api/mail/primary/messages/{provider_id}"
+        reply = client.get(f"{base}/reply-recipients", headers=HEADERS)
+        assert reply.status_code == 200, reply.text
+        assert reply.json() == {"to": ["trips@example.com"], "cc": []}
+
+        reply_all = client.get(f"{base}/reply-recipients", params={"all": "true"}, headers=HEADERS).json()
+        assert reply_all == {"to": ["trips@example.com"], "cc": ["bob@example.com", "carol@example.com"]}
+
+        headers = client.get(f"{base}/headers", headers=HEADERS)
+        assert headers.status_code == 200, headers.text
+        raw = headers.json()["headers"]
+        assert raw["Subject"] == "Group trip" and raw["Reply-To"] == "Trips Desk <trips@example.com>"
