@@ -552,7 +552,7 @@ def register(app, deps):
         driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
         original = await driver.get_message(mailbox_id, provider_message_id)
         from_folder = original.folders[0] if original.folders else "INBOX"
-        await driver.archive_message(mailbox_id, provider_message_id)
+        moved_to = await driver.archive_message(mailbox_id, provider_message_id)
         conversation, _, _ = await deps.get_or_materialize_conversation(
             resolved_tenant_id, mailbox_id, provider_message_id, raw_message=original
         )
@@ -565,6 +565,9 @@ def register(app, deps):
         )
         return {
             "message_id": original.message_id,
+            # Where the message is now (its id can change on a move), for an undo; None
+            # when the provider didn't say or the message is gone.
+            "provider_message_id": moved_to if isinstance(moved_to, str) else None,
             "conversation_id": conversation.id,
             "event": event.model_dump(mode="json"),
         }
@@ -585,7 +588,7 @@ def register(app, deps):
         conversation, _, _ = await deps.get_or_materialize_conversation(
             resolved_tenant_id, mailbox_id, provider_message_id, raw_message=original
         )
-        await driver.delete_message(mailbox_id, provider_message_id, permanent=permanent)
+        moved_to = await driver.delete_message(mailbox_id, provider_message_id, permanent=permanent)
         event = await deps._append_manual_event(
             resolved_tenant_id,
             conversation,
@@ -595,6 +598,9 @@ def register(app, deps):
         )
         return {
             "message_id": original.message_id,
+            # Where the message is now (its id can change on a move), for an undo; None
+            # when the provider didn't say or the message is gone.
+            "provider_message_id": moved_to if isinstance(moved_to, str) else None,
             "conversation_id": conversation.id,
             "event": event.model_dump(mode="json"),
         }
@@ -651,7 +657,7 @@ def register(app, deps):
         driver = await deps.get_mailbox_driver(resolved_tenant_id, mailbox_id)
         original = await driver.get_message(mailbox_id, provider_message_id)
         from_folder = original.folders[0] if original.folders else "INBOX"
-        await driver.move_message(mailbox_id, provider_message_id, payload.folder)
+        moved_to = await driver.move_message(mailbox_id, provider_message_id, payload.folder)
         index = getattr(deps.get_runtime(request), "mail_catalog_service", None)
         if index is not None:
             # Both folders' lists change: sync them now rather than at the next round.
@@ -673,6 +679,9 @@ def register(app, deps):
         )
         return {
             "message_id": original.message_id,
+            # Where the message is now (its id can change on a move), for an undo; None
+            # when the provider didn't say or the message is gone.
+            "provider_message_id": moved_to if isinstance(moved_to, str) else None,
             "conversation_id": conversation.id,
             "event": event.model_dump(mode="json"),
         }

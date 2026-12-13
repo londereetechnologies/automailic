@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 
-import { PaperclipIcon } from "@/components/icons";
+import { PaperclipIcon, StarIcon } from "@/components/icons";
 import { startMailDrag } from "@/features/mail/dragMail";
 import { SenderAvatar, StatusDot, deriveThreadStatus } from "@/features/mail/StatusDot";
 import type { MailThread } from "@/features/mail/threads";
@@ -32,6 +32,7 @@ export function ThreadPreviewRow({
   const display = senderDisplay(m.from_name, m.from_address);
   const avatar = senderAvatar(m.from_name, m.from_address);
   const hasAttachment = thread.messages.some((msg) => msg.has_attachments);
+  const starred = thread.messages.some((msg) => msg.flags?.starred);
   // The stored conversation may hold more turns than this folder shows (e.g. sent replies).
   const turns = Math.max(thread.messages.length, m.conversation?.message_count ?? 0);
   const preview = threadRowPreview(m, turns);
@@ -93,6 +94,17 @@ export function ThreadPreviewRow({
             {display}
           </span>
           <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-stone-400">
+            {starred ? (
+              <StarIcon
+                width={12}
+                height={12}
+                fill="currentColor"
+                aria-hidden={false}
+                aria-label="Starred"
+                role="img"
+                className="text-amber-500"
+              />
+            ) : null}
             {hasAttachment ? (
               <PaperclipIcon width={12} height={12} aria-hidden={false} aria-label="Has attachment" className="text-stone-400" />
             ) : null}

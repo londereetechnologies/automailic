@@ -709,21 +709,28 @@ class ImapSmtpDriver(EmailDriver):
 
     def move_message(
         self, mailbox_id: str, provider_message_id: str, target_folder: str
-    ) -> None:
+    ) -> str | None:
+        """Move one message. Returns its id in ``target_folder`` when the server says it
+        (COPYUID), else None — so a move can be undone by moving that id back."""
         self._ensure_mailbox(mailbox_id)
         folder_name, uid = self._parse_provider_message_id(provider_message_id)
         self._select_folder(folder_name)
+        self._drain_response("COPYUID")
         move_method = getattr(self._imap_client, "move", None)
         if callable(move_method):
             typ, data = move_method(uid, _mailbox_arg(target_folder))
             self._ensure_imap_ok(typ, data)
-            return
-        typ, data = self._imap_client.uid("COPY", uid, _mailbox_arg(target_folder))
-        self._ensure_imap_ok(typ, data)
-        typ, data = self._imap_client.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
-        self._ensure_imap_ok(typ, data)
-        typ, data = self._imap_client.expunge()
-        self._ensure_imap_ok(typ, data)
+            answers = [*_bytes_items(data), *self._drain_response("COPYUID")]
+        else:
+            typ, data = self._imap_client.uid("COPY", uid, _mailbox_arg(target_folder))
+            self._ensure_imap_ok(typ, data)
+            answers = [*_bytes_items(data), *self._drain_response("COPYUID")]
+            typ, data = self._imap_client.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
+            self._ensure_imap_ok(typ, data)
+            typ, data = self._imap_client.expunge()
+            self._ensure_imap_ok(typ, data)
+        new_uid = _copyuid_mapping(answers).get(int(uid))
+        return self._provider_message_id(target_folder, str(new_uid)) if new_uid is not None else None
 
     def copy_message(self, mailbox_id: str, provider_message_id: str, target_folder: str) -> str | None:
         """Put a copy of the message in ``target_folder`` and leave the original where it is.
@@ -1122,12 +1129,12 @@ class ImapSmtpDriver(EmailDriver):
         prefix = code.encode("ascii") + b" "
         return [item if item.upper().startswith(prefix) else prefix + item for item in _bytes_items(values)]
 
-    def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
-        self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
+    def archive_message(self, mailbox_id: str, provider_message_id: str) -> str | None:
+        return self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
 
     def delete_message(
         self, mailbox_id: str, provider_message_id: str, permanent: bool = False
-    ) -> None:
+    ) -> str | None:
         self._ensure_mailbox(mailbox_id)
         if permanent:
             folder_name, uid = self._parse_provider_message_id(provider_message_id)
@@ -1136,8 +1143,8 @@ class ImapSmtpDriver(EmailDriver):
             self._ensure_imap_ok(typ, data)
             typ, data = self._imap_client.expunge()
             self._ensure_imap_ok(typ, data)
-            return
-        self.move_message(mailbox_id, provider_message_id, self._config.trash_folder)
+            return None
+        return self.move_message(mailbox_id, provider_message_id, self._config.trash_folder)
 
     def add_labels(
         self, mailbox_id: str, provider_message_id: str, labels: list[str]

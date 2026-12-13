@@ -21,6 +21,18 @@ export function Toasts({ toasts, onDismiss }: { toasts: Toast[]; onDismiss: (id:
           )}
         >
           <span>{t.message}</span>
+          {t.action ? (
+            <button
+              type="button"
+              onClick={() => {
+                onDismiss(t.id);
+                t.action?.onClick();
+              }}
+              className="rounded px-1.5 py-0.5 font-semibold text-[var(--ac-accent)] hover:bg-[var(--ac-accent-soft)]"
+            >
+              {t.action.label}
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => onDismiss(t.id)}
