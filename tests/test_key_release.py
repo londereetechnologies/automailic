@@ -24,6 +24,7 @@ from automailic.security.key_release import (
     SKR_URL_ENV,
     register_key_release_backend,
     reset_process_providers,
+    resolve_attestation_source,
 )
 from automailic.security.keyprovider import (
     KEY_PROVIDER_ENV,
@@ -181,6 +182,56 @@ def test_resolve_skr_missing_config_fails_closed(clean_env, tmp_path):
     with pytest.raises(KeyReleaseConfigError):
         resolve_key_provider(str(tmp_path / "data.db"))
     assert not (tmp_path / "data.db.key").exists()
+
+
+@pytest.mark.parametrize("value", ["azure_skr", "azure-SKR", "azure skr", "keyvault", "file"])
+def test_resolve_unknown_provider_fails_closed(clean_env, tmp_path, value):
+    """A typo must not fall through to a key file beside the database."""
+    clean_env.setenv(KEY_PROVIDER_ENV, value)
+    db = tmp_path / "data.db"
+    with pytest.raises(KeyReleaseConfigError) as raised:
+        resolve_key_provider(str(db))
+    assert repr(value) in str(raised.value) and AZURE_SKR_BACKEND in str(raised.value)
+    assert not (tmp_path / "data.db.key").exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_resolve_unknown_provider_fails_closed_even_with_master_key(clean_env, tmp_path):
+    clean_env.setenv(KEY_PROVIDER_ENV, "azure_skr")
+    clean_env.setenv(MASTER_KEY_ENV, base64.b64encode(os.urandom(32)).decode())
+    with pytest.raises(KeyReleaseConfigError):
+        resolve_key_provider(str(tmp_path / "data.db"))
+
+
+def test_resolve_padded_backend_name_selects_it(clean_env, tmp_path):
+    _skr_env(clean_env)
+    clean_env.setenv(KEY_PROVIDER_ENV, f"  {AZURE_SKR_BACKEND} \n")
+    assert isinstance(resolve_key_provider(str(tmp_path / "data.db")), RemoteKeyReleaseProvider)
+    assert not (tmp_path / "data.db.key").exists()
+    assert isinstance(resolve_attestation_source(), AzureSkrSidecar)  # attestation endpoint agrees
+
+
+def test_resolve_keychain_unchanged(clean_env, tmp_path, monkeypatch):
+    from automailic.security import FileKeyProvider
+    from automailic.security.keyprovider import EnvKeyProvider, KeychainKeyProvider
+
+    sentinel = object()
+    monkeypatch.setattr(KeychainKeyProvider, "if_available", classmethod(lambda cls, account: sentinel))
+    clean_env.setenv(KEY_PROVIDER_ENV, "keychain")
+    assert resolve_key_provider(str(tmp_path / "x.db")) is sentinel
+    # Unavailable keychain still falls back to the file floor, as before.
+    monkeypatch.setattr(KeychainKeyProvider, "if_available", classmethod(lambda cls, account: None))
+    assert isinstance(resolve_key_provider(str(tmp_path / "x.db")), FileKeyProvider)
+    # An env master key still wins over keychain.
+    clean_env.setenv(MASTER_KEY_ENV, base64.b64encode(os.urandom(32)).decode())
+    assert isinstance(resolve_key_provider(str(tmp_path / "x.db")), EnvKeyProvider)
+
+
+def test_resolve_empty_provider_is_unset(clean_env, tmp_path):
+    from automailic.security import FileKeyProvider
+
+    clean_env.setenv(KEY_PROVIDER_ENV, "  ")
+    assert isinstance(resolve_key_provider(str(tmp_path / "x.db")), FileKeyProvider)
 
 
 def test_resolve_skr_refuses_to_be_shadowed_by_master_key(clean_env, tmp_path):

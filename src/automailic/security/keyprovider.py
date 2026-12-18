@@ -158,28 +158,44 @@ class KeychainKeyProvider:
 def resolve_key_provider(db_path: str | None) -> KeyProvider:
     """Pick the operational root tier (see module docstring for the order).
 
-    A remote, attestation-gated backend (``AUTOMAILIC_KEY_PROVIDER=azure-skr``, see
-    ``security/key_release.py``) takes precedence over every tier and **fails closed**: a missing
-    or contradictory config raises instead of falling back to env, keychain, file or memory.
+    ``AUTOMAILIC_KEY_PROVIDER`` is read once and stripped of surrounding whitespace. It accepts:
+
+    - unset or empty: the default order (env master key, then the file or memory floor);
+    - ``keychain``: the OS keychain, as before (an env master key still wins over it);
+    - a registered remote, attestation-gated backend (``azure-skr``, see
+      ``security/key_release.py``), which takes precedence over every tier.
+
+    Selection **fails closed**: any other value raises ``KeyReleaseConfigError``, and so does a
+    remote backend with missing config or alongside ``AUTOMAILIC_MASTER_KEY``. Otherwise a typo
+    such as ``azure_skr`` would quietly fall through to a key file beside the database, a root
+    the operator can read.
     """
-    selected = os.environ.get(KEY_PROVIDER_ENV)
-    if selected:
-        from automailic.security.key_release import build_remote_key_provider, key_release_backends
+    selected = (os.environ.get(KEY_PROVIDER_ENV) or "").strip()
+    if selected and selected != "keychain":
+        from automailic.security.key_release import (
+            KeyReleaseConfigError,
+            build_remote_key_provider,
+            key_release_backends,
+        )
 
-        if selected in key_release_backends():
-            if os.environ.get(MASTER_KEY_ENV):
-                from automailic.security.key_release import KeyReleaseConfigError
-
-                raise KeyReleaseConfigError(
-                    f"{KEY_PROVIDER_ENV}={selected} and {MASTER_KEY_ENV} are both set; an attested "
-                    f"root must not be shadowed by an injected one. Unset {MASTER_KEY_ENV}."
-                )
-            return build_remote_key_provider(selected)
+        backends = key_release_backends()
+        if selected not in backends:
+            choices = ", ".join(["keychain", *sorted(backends)])
+            raise KeyReleaseConfigError(
+                f"{KEY_PROVIDER_ENV}={selected!r} is not a known key provider; "
+                f"choose one of: {choices}, or leave it unset."
+            )
+        if os.environ.get(MASTER_KEY_ENV):
+            raise KeyReleaseConfigError(
+                f"{KEY_PROVIDER_ENV}={selected} and {MASTER_KEY_ENV} are both set; an attested "
+                f"root must not be shadowed by an injected one. Unset {MASTER_KEY_ENV}."
+            )
+        return build_remote_key_provider(selected)
     encoded = os.environ.get(MASTER_KEY_ENV)
     if encoded:
         return EnvKeyProvider(encoded)
     file_backed = isinstance(db_path, str) and db_path != ":memory:"
-    if os.environ.get(KEY_PROVIDER_ENV) == "keychain":
+    if selected == "keychain":
         provider = KeychainKeyProvider.if_available(db_path or "default")
         if provider is not None:
             return provider
