@@ -29,7 +29,8 @@ the same web UI in a native window.
   and the `npx` / `uvx` / `node` launchers MCP servers use, are found.
 - **Identifies itself to the server.** The window's user agent is the webview's own default plus
   `AutomailicDesktop/<version>`, so the server can tell desktop clients apart. Tauri can only
-  replace a user agent, so the status page reports the default first and the shell appends to it.
+  replace a user agent, so the shell reads the default first (WebView2 reports it directly; on
+  macOS the status page reports it) and appends to it.
 - **Gives the remote UI no native access.** The Automailic UI loads from the server's https origin,
   and no capability grants Tauri IPC to remote URLs. Only the bundled status page can call the
   shell's commands.
@@ -118,9 +119,9 @@ Not verified: running on Windows, the tray menu clicked by hand, the untrusted-c
    - **The user-agent suffix is now load-bearing.** Since commit `9939159`, the exchange page
      signs the window in straight away only when its user agent contains
      `AutomailicDesktop/<version>`; any other browser gets a "Continue as <email>?" page, which
-     blocks login CSRF. On Windows, if the status page never reports the default user agent, the
-     shell sends no suffix (see `desktop_user_agent` in `src-tauri/src/lib.rs`). That case must
-     be fixed before cell mode ships there, or users will see the confirm page.
+     blocks login CSRF. The shell always adds the suffix (`apply_user_agent` in
+     `src-tauri/src/lib.rs`): Windows reads WebView2's own default, and macOS falls back to
+     WKWebView's fixed default if the status page doesn't report one.
    - **Step 1: the app's own sign-in clients come from the descriptor.** The app runs its own
      native OAuth in the system browser (authorization code + PKCE, loopback redirect to
      `http://127.0.0.1:<any port>`). `GET /api/auth/descriptor` now returns its clients under

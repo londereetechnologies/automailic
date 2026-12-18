@@ -235,63 +235,72 @@ fn user_agent_suffix() -> String {
     format!("AutomailicDesktop/{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// The webview's default user agent with our suffix added. Tauri can only replace the user
-/// agent, so the bundled status page reports the default first; if it hasn't within 3 s, fall
-/// back to WKWebView's (frozen) macOS default, or leave Windows' WebView2 default untouched.
-fn desktop_user_agent(shell: &Shell) -> Option<String> {
+/// The default user agent the bundled status page reported, if it did within 3 s.
+fn reported_user_agent(shell: &Shell) -> Option<String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if let Some(base) = shell.default_user_agent.lock().unwrap().clone() {
-            return Some(format!("{base} {}", user_agent_suffix()));
+            return Some(base);
         }
         if Instant::now() >= deadline {
-            break;
+            return None;
         }
         thread::sleep(Duration::from_millis(50));
     }
-    if cfg!(target_os = "macos") {
-        let base = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
-        Some(format!("{base} {}", user_agent_suffix()))
-    } else {
-        None
-    }
 }
 
+/// Adds " AutomailicDesktop/<version>" to the webview's default user agent. Tauri can only
+/// replace a user agent, so each platform finds its default first. The server's device sign-in
+/// handoff relies on this suffix, so it must never be left off.
 #[cfg(target_os = "macos")]
-fn apply_user_agent(webview: tauri::webview::PlatformWebview, user_agent: &str) {
+fn apply_user_agent(webview: tauri::webview::PlatformWebview, reported: Option<String>) {
     use objc2_foundation::NSString;
     use objc2_web_kit::WKWebView;
+    // WKWebView's default is frozen by Apple (the macOS version reads 10_15_7 on every
+    // release), so it is a safe fallback when the status page didn't report one.
+    const WKWEBVIEW_DEFAULT: &str =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+    let base = reported.unwrap_or_else(|| WKWEBVIEW_DEFAULT.to_string());
+    let user_agent = format!("{base} {}", user_agent_suffix());
     // SAFETY: Tauri hands us its live WKWebView, and with_webview runs on the main thread.
     unsafe {
         let wk: &WKWebView = &*(webview.inner() as *const WKWebView);
-        wk.setCustomUserAgent(Some(&NSString::from_str(user_agent)));
+        wk.setCustomUserAgent(Some(&NSString::from_str(&user_agent)));
     }
 }
 
 #[cfg(windows)]
-fn apply_user_agent(webview: tauri::webview::PlatformWebview, user_agent: &str) {
+fn apply_user_agent(webview: tauri::webview::PlatformWebview, _reported: Option<String>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings2;
-    use windows::core::{Interface, HSTRING};
+    use windows::core::{Interface, HSTRING, PWSTR};
+    // WebView2 reports its own default, so no fallback string is needed (it carries the
+    // Edge/Chromium version, which changes with every runtime update).
     // SAFETY: plain COM calls on the live WebView2 controller, on the UI thread.
     unsafe {
-        if let Ok(settings) = webview.controller().CoreWebView2().and_then(|core| core.Settings()) {
-            if let Ok(settings2) = settings.cast::<ICoreWebView2Settings2>() {
-                let _ = settings2.SetUserAgent(&HSTRING::from(user_agent));
-            }
+        let Ok(settings) = webview.controller().CoreWebView2().and_then(|core| core.Settings()) else { return };
+        let Ok(settings2) = settings.cast::<ICoreWebView2Settings2>() else { return };
+        let mut current = PWSTR::null();
+        if settings2.UserAgent(&mut current).is_err() {
+            return;
         }
+        let base = webview2_com::take_pwstr(current);
+        if base.contains("AutomailicDesktop/") {
+            return; // already set (a retry after the first navigation)
+        }
+        let _ = settings2.SetUserAgent(&HSTRING::from(format!("{base} {}", user_agent_suffix())));
     }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn apply_user_agent(_webview: tauri::webview::PlatformWebview, _user_agent: &str) {}
+fn apply_user_agent(_webview: tauri::webview::PlatformWebview, _reported: Option<String>) {}
 
 fn show_ui(app: &AppHandle) {
     let shell = app.state::<Shell>();
     let Some(window) = app.get_webview_window("main") else { return };
-    // Set before navigating: both run on the main thread, in this order.
-    if let Some(user_agent) = desktop_user_agent(&shell) {
-        let _ = window.with_webview(move |webview| apply_user_agent(webview, &user_agent));
-    }
+    // Set before navigating: both run on the main thread, in this order. Only macOS needs the
+    // status page's report; Windows reads its default from WebView2 directly.
+    let reported = if cfg!(target_os = "macos") { reported_user_agent(&shell) } else { None };
+    let _ = window.with_webview(move |webview| apply_user_agent(webview, reported));
     if let Ok(url) = Url::parse(&shell.info.ui_url()) {
         let _ = window.navigate(url);
     }
