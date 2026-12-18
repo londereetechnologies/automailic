@@ -144,14 +144,23 @@ fn find_on_path(name: &str, path: &str) -> Option<PathBuf> {
 
 /// `AUTOMAILIC_BIN` wins; otherwise `automailic` on the login-shell PATH. A release build
 /// would bundle a frozen server as a Tauri sidecar instead (see desktop/README.md).
-fn find_automailic(path: &str) -> Option<PathBuf> {
+/// The server to run: `AUTOMAILIC_BIN`, else the one bundled with the app (a release build;
+/// see desktop/sidecar), else `automailic` on the login shell's PATH (a developer's install).
+fn find_automailic(app: &AppHandle, path: &str) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("AUTOMAILIC_BIN") {
         let explicit = expand_tilde(explicit.trim());
         if explicit.is_file() {
             return Some(explicit);
         }
     }
-    find_on_path("automailic", path)
+    bundled_server(app).or_else(|| find_on_path("automailic", path))
+}
+
+/// The frozen server shipped in the app's resources (`server/automailic/automailic[.exe]`).
+fn bundled_server(app: &AppHandle) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "automailic.exe" } else { "automailic" };
+    let bin = app.path().resource_dir().ok()?.join("server").join("automailic").join(name);
+    bin.is_file().then_some(bin)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -376,7 +385,7 @@ fn supervise(app: AppHandle) {
         Probe::Down => {}
     }
 
-    let Some(bin) = find_automailic(&shell.path) else {
+    let Some(bin) = find_automailic(&app, &shell.path) else {
         return shell.set(
             "not_found",
             "Couldn't find the automailic command.",
@@ -505,7 +514,7 @@ fn retry(app: AppHandle) {
 #[tauri::command]
 fn trust_certificate(app: AppHandle) -> Result<(), String> {
     let shell = app.state::<Shell>();
-    let bin = find_automailic(&shell.path).ok_or("Couldn't find the automailic command.")?;
+    let bin = find_automailic(&app, &shell.path).ok_or("Couldn't find the automailic command.")?;
     let output = Command::new(bin)
         .args(["tls", "trust"])
         .env("PATH", &shell.path)

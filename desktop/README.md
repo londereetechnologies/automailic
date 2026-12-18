@@ -61,11 +61,36 @@ To try it against a separate workspace instead of your real one:
 AUTOMAILIC_HOME=~/.automailic-demo AUTOMAILIC_BIN=/path/to/automailic npm run dev
 ```
 
-Build an app bundle (unsigned):
+Build an app bundle (unsigned) that uses your installed `automailic`:
 
 ```bash
 npm run build -- --debug --bundles app
 ```
+
+### With the server bundled (what users would get)
+
+A release ships the server inside the app, frozen with PyInstaller, so users don't install
+Python. The shell runs `AUTOMAILIC_BIN` if set, else the bundled server, else `automailic` on
+`PATH`. Freeze it with a Python 3.13 environment holding PyInstaller and a regular (not
+editable) install of the repo:
+
+```bash
+python3.13 -m venv .venv-freeze
+.venv-freeze/bin/pip install pyinstaller ..
+.venv-freeze/bin/python sidecar/build.py
+```
+
+That writes `src-tauri/server/automailic/` (gitignored). Then build the app with it:
+
+```bash
+npm run build:bundled -- --debug --bundles app
+```
+
+The freeze is one folder, not one file: a one-file build unpacks itself to a temp folder on
+every launch, which is slow and trips Windows antivirus. `sidecar/automailic_server.py` turns off
+logfire's pydantic plugin (pulled in by pydantic-ai, unused here), which reads source code a frozen
+app doesn't have and otherwise crashes the server on startup. PyInstaller can't cross-compile:
+build the Windows server on Windows.
 
 Icons come from `src-tauri/icons/source.png` (a placeholder); regenerate them with `npm run icons`.
 
@@ -78,6 +103,7 @@ Icons come from `src-tauri/icons/source.png` (a placeholder); regenerate them wi
 | Quit (SIGTERM, same code path as tray Quit and Cmd+Q) | Server shut down gracefully ("Application shutdown complete") in 3.5 s, under the 5 s kill limit |
 | Shell killed with SIGKILL / crash | Server is orphaned unless it has londereetechnologies/automailic#16, which stops it within about 2 s via `AUTOMAILIC_PARENT_PID` |
 | User agent | The UI request carried `Mozilla/5.0 (Macintosh; …) AppleWebKit/605.1.15 (KHTML, like Gecko) AutomailicDesktop/0.1.0` |
+| Bundled server (`npm run build:bundled`) | With no `AUTOMAILIC_BIN`, the app started the frozen server from its own resources; it answered 3.9 s after launch, the window loaded the UI, and it shut down 0.6 s after Quit. The frozen server alone, with no Python on `PATH`, answered in 2.2 s. Size: 215 MB frozen (106 MB compressed); the debug app 283 MB |
 | Pages outside the server | A `window.open` and a navigation to another address both opened in the system browser; the window stayed on its page |
 | Windows | Type-checks (`cargo check --target x86_64-pc-windows-msvc`); not built or run |
 
@@ -86,8 +112,12 @@ Not verified: running on Windows, the tray menu clicked by hand, the untrusted-c
 
 ## Not done yet (what a release needs)
 
-1. **Bundle the server.** Freeze it with PyInstaller as a Tauri sidecar so users don't install
-   Python. Expect roughly 120–180 MB. `psycopg[binary]` and the OCR extra can stay out.
+1. **Bundle the server, for real.** Freezing works (see "With the server bundled"). Still to
+   do: build it on Windows and in CI; trim it (pydantic-ai pulls in every model provider's SDK,
+   and `psycopg[binary]` isn't needed locally); sign every library in the folder for
+   notarization; and decide whether a frozen build is the right long-term shape. An embedded
+   Python runtime with installed wheels avoids freezing problems like the logfire one, and
+   Nuitka (compiled to C) starts faster and is harder to read back, at a much slower build.
 2. **Server-side lifecycle**: londereetechnologies/automailic#16 adds a workspace lock (the CLI
    and the app can't both serve one workspace), a clear error when the port is taken, and
    `AUTOMAILIC_PARENT_PID`, which the shell sets so a crashed app doesn't orphan its server.

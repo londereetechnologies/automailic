@@ -7,7 +7,9 @@
     "tauri": "tauri",
     "dev": "tauri dev",
     "build": "tauri build",
-    "icons": "tauri icon src-tauri/icons/source.png"
+    "icons": "tauri icon src-tauri/icons/source.png",
+    "build:server": "python sidecar/build.py",
+    "build:bundled": "tauri build --config src-tauri/tauri.bundled-server.conf.json"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"
