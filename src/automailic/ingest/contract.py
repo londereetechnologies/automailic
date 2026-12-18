@@ -27,6 +27,18 @@ WATCH_STATE_KEY = "mail_watch_state"
 WATCH_STATE_SCOPE = "mailbox"
 
 
+# Tenant-scoped config key set when this deployment has handed its mail off to another one
+# (``automailic migrate export``, docs/migration.md). While it is set the supervisor polls no
+# mailbox, so two deployments never act on the same mail. Value: ``{"at": iso, "note": str}``.
+HANDOFF_CONFIG_KEY = "deployment.handoff"
+
+
+async def get_handoff(persistence: AsyncPersistenceDriver, tenant_id: str) -> dict[str, Any] | None:
+    """The handoff marker for ``tenant_id``, or None while this deployment owns its mail."""
+    value = await persistence.get_config(tenant_id, HANDOFF_CONFIG_KEY)
+    return value if isinstance(value, dict) else None
+
+
 class WatchState(EmailModel):
     """Durable, per-mailbox ingest state owned by the supervisor.
 

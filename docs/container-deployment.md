@@ -80,6 +80,18 @@ posture. Required on Azure Container Apps / App Service, whose ingress forwards 
 
 ## 4. Moving an existing workspace into a container
 
+**Recommended: a migration bundle** ([migration.md](migration.md)). Stop the local server, run
+`automailic migrate export -o move.acbak`, copy the file into the volume, then run
+`docker compose exec automailic automailic migrate import /data/move.acbak` and
+`docker compose restart`. The bundle carries the mail-watch cursors and, encrypted under your
+passphrase, the stored credentials. The container encrypts those under its own root, so you
+never move the local encryption root, and the local deployment hands its mail off so the two
+never both act on a message. Secrets the local deployment took from environment variables are
+listed by name at export: set them in the container's environment too.
+
+**Alternative: copy the workspace directory as is.** Use this when you want the database itself
+to move unchanged:
+
 1. Stop the local server. Copy the whole workspace directory (default `~/.automailic`: `data/`
    and `config.json`) into the volume. Everything moves as one unit, because the mail-watch
    cursors (`mail_watch_state`) live in the same database; without them the watcher starts

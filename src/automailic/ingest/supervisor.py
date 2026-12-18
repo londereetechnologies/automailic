@@ -32,8 +32,10 @@ from automailic.email import (
     utc_now,
 )
 from automailic.ingest.contract import (
+    HANDOFF_CONFIG_KEY,
     WatchState,
     WatchStateStore,
+    get_handoff,
     poll_for_changes,
     watch_mode_for,
     watch_poll_interval_for,
@@ -181,6 +183,15 @@ class MailWatchSupervisor:
         self._stopping = False
         self._started = True
         for tenant in await self._persistence.list_tenants():
+            if await self._handed_off(tenant.id):
+                # Another deployment owns this tenant's mail now (docs/migration.md): replaying
+                # orphaned turns or polling here would act on mail twice.
+                logger.info(
+                    "mail-watch: tenant %s was handed off to another deployment; not watching its mail "
+                    "(undo with 'automailic migrate resume')",
+                    tenant.id,
+                )
+                continue
             # Durable-wake reconciliation (T01.7): replay any agent turns orphaned by
             # a crash. They run in the background (a few at a time) so startup and live
             # polling don't wait on them. Best-effort per tenant.
@@ -237,9 +248,12 @@ class MailWatchSupervisor:
                         "mail-watch: failed to start mailbox %s/%s", tenant.id, mailbox.id
                     )
 
+    async def _handed_off(self, tenant_id: str) -> bool:
+        return await get_handoff(self._persistence, tenant_id) is not None
+
     async def _start_mailbox(self, tenant_id: str, mailbox_id: str) -> None:
         key = (tenant_id, mailbox_id)
-        if key in self._tasks:
+        if key in self._tasks or await self._handed_off(tenant_id):
             return
         driver = await self._driver_manager.get_driver(tenant_id, mailbox_id)
         mode = watch_mode_for(driver.get_capabilities())
@@ -300,6 +314,44 @@ class MailWatchSupervisor:
             logger.exception("mail-watch: restart failed for %s/%s", tenant_id, mailbox_id)
             return False
         return key in self._tasks
+
+    async def hand_off(self, tenant_id: str, *, note: str | None = None) -> dict[str, Any]:
+        """Stop acting on ``tenant_id``'s mail because another deployment takes it over.
+
+        Sets the durable handoff marker, then waits out any poll round already running for
+        each mailbox: every round checks the marker under the mailbox's poll lock, so once
+        this returns no round here will ingest (or advance a cursor) again, and a migration
+        bundle built afterwards holds the final cursors. Persists across restarts until
+        :meth:`resume_after_handoff` (``automailic migrate resume``)."""
+        marker = {"at": utc_now().isoformat(), "note": note or "handed off to another deployment"}
+        await self._persistence.set_config(tenant_id, HANDOFF_CONFIG_KEY, marker)
+        for tenant_key, mailbox_id in list(self._tasks):
+            if tenant_key != tenant_id:
+                continue
+            async with self._poll_lock((tenant_key, mailbox_id)):
+                pass
+        for key in [key for key in self._tasks if key[0] == tenant_id]:
+            task = self._tasks.pop(key)
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        return marker
+
+    async def resume_after_handoff(self, tenant_id: str) -> list[str]:
+        """Undo :meth:`hand_off`: this deployment owns the tenant's mail again. Restarts the
+        watches (they resume from their cursors). Returns the mailboxes now watched."""
+        await self._persistence.delete_config(tenant_id, HANDOFF_CONFIG_KEY)
+        started: list[str] = []
+        if not self._started:
+            return started
+        for mailbox in await self._persistence.list_mailboxes(tenant_id):
+            if mailbox.provider == "system" or mailbox.settings.get("system_mailbox"):
+                continue
+            if await self.restart_mailbox(tenant_id, mailbox.id):
+                started.append(mailbox.id)
+        return started
 
     async def stop(self) -> None:
         """Cancel all local tasks; leave provider subscriptions intact.
@@ -454,6 +506,8 @@ class MailWatchSupervisor:
 
     async def _poll_with(self, driver: Any, tenant_id: str, mailbox_id: str) -> tuple[bool, int]:
         key = (tenant_id, mailbox_id)
+        if await self._handed_off(tenant_id):
+            return True, 0  # checked under the poll lock: see hand_off()
         state = await self._store.get_or_create(tenant_id, mailbox_id)
         if not state.enabled:
             return True, 0
@@ -792,6 +846,8 @@ class MailWatchSupervisor:
         self, tenant_id: str, mailbox_id: str, provider_message_id: str
     ) -> None:
         """Ingest a single changed message id (webhook fan-out)."""
+        if await self._handed_off(tenant_id):
+            return  # the old subscription still points here; the new deployment has the mail
         await self._ingest_one(tenant_id, mailbox_id, provider_message_id)
 
     async def drain(self, tenant_id: str, mailbox_id: str) -> None:
