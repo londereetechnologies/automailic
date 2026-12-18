@@ -219,6 +219,7 @@ from automailic.api.models import (
     ToolRegisterRequest,
     ToolScopeRequest,
     WatchCreateRequest,
+    resolve_desktop_oauth,
 )
 
 
@@ -329,9 +330,25 @@ def create_app(
         if resolved_settings.entra_sign_in_client_id
         else None
     )
+    # The desktop app signs in with its own Entra registration (a native-app client, published
+    # in /api/auth/descriptor), so its appid is trusted alongside the web sign-in's. Its
+    # directory defaults to the web sign-in's; "common" admits personal accounts only.
+    resolved_settings = resolved_settings.model_copy(
+        update={
+            "desktop_oauth": resolve_desktop_oauth(
+                resolved_settings.desktop_oauth, web_sign_in_tenant_id=resolved_settings.entra_sign_in_tenant_id
+            )
+        }
+    )
+    desktop_microsoft = resolved_settings.desktop_oauth.get("microsoft")
+    desktop_sign_in_app = (
+        TrustedMicrosoftApp(desktop_microsoft.client_id, desktop_microsoft.tenant_id)
+        if desktop_microsoft is not None and desktop_microsoft.client_id
+        else None
+    )
 
     async def _trusted_microsoft_apps(tenant_id: str) -> list[TrustedMicrosoftApp]:
-        apps = [entra_sign_in_app] if entra_sign_in_app is not None else []
+        apps = [app for app in (entra_sign_in_app, desktop_sign_in_app) if app is not None]
         for mailbox in await async_persistence.list_mailboxes(tenant_id):
             if mailbox.provider in {"system", "gmail", "google", "local"} or mailbox.settings.get("system_mailbox"):
                 continue
