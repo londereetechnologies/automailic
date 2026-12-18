@@ -862,3 +862,48 @@ def test_config_import_oauth_block_never_stores_the_client_secret() -> None:
     assert any("not stored" in warning for warning in figma.warnings)
     assert plain.manifest.auth is None  # detected from the 401 challenge at connect time
     assert ours.manifest.auth.authorization_server == "https://auth.x.example" and ours.manifest.auth.scopes == ["a", "b"]
+
+
+def test_each_sign_in_reports_its_result_by_attempt_id(env) -> None:
+    """A client its sign-in window can't message (the desktop app's system browser, a popup
+    whose provider severed window.opener) asks GET /api/mcp/oauth/attempts/{id} instead."""
+    manager, provider, clock = env["manager"], env["provider"], env["clock"]
+    started = asyncio.run(_start(env))
+    attempt = started["attempt_id"]
+    assert asyncio.run(manager.attempt_result(TENANT, attempt, caller=None)) == {"status": "pending", "server_id": "notes"}
+    outcome = asyncio.run(manager.complete_authorization(**provider.authorize(started["authorization_url"])))
+    assert outcome.status == "connected" and outcome.opened_outside is False
+    assert asyncio.run(manager.attempt_result(TENANT, attempt, caller=None)) == {"status": "connected", "server_id": "notes"}
+
+    # A failure carries its error code (never the provider's description).
+    started = asyncio.run(_start(env))
+    callback = provider.authorize(started["authorization_url"])
+    callback["code"] = None
+    asyncio.run(manager.complete_authorization(**callback, error="access_denied", error_description="nope <b>"))
+    assert asyncio.run(manager.attempt_result(TENANT, started["attempt_id"], caller=None)) == {
+        "status": "failed",
+        "server_id": "notes",
+        "error": "access_denied",
+    }
+
+    # Unknown, oversized, other tenant: nothing. Results expire with the sign-in window.
+    assert asyncio.run(manager.attempt_result(TENANT, "nope", caller=None)) is None
+    assert asyncio.run(manager.attempt_result(TENANT, "x" * 65, caller=None)) is None
+    assert asyncio.run(manager.attempt_result("tenant_b", attempt, caller=None)) is None
+    clock.now += 601
+    assert asyncio.run(manager.attempt_result(TENANT, attempt, caller=None)) is None
+
+
+def test_an_attempt_is_only_its_starters_to_ask_about(env) -> None:
+    manager = env["manager"]
+    started = asyncio.run(_start(env, actor_user_id="user_a"))
+    attempt = started["attempt_id"]
+    assert asyncio.run(manager.attempt_result(TENANT, attempt, caller="user_b")) is None
+    assert asyncio.run(manager.attempt_result(TENANT, attempt, caller="user_a"))["status"] == "pending"
+
+
+def test_a_sign_in_opened_outside_is_marked_for_the_callback_page(env) -> None:
+    manager, provider = env["manager"], env["provider"]
+    started = asyncio.run(_start(env, opened_outside=True))
+    outcome = asyncio.run(manager.complete_authorization(**provider.authorize(started["authorization_url"])))
+    assert outcome.status == "connected" and outcome.opened_outside is True

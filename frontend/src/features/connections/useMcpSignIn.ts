@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { MCP_OAUTH_MESSAGE_TYPE, type McpOAuthPopupMessage } from "@/lib/types";
 
-import { startMcpOAuth } from "./api";
+import { getMcpOAuthAttempt, startMcpOAuth } from "./api";
 import { failureCopy, startErrorCopy } from "./copy";
 
 // One-click sign-in to a hosted MCP server (Figma, Canva, Drive, a hosted CMS…).
@@ -17,6 +17,14 @@ import { failureCopy, startErrorCopy } from "./copy";
 // stay authoritative (see `authoritative`). If the popup is blocked the whole tab goes to
 // the provider instead, after stashing a resume marker so the app reopens the conversation
 // when the callback sends the user back (takeMcpSignInResume).
+//
+// The message doesn't always arrive: some providers sever window.opener, and an installed web
+// app may open the popup in the system browser. So while waiting, the hook also asks the
+// server how the attempt ended (GET /api/mcp/oauth/attempts/{id}), whichever comes first.
+//
+// In the desktop app (user agent "AutomailicDesktop/…") there is no popup: the page navigates
+// to the provider and the app opens that in the system browser instead (Google refuses
+// sign-in inside an embedded window), and the result only ever comes from the server.
 
 export const MCP_OAUTH_POPUP_NAME = "automailic-oauth";
 export const MCP_OAUTH_POPUP_FEATURES = "popup,width=520,height=720";
@@ -25,6 +33,15 @@ export const MCP_OAUTH_POPUP_FEATURES = "popup,width=520,height=720";
 export const MCP_OAUTH_RESUME_KEY = "automailic.mcp_oauth.pending";
 // A marker older than this is stale (an abandoned sign-in), never a reason to jump.
 const RESUME_MAX_AGE_MS = 30 * 60 * 1000;
+// How often to ask the server about a sign-in under way, and for how long at most (the
+// server forgets a sign-in after 10 minutes).
+const ATTEMPT_POLL_MS = 1500;
+const ATTEMPT_MAX_WAIT_MS = 11 * 60 * 1000;
+
+/** The desktop app: sign-in pages open in the system browser, not in a popup. */
+export function signInOpensInSystemBrowser(): boolean {
+  return typeof navigator !== "undefined" && /\bAutomailicDesktop\//.test(navigator.userAgent);
+}
 
 export type McpSignInPhase = "idle" | "starting" | "waiting" | "redirecting" | "connected" | "failed";
 
@@ -177,6 +194,8 @@ export function useMcpSignIn({
   locked = false,
 }: UseMcpSignInOptions): McpSignIn {
   const [state, setState] = useState<McpSignInState>(IDLE);
+  // The server's id for the sign-in under way, to ask how it ended.
+  const [attemptId, setAttemptId] = useState<string | null>(null);
   // Bumped per sign-in attempt so a slow start call from an earlier click can't clobber a
   // newer one (or a result that already arrived).
   const attemptRef = useRef(0);
@@ -234,6 +253,55 @@ export function useMcpSignIn({
     return () => window.removeEventListener("message", onMessage);
   }, [listening, serverId]);
 
+  // Ask the server how the sign-in went, for when no message arrives: a desktop app's system
+  // browser, an installed web app's, or a provider that severed window.opener. Asks again at
+  // once when the user comes back to this window.
+  const polling = state.phase === "waiting" && attemptId !== null;
+  useEffect(() => {
+    if (!polling || attemptId === null) return;
+    const attempt = attemptRef.current;
+    const deadline = Date.now() + ATTEMPT_MAX_WAIT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    let inFlight = false;
+    const check = async () => {
+      if (stopped || inFlight) return;
+      inFlight = true;
+      let result: Awaited<ReturnType<typeof getMcpOAuthAttempt>> | undefined;
+      try {
+        result = await getMcpOAuthAttempt(attemptId, tenantId);
+      } catch {
+        result = undefined; // offline for a moment: ask again next time
+      } finally {
+        inFlight = false;
+      }
+      if (stopped || !mountedRef.current || attempt !== attemptRef.current) return;
+      if (result === null || Date.now() > deadline) {
+        setState(IDLE); // the server forgot it (expired): back to the button
+        return;
+      }
+      if (result && result.status !== "pending") {
+        attemptRef.current += 1;
+        setState(
+          result.status === "connected" ? { phase: "connected" } : { phase: "failed", error: failureCopy(result.error) },
+        );
+        return;
+      }
+      timer = setTimeout(() => void check(), ATTEMPT_POLL_MS);
+    };
+    const onFocus = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      void check();
+    };
+    timer = setTimeout(() => void check(), ATTEMPT_POLL_MS);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [polling, attemptId, tenantId]);
+
   // Same-tab fallback, then Back from the provider restores this page from the bfcache with
   // its JS state intact: drop the "taking you there" state (and the unused marker).
   const redirecting = state.phase === "redirecting";
@@ -254,7 +322,26 @@ export function useMcpSignIn({
     if (lockedRef.current) return; // the start call would be refused: not this viewer's sign-in
     const attempt = ++attemptRef.current;
     claimFlow(flow);
+    setAttemptId(null);
     const current = () => mountedRef.current && attempt === attemptRef.current;
+
+    if (signInOpensInSystemBrowser()) {
+      // The desktop app opens any page outside Automailic in the system browser, so navigating
+      // there leaves this window where it is. The result comes back from the server.
+      setState({ phase: "starting" });
+      void (async () => {
+        try {
+          const started = await startMcpOAuth(serverId, { conversationId, openedOutside: true }, tenantId);
+          if (!current()) return;
+          setAttemptId(started.attempt_id ?? null);
+          setState({ phase: "waiting" });
+          window.location.assign(started.authorization_url);
+        } catch (err) {
+          if (current()) setState({ phase: "failed", error: startErrorCopy(err) });
+        }
+      })();
+      return;
+    }
 
     // Open the window now, inside the click: blockers allow window.open only during the
     // user's gesture, and the start call below is async. Reuses an already-open sign-in
@@ -272,7 +359,9 @@ export function useMcpSignIn({
     void (async () => {
       let authorizationUrl: string;
       try {
-        authorizationUrl = (await startMcpOAuth(serverId, { conversationId }, tenantId)).authorization_url;
+        const started = await startMcpOAuth(serverId, { conversationId }, tenantId);
+        authorizationUrl = started.authorization_url;
+        if (attempt === attemptRef.current) setAttemptId(started.attempt_id ?? null);
       } catch (err) {
         if (attempt !== attemptRef.current) return; // a newer click owns the window now
         if (popup && !blocked && !popup.closed) popup.close();
