@@ -14,13 +14,21 @@ This is the OAuth-first slice:
   provider access token into a *provider-verified* identity by calling Graph ``/me`` /
   Google ``userinfo`` server-side. We never trust the client's claimed account.
 * ``AppAuthService`` — verified identity → resolved user → minted session.
+* ``check_microsoft_issuer`` — a Graph token proves *some* Entra user signed in to *some*
+  app; it is only proof of identity once the token's directory (``tid``) and application
+  (``appid``) are ones this workspace trusts. Without that pin, an admin of any other Entra
+  tenant could set a user's ``mail`` to one of our users' addresses and sign in as them
+  (the "nOAuth" pattern), or replay a Graph token issued to an unrelated app.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import json
 import secrets
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -51,6 +59,108 @@ class VerifiedIdentity:
     email: str
     provider: str
     display_name: str | None = None
+    # Microsoft: the directory (``tid``) and application (``appid``/``azp``) the access token
+    # was issued for, read from the token after Graph accepted it. None for an opaque
+    # (personal Microsoft account) token, whose claims are not readable.
+    issuer_tenant_id: str | None = None
+    client_id: str | None = None
+
+
+# --------------------------------------------------------------------------- #
+# Issuer pinning (Microsoft)
+# --------------------------------------------------------------------------- #
+
+#: The fixed directory every personal Microsoft account (outlook.com, live.com) signs in to.
+MSA_CONSUMER_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad"
+#: Authorities that are not one directory: apps registered this way accept many tenants.
+MULTI_TENANT_AUTHORITIES = frozenset({"", "common", "organizations", "consumers"})
+
+
+@dataclass(slots=True, frozen=True)
+class TrustedMicrosoftApp:
+    """An Entra app registration this workspace signs users in with: its application
+    (client) ID and the directory (tenant) ID it is pinned to (None/common = unpinned)."""
+
+    client_id: str
+    tenant_id: str | None = None
+
+    @property
+    def pinned_tenant(self) -> str | None:
+        tenant = (self.tenant_id or "").strip().lower()
+        return None if tenant in MULTI_TENANT_AUTHORITIES else tenant
+
+    @property
+    def allows_personal_accounts(self) -> bool:
+        tenant = (self.tenant_id or "").strip().lower()
+        return tenant in {"", "common", "consumers"} or tenant == MSA_CONSUMER_TENANT_ID
+
+
+def jwt_claims(token: str) -> dict[str, object] | None:
+    """The (unverified) payload of a JWT, or None for an opaque token.
+
+    Only safe to use on a token the issuing resource server has just accepted: Graph's
+    acceptance is what makes the claims authentic, not this decode."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    payload = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except (ValueError, UnicodeError):
+        return None
+    return claims if isinstance(claims, dict) else None
+
+
+def check_microsoft_issuer(identity: VerifiedIdentity, trusted: Iterable[TrustedMicrosoftApp]) -> None:
+    """Refuse a Microsoft identity unless its token came from a trusted app + directory.
+
+    * Work/school token: ``appid`` must be a trusted app, and ``tid`` that app's pinned
+      directory. An app registered as multi-tenant (``common``/``organizations``) cannot
+      vouch for work/school accounts — any tenant admin controls their users' ``mail``.
+    * Personal account (``tid`` = the consumer directory, or an opaque token): accepted
+      only through an app that allows personal accounts; those addresses are owned by
+      Microsoft's consumer directory and cannot be claimed by another tenant.
+    Non-Microsoft identities pass through unchanged.
+    """
+    if identity.provider != "microsoft":
+        return
+    apps = list(trusted)
+    if not apps:
+        raise AppAuthError(
+            "Microsoft sign-in is not set up for this workspace: configure an Entra app "
+            "registration (application and directory ID) first"
+        )
+    if identity.client_id is None or identity.issuer_tenant_id is None:
+        # Opaque Graph tokens are issued only to personal Microsoft accounts.
+        if any(app.allows_personal_accounts for app in apps):
+            return
+        raise AppAuthError("this Microsoft sign-in could not be tied to this workspace's Entra app")
+    client_id = identity.client_id.strip().lower()
+    tid = identity.issuer_tenant_id.strip().lower()
+    for app in apps:
+        if app.client_id.strip().lower() != client_id:
+            continue
+        if app.pinned_tenant is not None and app.pinned_tenant == tid:
+            return
+        if tid == MSA_CONSUMER_TENANT_ID and app.allows_personal_accounts:
+            return
+    raise AppAuthError(
+        "this Microsoft sign-in is from a directory or app this workspace does not trust "
+        "(set the Entra directory (tenant) ID — a GUID — on the app registration you sign in with)"
+    )
+
+
+#: Resolves the trusted Microsoft apps of one workspace (tenant) at sign-in time.
+TrustedAppsResolver = Callable[[str], Awaitable[list[TrustedMicrosoftApp]]]
+
+
+async def enforce_identity_issuer(
+    resolver: TrustedAppsResolver | None, tenant_id: str, identity: VerifiedIdentity
+) -> None:
+    """Apply the issuer pin for ``tenant_id`` (no resolver = no pin; tests with fake verifiers)."""
+    if resolver is None or identity.provider != "microsoft":
+        return
+    check_microsoft_issuer(identity, await resolver(tenant_id))
 
 
 @dataclass(slots=True, frozen=True)
@@ -126,10 +236,17 @@ class MicrosoftGraphVerifier:
         if not isinstance(email, str) or "@" not in email:
             raise AppAuthError("Microsoft profile has no usable email")
         display = body.get("displayName")
+        # Graph accepted this exact token, so its claims are authentic: record which
+        # directory and app it was issued for (check_microsoft_issuer pins both).
+        claims = jwt_claims(access_token) or {}
+        tid = claims.get("tid")
+        app_id = claims.get("appid") or claims.get("azp")
         return VerifiedIdentity(
             email=email,
             provider=self.provider,
             display_name=display if isinstance(display, str) else None,
+            issuer_tenant_id=tid if isinstance(tid, str) else None,
+            client_id=app_id if isinstance(app_id, str) else None,
         )
 
 
@@ -259,10 +376,13 @@ class AppAuthService:
         persistence: AsyncPersistenceDriver,
         sessions: AppSessionService,
         verifiers: dict[str, IdentityVerifier],
+        *,
+        trusted_microsoft_apps: TrustedAppsResolver | None = None,
     ) -> None:
         self._persistence = persistence
         self._sessions = sessions
         self._verifiers = verifiers
+        self._trusted_microsoft_apps = trusted_microsoft_apps
 
     async def login_oauth(
         self,
@@ -276,6 +396,7 @@ class AppAuthService:
         if verifier is None:
             raise AppAuthError(f"unsupported sign-in provider: {provider!r}")
         identity = await verifier.verify(access_token)
+        await enforce_identity_issuer(self._trusted_microsoft_apps, tenant_id, identity)
         user = await self._resolve_user(tenant_id, identity.email)
         mailboxes = await self._persistence.list_mailboxes(tenant_id, user_id=user.id)
         return await self._sessions.mint(

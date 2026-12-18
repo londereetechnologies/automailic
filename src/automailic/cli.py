@@ -87,6 +87,11 @@ class LocalCliConfig(CliModel):
     # let any client spoof the forwarded proto/host (which feeds OAuth redirect origins
     # and the Secure-cookie decision); set this to your proxy's address, not "*".
     forwarded_allow_ips: str = "127.0.0.1"
+    # A reverse proxy / cloud ingress in front of us terminates TLS and forwards plain HTTP
+    # (Azure Container Apps, App Service, nginx/Caddy). The server then binds plaintext even
+    # off-loopback, but ALWAYS enforces sessions + rate limits and marks cookies Secure,
+    # whatever the bind address — a loopback bind behind a proxy is still a remote exposure.
+    tls_terminated_by_proxy: bool = False
     # Mail watch (docs/mail-push.md). The public HTTPS URL Microsoft Graph pushes new-mail
     # notifications to (a bare origin gets /api/mail/webhooks/graph); unset = poll only.
     # Overridden by AUTOMAILIC_MAIL_WATCH_NOTIFICATION_URL and `serve --mail-watch-notification-url`.
@@ -267,7 +272,7 @@ def ensure_https(config: LocalCliConfig) -> LocalCliConfig:
     or expiring one is ``renew_managed_cert``'s job at server start, so no other entrypoint ever
     swaps the files under a running server.
     """
-    if not uses_managed_cert(config):
+    if config.tls_terminated_by_proxy or not uses_managed_cert(config):
         return config
     cert_path, key_path = managed_cert_paths(config)
     if not (cert_path.is_file() and key_path.is_file()):
@@ -684,6 +689,87 @@ def prompt_provider_config(config: LocalCliConfig, *, reason: str | None = None)
     return updated
 
 
+# How long `serve` waits for open requests (event streams included) after SIGTERM.
+GRACEFUL_SHUTDOWN_SECONDS = 5
+
+
+# --- Server settings from the environment (containers / cloud) --------------------------
+#
+# A container has no interactive setup step, so `serve` also reads its listen/TLS/owner
+# settings from the environment (precedence: serve flag > env > config.json). These are
+# applied in memory on every start, never written back to config.json, so the platform's
+# environment stays the single source of truth for a deployment.
+SERVER_HOST_ENV = "AUTOMAILIC_HOST"
+SERVER_PORT_ENV = "AUTOMAILIC_PORT"
+SSL_CERTFILE_ENV = "AUTOMAILIC_SSL_CERTFILE"
+SSL_KEYFILE_ENV = "AUTOMAILIC_SSL_KEYFILE"
+FORWARDED_ALLOW_IPS_ENV = "AUTOMAILIC_FORWARDED_ALLOW_IPS"
+TLS_TERMINATED_BY_PROXY_ENV = "AUTOMAILIC_TLS_TERMINATED_BY_PROXY"
+OWNER_EMAIL_ENV = "AUTOMAILIC_OWNER_EMAIL"
+AGENT_BASE_URL_ENV = "AUTOMAILIC_AGENT_BASE_URL"
+AGENT_MODEL_ENV = "AUTOMAILIC_AGENT_MODEL"
+ENTRA_CLIENT_ID_ENV = "AUTOMAILIC_ENTRA_CLIENT_ID"
+ENTRA_TENANT_ID_ENV = "AUTOMAILIC_ENTRA_TENANT_ID"
+_MULTI_TENANT_ENTRA_AUTHORITIES = frozenset({"common", "organizations", "consumers"})
+
+
+def _env_flag(name: str) -> bool | None:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return None
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise typer.BadParameter(f"{name} must be true/false, got {raw!r}")
+
+
+def apply_server_env_overrides(config: LocalCliConfig) -> LocalCliConfig:
+    """Overlay AUTOMAILIC_* server settings from the environment onto the saved config."""
+    updates: dict[str, object] = {}
+    for env_name, field_name in (
+        (SERVER_HOST_ENV, "host"),
+        (SSL_CERTFILE_ENV, "ssl_certfile"),
+        (SSL_KEYFILE_ENV, "ssl_keyfile"),
+        (FORWARDED_ALLOW_IPS_ENV, "forwarded_allow_ips"),
+        (OWNER_EMAIL_ENV, "user_email"),
+        (AGENT_BASE_URL_ENV, "agent_base_url"),
+        (AGENT_MODEL_ENV, "agent_model"),
+    ):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            updates[field_name] = value
+    port = os.environ.get(SERVER_PORT_ENV, "").strip()
+    if port:
+        try:
+            updates["port"] = int(port)
+        except ValueError as exc:
+            raise typer.BadParameter(f"{SERVER_PORT_ENV} must be an integer, got {port!r}") from exc
+    proxy = _env_flag(TLS_TERMINATED_BY_PROXY_ENV)
+    if proxy is not None:
+        updates["tls_terminated_by_proxy"] = proxy
+    return config.model_copy(update=updates) if updates else config
+
+
+def entra_sign_in_from_env() -> tuple[str | None, str | None]:
+    """The Entra app registration operators sign in with (AUTOMAILIC_ENTRA_*), validated.
+
+    Sign-in is pinned to ONE directory: a multi-tenant authority (common/organizations)
+    would let a user of any Entra tenant claim any email address via their profile."""
+    client_id = os.environ.get(ENTRA_CLIENT_ID_ENV, "").strip() or None
+    tenant_id = os.environ.get(ENTRA_TENANT_ID_ENV, "").strip() or None
+    if client_id is None and tenant_id is None:
+        return None, None
+    if client_id is None or tenant_id is None:
+        raise typer.BadParameter(f"set both {ENTRA_CLIENT_ID_ENV} and {ENTRA_TENANT_ID_ENV} (or neither)")
+    if tenant_id.lower() in _MULTI_TENANT_ENTRA_AUTHORITIES:
+        raise typer.BadParameter(
+            f"{ENTRA_TENANT_ID_ENV} must be your directory (tenant) ID, not {tenant_id!r}: "
+            "sign-in is pinned to one Entra tenant"
+        )
+    return client_id, tenant_id
+
+
 def launch_server(
     config: LocalCliConfig,
     *,
@@ -702,7 +788,17 @@ def launch_server(
     )
     # Automailic always serves HTTPS: with no operator certificate it serves the one it manages
     # (issued by the per-user local certificate authority on a loopback bind), renewed here.
-    managed_tls = uses_managed_cert(config) and config.host in LOOPBACK_BIND_HOSTS
+    proxy_tls = config.tls_terminated_by_proxy
+    if proxy_tls:
+        if not uses_managed_cert(config):
+            raise typer.BadParameter(
+                "TLS is terminated by your proxy, so this server serves plain HTTP: drop "
+                "--ssl-certfile/--ssl-keyfile, or turn off --tls-terminated-by-proxy to serve TLS here."
+            )
+        # Any automailic-managed certificate recorded in config.json is simply not used.
+        config = config.model_copy(update={"ssl_certfile": None, "ssl_keyfile": None})
+    entra_client_id, entra_tenant_id = entra_sign_in_from_env()
+    managed_tls = not proxy_tls and uses_managed_cert(config) and config.host in LOOPBACK_BIND_HOSTS
     if managed_tls:
         renew_managed_cert(config)
     config = ensure_https(config)
@@ -716,7 +812,7 @@ def launch_server(
     # "" is NOT loopback: uvicorn/asyncio bind an empty host to every interface.
     _loopback_hosts = {"127.0.0.1", "localhost", "::1"}
     is_remote = config.host not in _loopback_hosts
-    if is_remote and not config.tls_enabled:
+    if is_remote and not config.tls_enabled and not proxy_tls:
         raise typer.BadParameter(
             "Automailic refuses to bind plaintext HTTP on a non-loopback interface. "
             "Supply --ssl-certfile and --ssl-keyfile, or bind to a loopback address "
@@ -726,7 +822,9 @@ def launch_server(
     # Any non-loopback bind is a remote exposure: require a session token on every
     # /api/* call instead of trusting the host. Loopback keeps the single-operator
     # "trust the host" posture (no session needed) so `automailic serve` stays frictionless.
-    require_session = is_remote
+    # Behind a TLS-terminating proxy the bind address says nothing about who can reach us
+    # (a 127.0.0.1 bind behind nginx is internet-facing), so the proxy mode always enforces.
+    require_session = is_remote or proxy_tls
     app_instance = create_app(
         runtime,
         ApiSettings(
@@ -742,11 +840,22 @@ def launch_server(
             # The local server is the deployment: without the watcher no mail is ever
             # ingested, so search/RAG only ever saw messages the user happened to open.
             mail_watch_enabled=os.environ.get("AUTOMAILIC_MAIL_WATCH", "1") != "0",
+            # The browser reached us over HTTPS at the proxy, whatever scheme the hop used.
+            force_secure_cookies=proxy_tls,
+            entra_sign_in_client_id=entra_client_id,
+            entra_sign_in_tenant_id=entra_tenant_id,
             **mail_watch,
         ),
     )
     if mail_watch["mail_watch_notification_url"]:
         typer.echo(f"Mail push: Microsoft Graph notifications go to {mail_watch['mail_watch_notification_url']}")
+    if proxy_tls and is_remote and config.forwarded_allow_ips.strip() == "127.0.0.1":
+        typer.echo(
+            "WARNING: --tls-terminated-by-proxy on a non-loopback bind, but --forwarded-allow-ips is "
+            "still 127.0.0.1, so your proxy's X-Forwarded-Proto/Host are ignored (OAuth redirect URLs "
+            "will say http://). Set it to the proxy's address or subnet.",
+            err=True,
+        )
     if is_remote and config.forwarded_allow_ips.strip() == "*":
         typer.echo(
             "WARNING: serving on a non-loopback interface with --forwarded-allow-ips=* — "
@@ -772,6 +881,10 @@ def launch_server(
             # the trusted proxy, not any peer (the old "*" was spoofable).
             proxy_headers=True,
             forwarded_allow_ips=config.forwarded_allow_ips,
+            # Event streams (/api/alerts/stream and the conversation streams) never end on
+            # their own, so without a cap uvicorn waits on them until the orchestrator's
+            # SIGKILL (30 s in Docker and Kubernetes). Cancel them after a short grace.
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
         )
     finally:
         close_runtime(runtime)
@@ -1613,11 +1726,31 @@ def serve(
         min=MIN_MAIL_WATCH_POLL_SECONDS,
         help="Seconds between mail-watch polls for this run (default 30, minimum 10).",
     ),
+    tls_terminated_by_proxy: bool | None = typer.Option(
+        None,
+        "--tls-terminated-by-proxy/--no-tls-terminated-by-proxy",
+        help=(
+            "A reverse proxy / cloud ingress terminates TLS and forwards plain HTTP: serve HTTP, "
+            "always require sign-in, mark cookies Secure. Also AUTOMAILIC_TLS_TERMINATED_BY_PROXY."
+        ),
+    ),
+    init_if_missing: bool = typer.Option(
+        False,
+        "--init-if-missing",
+        help="Create a default workspace config when none is saved (containers; never prompts).",
+    ),
 ) -> None:
-    """Run the local Automailic server using saved config."""
+    """Run the local Automailic server using saved config (plus AUTOMAILIC_* env overrides)."""
     config = load_config()
     if config is None:
-        raise typer.BadParameter("no saved config found; run 'automailic' first")
+        if not init_if_missing:
+            raise typer.BadParameter("no saved config found; run 'automailic' first")
+        config = resolve_config(None)
+        save_config(config)
+        typer.echo(f"Created workspace config at {config_path()}")
+    config = apply_server_env_overrides(config)
+    if tls_terminated_by_proxy is not None:
+        config = config.model_copy(update={"tls_terminated_by_proxy": tls_terminated_by_proxy})
     if ssl_certfile is not None or ssl_keyfile is not None:
         config = config.model_copy(update={"ssl_certfile": ssl_certfile, "ssl_keyfile": ssl_keyfile})
     if forwarded_allow_ips is not None:

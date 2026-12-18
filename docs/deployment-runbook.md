@@ -60,7 +60,12 @@ Nothing to build — verify the posture:
   only with the documented, off-by-default setting.
 
 Login is OAuth via the configured mail provider (`/api/auth/oauth/{provider}`); the pre-session login
-screen reads `/api/auth/descriptor` (auth-exempt) to learn which providers are available.
+screen reads `/api/auth/descriptor` (auth-exempt) to learn which providers are available. A fresh
+server with no mailbox signs operators in through an env-configured Entra app
+(`AUTOMAILIC_ENTRA_CLIENT_ID` / `AUTOMAILIC_ENTRA_TENANT_ID`, see container-deployment.md §2).
+- [ ] Microsoft sign-in is **pinned** to trusted Entra app(s) + directory: give every app
+  registration a directory (tenant) ID, because an app set to `common` cannot sign in work/school
+  accounts. This blocks the "nOAuth" attack, where another tenant forges a `mail` attribute.
 
 ---
 
@@ -97,11 +102,19 @@ automailic serve --ssl-certfile /etc/automailic/tls/fullchain.pem \
 ```
 (Host is taken from saved config; if no cert is supplied for a remote bind, the start is refused.)
 
-**B. Reverse proxy terminates TLS**, forwarding to a loopback Automailic bind:
-- Bind Automailic to `127.0.0.1` (keeps it off the public interface).
+**B. Reverse proxy terminates TLS**, forwarding plain HTTP to Automailic:
+- [ ] Start with **`--tls-terminated-by-proxy`** (or `AUTOMAILIC_TLS_TERMINATED_BY_PROXY=1`). This
+  is required: without it, a `127.0.0.1` bind behind the proxy keeps the trusted-localhost posture
+  (no session, no rate limits). Every request then arrives from the proxy, and a request with no
+  `Origin` header (curl, a script) gets operator authority. In proxy mode, sessions and rate limits
+  are always enforced and cookies are marked `Secure`, whatever the bind address.
+- Bind to `127.0.0.1` when the proxy is on the same host, or `0.0.0.0` in a container behind a
+  cloud ingress (Azure Container Apps / App Service forward plain HTTP).
 - Terminate TLS at nginx/Caddy/cloud LB.
-- [ ] Set `--forwarded-allow-ips <proxy-ip>` to your proxy's address. **Never `*` on a public bind** —
-  the server warns if you do (it lets clients spoof `X-Forwarded-*`).
+- [ ] Set `--forwarded-allow-ips <proxy-ip-or-cidr>` to your proxy's address. **Never `*` on a public
+  bind**: the server warns if you do, because it lets clients spoof `X-Forwarded-*`.
+
+Containers and Azure: see [container-deployment.md](container-deployment.md).
 
 ---
 
@@ -164,7 +177,8 @@ provider once, and record the result + any manual steps here:
 ## 9. Go-live checklist (the one-screen summary)
 
 - [ ] Host hardening: non-owner service account, read-only delivery, EDR `[§9.1–9.4]`
-- [ ] Off-loopback bind ⇒ session enforced; no header-trust; tenant-pinned `[G1 G2 G3]`
+- [ ] Off-loopback bind (or `--tls-terminated-by-proxy`) ⇒ session enforced; no header-trust; tenant-pinned `[G1 G2 G3]`
+- [ ] Microsoft sign-in pinned to your Entra directory + app (no `common` app registrations)
 - [ ] Encryption root = env-injected/keychain (not file); Postgres at-rest verified `[G6]`
 - [ ] TLS served or proxy-terminated; `--forwarded-allow-ips` set, never `*` `[G4]`
 - [ ] Rate limits reviewed `[G4]`
