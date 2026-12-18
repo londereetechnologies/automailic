@@ -314,6 +314,9 @@ fn spawn_server(shell: &Shell, bin: &PathBuf) -> std::io::Result<Child> {
         .args(["serve", "--no-browser"])
         .env("PATH", &shell.path)
         .env("AUTOMAILIC_HOME", &shell.info.home)
+        // The server stops itself once this process is gone, so a crash or force quit of the
+        // app doesn't leave it running (servers that predate this ignore it).
+        .env("AUTOMAILIC_PARENT_PID", std::process::id().to_string())
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -324,6 +327,14 @@ fn spawn_server(shell: &Shell, bin: &PathBuf) -> std::io::Result<Child> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command.spawn()
+}
+
+/// The last non-empty line written to the log after byte `start`, shortened for the status page.
+fn last_log_line(path: &PathBuf, start: u64) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(bytes.get(start as usize..)?);
+    let line = text.lines().map(str::trim).filter(|l| !l.is_empty()).last()?;
+    Some(line.chars().take(400).collect())
 }
 
 /// Attach to a running server, or start one and wait for it. Runs on its own thread.
@@ -354,6 +365,8 @@ fn supervise(app: AppHandle) {
     };
 
     shell.set("starting", "Starting the Automailic server…", Some(bin.display().to_string()));
+    // Where this run's output starts in the (appended) log, to show why it stopped if it does.
+    let log_start = fs::metadata(shell.info.log_path()).map(|m| m.len()).unwrap_or(0);
     match spawn_server(&shell, &bin) {
         Ok(child) => *shell.child.lock().unwrap() = Some(child),
         Err(err) => return shell.set("failed", "Couldn't start the server.", Some(err.to_string())),
@@ -375,7 +388,9 @@ fn supervise(app: AppHandle) {
             }
         };
         if let Some(code) = exited {
-            return shell.set("failed", format!("The server stopped during startup ({code})."), None);
+            // The CLI's own explanation (workspace in use, port taken, bad config) is its last line.
+            let reason = last_log_line(&shell.info.log_path(), log_start);
+            return shell.set("failed", format!("The server stopped during startup ({code})."), reason);
         }
         match probe(&shell.info) {
             Probe::Up => {

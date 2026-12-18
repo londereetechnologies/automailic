@@ -76,7 +76,7 @@ Icons come from `src-tauri/icons/source.png` (a placeholder); regenerate them wi
 | No server running | App started `automailic serve`, the window loaded `/ui`, its assets and the alert stream over trusted HTTPS |
 | Server already running | App attached (started nothing) and left that server running after quitting |
 | Quit (SIGTERM, same code path as tray Quit and Cmd+Q) | Server shut down gracefully ("Application shutdown complete") in 3.5 s, under the 5 s kill limit |
-| Shell killed with SIGKILL / crash | Server is orphaned (see below) |
+| Shell killed with SIGKILL / crash | Server is orphaned unless it has londereetechnologies/automailic#16, which stops it within about 2 s via `AUTOMAILIC_PARENT_PID` |
 | User agent | The UI request carried `Mozilla/5.0 (Macintosh; …) AppleWebKit/605.1.15 (KHTML, like Gecko) AutomailicDesktop/0.1.0` |
 | Windows | Type-checks (`cargo check --target x86_64-pc-windows-msvc`); not built or run |
 
@@ -87,11 +87,12 @@ Not verified: running on Windows, the tray menu clicked by hand, the untrusted-c
 
 1. **Bundle the server.** Freeze it with PyInstaller as a Tauri sidecar so users don't install
    Python. Expect roughly 120–180 MB. `psycopg[binary]` and the OCR extra can stay out.
-2. **Server-side lifecycle** (proposed to the session that owns `cli.py`):
-   - start and stop from code with `uvicorn.Server` and a `timeout_graceful_shutdown`;
-   - a lock on `AUTOMAILIC_HOME` so the CLI and the app can't both serve one workspace;
-   - a clear error when the port is taken (OAuth redirects are registered against it);
-   - exit when the parent app dies, so a crash doesn't orphan the server.
+2. **Server-side lifecycle**: londereetechnologies/automailic#16 adds a workspace lock (the CLI
+   and the app can't both serve one workspace), a clear error when the port is taken, and
+   `AUTOMAILIC_PARENT_PID`, which the shell sets so a crashed app doesn't orphan its server.
+   `timeout_graceful_shutdown` already landed with the cloud deployment work. When a server
+   the app started exits during startup, the status page shows the last line it logged, which is
+   where those errors go.
 3. **Sign-in outside the window.** MCP sign-in opens a popup and reports back through
    `window.opener` (`frontend/src/features/connections/useMcpSignIn.ts`). Webviews block popups
    and Google refuses embedded sign-in, so this has to move to the system browser, with the result
