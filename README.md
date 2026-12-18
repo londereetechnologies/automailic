@@ -7,11 +7,11 @@ incoming mail, drafts replies, and runs the automations you describe in plain la
 with consequences, such as sending, forwarding or changing configuration, goes through an approval
 gate first, so a person stays in control of what leaves the building.
 
-> **Status: alpha.** Automailic is built for a single operator running it on their own machine
-> (`localhost`). The web API does not yet authenticate callers, so **do not expose it to a network
-> or the internet**. See [SECURITY.md](SECURITY.md) and
-> [`tasks/roadmap/14-deployment-readiness.md`](tasks/roadmap/14-deployment-readiness.md) for what
-> remains before a hosted deployment is safe.
+> **Status: alpha.** On `localhost` Automailic trusts the local machine and does not ask you to
+> sign in, so **do not expose that mode to a network**. To run it on a server, use server mode
+> (the [container image](docs/container-deployment.md) does this): sign-in is enforced on every
+> API call. See [SECURITY.md](SECURITY.md) and the
+> [deployment runbook](docs/deployment-runbook.md) before a hosted deployment.
 
 ## What it does
 
@@ -245,13 +245,15 @@ PYTHONPATH=src pytest
 ## Docker
 
 ```bash
-docker build -t automailic .
-docker run --rm -p 3000:3000 -v "$HOME/.automailic:/root/.automailic" automailic
+cp docker/automailic.env.example .env   # set the master key, Entra sign-in app and owner email
+docker compose up -d --build
 ```
 
-The image builds the frontend and installs the package. `automailic serve` reads saved config from the
-mounted `~/.automailic`; set the config host to `0.0.0.0` to reach the server from outside the
-container. See the [Dockerfile](Dockerfile) for details.
+The container configures itself from `AUTOMAILIC_*` environment variables and keeps all state on
+the `/data` volume. It runs unprivileged and always requires sign-in. It serves HTTPS itself, or
+plain HTTP behind a TLS-terminating proxy (`AUTOMAILIC_TLS_TERMINATED_BY_PROXY=1`). See
+[docs/container-deployment.md](docs/container-deployment.md) for settings, migrating an existing
+workspace, and Azure.
 
 ## Upgrading from autocomms
 

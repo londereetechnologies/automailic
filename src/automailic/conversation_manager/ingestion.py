@@ -132,6 +132,12 @@ class IngestionMixin:
             attachment_fetcher=attachment_fetcher,
         )
 
+        if not backfill:
+            # Before the message is stored: from then on the mail watch moves past it.
+            await self._record_pending_arrival(
+                mailbox, raw_message, message_record.message_id, resolution.conversation_id, rule_evaluation
+            )
+
         if created:
             conversation = await self.create_conversation(
                 mailbox.id,
@@ -234,7 +240,7 @@ class IngestionMixin:
         runs now as a task and the move follows it there."""
 
         async def move() -> None:
-            await self._apply_arrival_routing(mailbox, raw_message, message_id, conversation_id, rule_evaluation)
+            await self._complete_arrival(mailbox, raw_message, message_id, conversation_id, rule_evaluation)
 
         if background_wake and self._wake_dispatcher is not None:
             conversation = await self._persistence.get_conversation(mailbox.tenant_id, conversation_id)

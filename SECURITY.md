@@ -17,20 +17,22 @@ not patched.
 
 ## Known limitations (by design, for now)
 
-Automailic currently targets a **single operator on their own machine**. Before you run it
-anywhere else, know that:
+Automailic has two postures, and which one applies is decided by how it is started:
 
-- **The web API does not authenticate callers.** Tenant, user and roles are read from request
-  headers. Anyone who can reach the port can act as the operator. Keep the server bound to
-  `127.0.0.1` (the default) and do not put it behind a public URL or a shared network.
-- **There is no rate limiting on the HTTP API,** so an exposed server could be used to spend your
-  model credits.
-- **Secrets are encrypted at rest only on SQLite.** The Postgres driver does not yet wrap secrets
-  through the vault.
+- **Trusted localhost** (bound to `127.0.0.1`, no proxy flag). This is the single-operator
+  default. The API does not require sign-in; the host/Origin guard stops browser-based attacks
+  (DNS rebinding, cross-site requests), but **any local process can act as the operator.** Do not
+  put this posture behind a reverse proxy.
+- **Server mode** (any non-loopback bind, or `--tls-terminated-by-proxy`, as in the container
+  image). Every `/api/*` call needs a session obtained by provider sign-in. Identity, tenant and
+  roles come from the session, never from request headers. Microsoft sign-in is pinned to the
+  configured Entra app + directory. Rate limits, request-size caps, CSRF and an audit trail are on.
 
-These are tracked as the release gate for hosted deployments in
-[`tasks/roadmap/14-deployment-readiness.md`](tasks/roadmap/14-deployment-readiness.md); reports
-that restate them are welcome as pull requests rather than advisories.
+Remaining limitations before an internet-facing deployment: Google sign-in is not yet pinned to
+a Google client ID, and live-credential validation (runbook §8) is the operator's to complete.
+See [`docs/deployment-runbook.md`](docs/deployment-runbook.md),
+[`docs/container-deployment.md`](docs/container-deployment.md) and
+[`tasks/roadmap/14-deployment-readiness.md`](tasks/roadmap/14-deployment-readiness.md).
 
 ## What is in scope
 

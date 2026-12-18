@@ -85,12 +85,14 @@ from automailic.email import (
     EmailModel,
     EmailNotFoundError,
     EmailWatchEvent,
+    FolderExistsError,
     FolderNode,
     MailboxDescriptor,
     MailPollResult,
     MessageListItem,
     OutboundAttachment,
     OutboundMessage,
+    ProtectedFolderError,
     ProviderError,
     RawMessage,
 )
@@ -1177,6 +1179,21 @@ class LocalMailDriver(AsyncEmailDriver):
         ``in:<folder>``, ``label:``, ``has:attachment``, ``is:unread|read|starred|answered``
         and bare words (subject, addresses and body). Junk/Deleted are searched only when
         asked for by folder or ``in:``."""
+        items, _, _ = await self.search_messages_page(
+            mailbox_id, query, folder=folder, page_cursor=page_cursor, page_size=_SEARCH_LIMIT
+        )
+        return items
+
+    async def search_messages_page(
+        self,
+        mailbox_id: str,
+        query: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 50,
+    ) -> tuple[list[MessageListItem], str | None, int]:
+        """One page of ``search_messages`` matches, newest first: ``(rows, next_cursor,
+        total)``, with the same keyset cursor as ``list_messages_page``."""
         self._ensure_mailbox(mailbox_id)
         index = await self._index()
         terms = _search_terms(query)
@@ -1189,7 +1206,7 @@ class LocalMailDriver(AsyncEmailDriver):
                 try:
                     folders = {self._mailbox.resolve_folder(index, value)}
                 except EmailNotFoundError:
-                    return []
+                    return [], None, 0
             else:
                 remaining.append((key, value))
         if folders is None:
@@ -1200,7 +1217,12 @@ class LocalMailDriver(AsyncEmailDriver):
             reverse=True,
         )
         matches = [row for row in rows if self._matches(row, remaining)]
-        return [self._list_item(row) for row in matches[:_SEARCH_LIMIT]]
+        after = _decode_page_cursor(page_cursor)
+        later = [row for row in matches if after is None or _sort_key(row) < after]
+        size = max(1, int(page_size))
+        page = later[:size]
+        next_cursor = _encode_page_cursor(page[-1]) if len(later) > size else None
+        return [self._list_item(row) for row in page], next_cursor, len(matches)
 
     async def list_thread_candidates(
         self,
@@ -1394,10 +1416,10 @@ class LocalMailDriver(AsyncEmailDriver):
         def operation(index: dict[str, Any]) -> str:
             parent = self._mailbox.resolve_folder(index, parent_id) if parent_id else None
             full = f"{parent}/{leaf}" if parent else leaf
-            if any(existing.lower() == full.lower() for existing in index["folders"]) or (
-                parent is None and full.lower() in _FOLDER_ALIASES
-            ):
-                raise EmailDriverError(f"folder {full!r} already exists")
+            if parent is None and full.lower() in _FOLDER_ALIASES:
+                raise ProtectedFolderError(f"{full!r} is the name of a system folder")
+            if any(existing.lower() == full.lower() for existing in index["folders"]):
+                raise FolderExistsError(f"folder {full!r} already exists")
             index["folders"].append(full)
             return full
 
@@ -1411,7 +1433,7 @@ class LocalMailDriver(AsyncEmailDriver):
         def operation(index: dict[str, Any]) -> None:
             target = self._mailbox.resolve_folder(index, folder_id)
             if target in SYSTEM_FOLDERS:
-                raise EmailDriverError(f"{target!r} is a system folder and cannot be deleted")
+                raise ProtectedFolderError(f"{target!r} is a system folder and cannot be deleted")
             doomed = {name for name in index["folders"] if name == target or name.startswith(f"{target}/")}
             index["folders"] = [name for name in index["folders"] if name not in doomed]
             for row in index["messages"].values():
@@ -1422,23 +1444,25 @@ class LocalMailDriver(AsyncEmailDriver):
         await self._ensure_store()
         await self._mailbox.amutate(operation)
 
-    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
-        """Rename a user folder in place (``new_name`` is the new leaf name)."""
+    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str:
+        """Rename a user folder in place (``new_name`` is the new leaf name); returns its new
+        path, which is also its id."""
         self._ensure_mailbox(mailbox_id)
         leaf = _validate_folder_leaf(new_name)
 
-        def operation(index: dict[str, Any]) -> None:
+        def operation(index: dict[str, Any]) -> str:
             target = self._mailbox.resolve_folder(index, folder_id)
             if target in SYSTEM_FOLDERS:
-                raise EmailDriverError(f"{target!r} is a system folder and cannot be renamed")
+                raise ProtectedFolderError(f"{target!r} is a system folder and cannot be renamed")
             parent = target.rsplit("/", 1)[0] if "/" in target else None
             renamed = f"{parent}/{leaf}" if parent else leaf
             if renamed == target:
-                return
-            if any(name.lower() == renamed.lower() for name in index["folders"]) or (
-                parent is None and renamed.lower() in _FOLDER_ALIASES
-            ):
-                raise EmailDriverError(f"folder {renamed!r} already exists")
+                return target
+            if parent is None and renamed.lower() in _FOLDER_ALIASES:
+                raise ProtectedFolderError(f"{renamed!r} is the name of a system folder")
+            # A case-only change ("receipts" -> "Receipts") is the same folder, not a clash.
+            if any(name.lower() == renamed.lower() and name != target for name in index["folders"]):
+                raise FolderExistsError(f"folder {renamed!r} already exists")
 
             def rename(name: str) -> str:
                 if name == target:
@@ -1450,9 +1474,10 @@ class LocalMailDriver(AsyncEmailDriver):
             index["folders"] = [rename(name) for name in index["folders"]]
             for row in index["messages"].values():
                 row["folder"] = rename(row["folder"])
+            return renamed
 
         await self._ensure_store()
-        await self._mailbox.amutate(operation)
+        return await self._mailbox.amutate(operation)
 
     async def search_contacts(self, mailbox_id: str, query: str, *, limit: int = 10) -> list[dict[str, str]]:
         # No provider address book (capabilities.contacts is False): the contacts service
@@ -1479,27 +1504,31 @@ class LocalMailDriver(AsyncEmailDriver):
         index = await self._index()
         return _normalized_flags(self._mailbox._record(index, provider_message_id).get("flags"))
 
-    async def move_message(self, mailbox_id: str, provider_message_id: str, target_folder: str) -> None:
+    async def move_message(self, mailbox_id: str, provider_message_id: str, target_folder: str) -> str | None:
+        """Move one message; its id doesn't change here, so that is the id returned."""
         self._ensure_mailbox(mailbox_id)
         await self._index()
         await self._mailbox.amutate(lambda index: self._mailbox.move(index, provider_message_id, target_folder))
+        return provider_message_id
 
-    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
-        await self.move_message(mailbox_id, provider_message_id, ARCHIVE)
+    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> str | None:
+        return await self.move_message(mailbox_id, provider_message_id, ARCHIVE)
 
-    async def delete_message(self, mailbox_id: str, provider_message_id: str, permanent: bool = False) -> None:
-        """Move to Deleted; deleting from Deleted (or ``permanent=True``) removes it for good."""
+    async def delete_message(self, mailbox_id: str, provider_message_id: str, permanent: bool = False) -> str | None:
+        """Move to Deleted; deleting from Deleted (or ``permanent=True``) removes it for good.
+        Returns the message's id in Deleted, or None when it is gone."""
         self._ensure_mailbox(mailbox_id)
         await self._index()
 
-        def operation(index: dict[str, Any]) -> None:
+        def operation(index: dict[str, Any]) -> str | None:
             record = self._mailbox._record(index, provider_message_id)
             if permanent or record["folder"] == DELETED:
                 self._mailbox.remove(index, provider_message_id)
-            else:
-                self._mailbox.move(index, provider_message_id, DELETED)
+                return None
+            self._mailbox.move(index, provider_message_id, DELETED)
+            return provider_message_id
 
-        await self._mailbox.amutate(operation)
+        return await self._mailbox.amutate(operation)
 
     async def add_labels(self, mailbox_id: str, provider_message_id: str, labels: list[str]) -> None:
         self._ensure_mailbox(mailbox_id)

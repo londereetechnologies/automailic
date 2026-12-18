@@ -1,0 +1,32 @@
+# Automailic on a Docker host. Copy docker/automailic.env.example to .env, fill it in, then:
+#   docker compose up -d --build
+# See docs/container-deployment.md.
+name: automailic
+
+services:
+  automailic:
+    build: .
+    image: automailic:local
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AUTOMAILIC_HOME: /data
+    ports:
+      # Published on the host's loopback only by default; change to "3000:3000" (or put a
+      # reverse proxy in front) to reach it from other machines.
+      - "${AUTOMAILIC_PUBLISH:-127.0.0.1:3000}:3000"
+    volumes:
+      - automailic-data:/data
+    # The code is read-only; all state lives on the /data volume.
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+
+volumes:
+  automailic-data:

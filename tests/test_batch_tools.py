@@ -158,6 +158,15 @@ def test_move_without_move_capability_reads_copyuid_from_the_copy() -> None:
     assert all(e["uid"] != "3" for e in client.mailboxes["INBOX"])
 
 
+def test_one_message_move_archive_and_trash_say_where_it_went() -> None:
+    """The web UI's Undo moves a message back by the id these return."""
+    client = UidPlusImap(_mailbox(), move=False)
+    driver = _driver(client)
+    assert driver.move_message("primary", "INBOX:1", "Promotions") == "Promotions:1001"
+    assert driver.archive_message("primary", "INBOX:2") == f"{ALL_MAIL}:1001"
+    assert driver.move_message("primary", "Promotions:1001", "INBOX") == "INBOX:1001"
+
+
 def test_moving_out_of_gmail_all_mail_copies_instead_of_deleting() -> None:
     client = UidPlusImap(_mailbox(), gmail=True)
     client.mailboxes[ALL_MAIL] = [{"uid": "50", "raw": _raw(1, "a@b.example", "x"), "flags": []}]

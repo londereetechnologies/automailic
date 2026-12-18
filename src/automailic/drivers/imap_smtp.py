@@ -37,9 +37,11 @@ from automailic.email import (
     EmailDriverError,
     EmailNotFoundError,
     EmailWatchEvent,
+    FolderExistsError,
     MailboxDescriptor,
     MailPollResult,
     OutboundMessage,
+    ProtectedFolderError,
     ProviderError,
     QuotaExceededError,
     RateLimitError,
@@ -48,6 +50,9 @@ from automailic.email import (
 from automailic.email import EmailModel
 
 logger = logging.getLogger(__name__)
+
+# RFC 6154 special-use attributes (lower-cased): folders the server itself relies on.
+_SPECIAL_USE_FLAGS = frozenset({"\\all", "\\archive", "\\drafts", "\\flagged", "\\junk", "\\sent", "\\trash", "\\important"})
 
 FETCH_FLAGS_RE = re.compile(r"FLAGS\s+\((?P<flags>[^)]*)\)")
 APPEND_UID_RE = re.compile(r"APPENDUID\s+\d+\s+(?P<uid>\d+)")
@@ -442,13 +447,35 @@ class ImapSmtpDriver(EmailDriver):
         the query is Gmail search syntax (``from:x is:unread older_than:1y``) answered by
         Gmail's own index; elsewhere ``from:`` / ``subject:`` prefixes or a full-text
         search. Results are fetched in bulk, never one message per round trip."""
+        items, _, _ = self.search_messages_page(
+            mailbox_id, query, folder=folder, page_cursor=page_cursor, page_size=_SEARCH_MAX_RESULTS,
+            with_bodies=True,
+        )
+        return items
+
+    def search_messages_page(
+        self,
+        mailbox_id: str,
+        query: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 50,
+        *,
+        with_bodies: bool = False,
+    ) -> tuple[list[Any], str | None, int]:
+        """One page of matches in ``folder``, newest first: ``(rows, next_cursor, total)``.
+        The cursor is the lowest UID already shown, so pages stay put as new mail arrives;
+        ``total`` counts every match in the folder."""
         self._ensure_mailbox(mailbox_id)
         folder_name = folder or self._config.inbox_folder
         self._select_folder(folder_name)
-        uids = self._search_query_uids(query)
-        filtered = [uid for uid in uids if page_cursor is None or int(uid) < int(page_cursor)]
-        newest = sorted(filtered, key=int, reverse=True)[:_SEARCH_MAX_RESULTS]
-        return self._list_items(folder_name, newest)
+        uids = sorted({int(uid) for uid in self._search_query_uids(query)}, reverse=True)
+        before = int(page_cursor) if page_cursor and str(page_cursor).isdigit() else None
+        remaining = [uid for uid in uids if before is None or uid < before]
+        size = max(1, int(page_size))
+        page = remaining[:size]
+        next_cursor = str(page[-1]) if len(remaining) > size else None
+        return self._list_items(folder_name, [str(uid) for uid in page], with_bodies=with_bodies), next_cursor, len(uids)
 
     def _search_query_uids(self, query: str | None) -> list[str]:
         criteria, literal = self._search_criteria(query)
@@ -675,14 +702,62 @@ class ImapSmtpDriver(EmailDriver):
         return full_name
 
     def delete_folder(self, mailbox_id: str, folder_id: str) -> None:
+        """Delete a folder and its subfolders. IMAP servers remove the messages inside for
+        good (they don't go to Trash), so callers should say so before asking."""
         self._ensure_mailbox(mailbox_id)
-        typ, data = self._imap_client.delete(_mailbox_arg(folder_id))
-        self._ensure_imap_ok(typ, data)
+        names = self._listed_folders()
+        self._refuse_system_folder(folder_id, names, "deleted")
+        # Most servers refuse to delete a folder that still has subfolders (RFC 3501 leaves
+        # inferiors alone), so remove the deepest ones first.
+        children = sorted((name for name, _ in names if name.startswith(f"{folder_id}/")), key=lambda n: -n.count("/"))
+        for name in [*children, folder_id]:
+            typ, data = self._imap_client.delete(_mailbox_arg(name))
+            self._ensure_imap_ok(typ, data)
 
-    def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
+    def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str:
+        """Rename in place: *new_name* is the new leaf, the folder keeps its parent (the
+        server moves subfolders along). Returns the new path, which is the folder's id."""
         self._ensure_mailbox(mailbox_id)
-        typ, data = self._imap_client.rename(_mailbox_arg(folder_id), _mailbox_arg(new_name))
+        names = self._listed_folders()
+        self._refuse_system_folder(folder_id, names, "renamed")
+        parent = folder_id.rsplit("/", 1)[0] if "/" in folder_id else None
+        renamed = f"{parent}/{new_name}" if parent else new_name
+        if renamed == folder_id:
+            return folder_id
+        if any(name.lower() == renamed.lower() and name != folder_id for name, _ in names):
+            raise FolderExistsError(f"folder {renamed!r} already exists")
+        typ, data = self._imap_client.rename(_mailbox_arg(folder_id), _mailbox_arg(renamed))
         self._ensure_imap_ok(typ, data)
+        return renamed
+
+    def _listed_folders(self) -> list[tuple[str, set[str]]]:
+        """Every folder with its LIST flags, lower-cased (``\\sent``, ``\\noselect``...)."""
+        typ, data = self._imap_client.list()
+        self._ensure_imap_ok(typ, data)
+        out: list[tuple[str, set[str]]] = []
+        for item in data or []:
+            head = item[0] if isinstance(item, tuple) else item
+            text = head.decode("utf-8", errors="ignore") if isinstance(head, bytes) else str(head or "")
+            flags_match = re.match(r"\s*\((?P<flags>[^)]*)\)", text)
+            flags = {flag.lower() for flag in (flags_match.group("flags").split() if flags_match else [])}
+            out.append((_parse_list_mailbox_name(item), flags))
+        return out
+
+    def _refuse_system_folder(self, folder_id: str, names: list[tuple[str, set[str]]], verb: str) -> None:
+        """Raise when *folder_id* is one the app or the server relies on: INBOX, the
+        configured drafts/sent/archive/trash folders, or one with a special-use flag
+        (RFC 6154: \\Sent, \\Trash, \\Junk, \\All...)."""
+        config = self._config
+        reserved = {
+            "inbox",
+            *(name.lower() for name in (config.inbox_folder, config.drafts_folder, config.sent_folder,
+                                        config.archive_folder, config.trash_folder) if name),
+        }
+        special = {name.lower() for name, flags in names if flags & _SPECIAL_USE_FLAGS}
+        if folder_id.lower() in reserved | special:
+            raise ProtectedFolderError(f"{folder_id!r} is a system folder and cannot be {verb}")
+        if not any(name == folder_id for name, _ in names):
+            raise EmailNotFoundError(f"unknown folder {folder_id!r}")
 
     def set_flags(
         self, mailbox_id: str, provider_message_id: str, flags: dict[str, bool]
@@ -709,21 +784,28 @@ class ImapSmtpDriver(EmailDriver):
 
     def move_message(
         self, mailbox_id: str, provider_message_id: str, target_folder: str
-    ) -> None:
+    ) -> str | None:
+        """Move one message. Returns its id in ``target_folder`` when the server says it
+        (COPYUID), else None — so a move can be undone by moving that id back."""
         self._ensure_mailbox(mailbox_id)
         folder_name, uid = self._parse_provider_message_id(provider_message_id)
         self._select_folder(folder_name)
+        self._drain_response("COPYUID")
         move_method = getattr(self._imap_client, "move", None)
         if callable(move_method):
             typ, data = move_method(uid, _mailbox_arg(target_folder))
             self._ensure_imap_ok(typ, data)
-            return
-        typ, data = self._imap_client.uid("COPY", uid, _mailbox_arg(target_folder))
-        self._ensure_imap_ok(typ, data)
-        typ, data = self._imap_client.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
-        self._ensure_imap_ok(typ, data)
-        typ, data = self._imap_client.expunge()
-        self._ensure_imap_ok(typ, data)
+            answers = [*_bytes_items(data), *self._drain_response("COPYUID")]
+        else:
+            typ, data = self._imap_client.uid("COPY", uid, _mailbox_arg(target_folder))
+            self._ensure_imap_ok(typ, data)
+            answers = [*_bytes_items(data), *self._drain_response("COPYUID")]
+            typ, data = self._imap_client.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
+            self._ensure_imap_ok(typ, data)
+            typ, data = self._imap_client.expunge()
+            self._ensure_imap_ok(typ, data)
+        new_uid = _copyuid_mapping(answers).get(int(uid))
+        return self._provider_message_id(target_folder, str(new_uid)) if new_uid is not None else None
 
     def copy_message(self, mailbox_id: str, provider_message_id: str, target_folder: str) -> str | None:
         """Put a copy of the message in ``target_folder`` and leave the original where it is.
@@ -1122,12 +1204,12 @@ class ImapSmtpDriver(EmailDriver):
         prefix = code.encode("ascii") + b" "
         return [item if item.upper().startswith(prefix) else prefix + item for item in _bytes_items(values)]
 
-    def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
-        self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
+    def archive_message(self, mailbox_id: str, provider_message_id: str) -> str | None:
+        return self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
 
     def delete_message(
         self, mailbox_id: str, provider_message_id: str, permanent: bool = False
-    ) -> None:
+    ) -> str | None:
         self._ensure_mailbox(mailbox_id)
         if permanent:
             folder_name, uid = self._parse_provider_message_id(provider_message_id)
@@ -1136,8 +1218,8 @@ class ImapSmtpDriver(EmailDriver):
             self._ensure_imap_ok(typ, data)
             typ, data = self._imap_client.expunge()
             self._ensure_imap_ok(typ, data)
-            return
-        self.move_message(mailbox_id, provider_message_id, self._config.trash_folder)
+            return None
+        return self.move_message(mailbox_id, provider_message_id, self._config.trash_folder)
 
     def add_labels(
         self, mailbox_id: str, provider_message_id: str, labels: list[str]

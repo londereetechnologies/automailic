@@ -116,7 +116,14 @@ def test_supervisor_ingests_local_mail_within_seconds(workspace) -> None:
             live = deliver_local_message(root, AGENCY, _quote_request(attachments=[("brief.pdf", PDF)]))
 
             async def ingested():
-                return len(await _mail_conversations(runtime)) == 2
+                # Done when its received event is in, not just its conversation: the
+                # conversation row is written first, before the message and attachments.
+                fresh = [c for c in await _mail_conversations(runtime) if c.subject != "An older enquiry"]
+                return len(fresh) == 1 and bool(
+                    await runtime.conversation_manager.get_events(
+                        TENANT, fresh[0].id, type_filter=[EventType.EMAIL_RECEIVED]
+                    )
+                )
 
             assert await _wait_for(ingested, timeout=8.0)
             assert time.monotonic() - started < 5.0
@@ -247,9 +254,11 @@ def test_mail_api_serves_the_local_mailbox_like_a_provider(workspace) -> None:
 
         sent = client.get("/api/mail/primary/messages", params={"folder": "Sent"}, headers=HEADERS).json()["messages"]
         assert [m["subject"] for m in sent] == ["Re: Quote request: Scottish Highlands"]
-        assert client.post(
+        moved = client.post(
             f"/api/mail/primary/messages/{provider_id}/move", json={"folder": "Archive"}, headers=HEADERS
-        ).status_code == 200
+        )
+        assert moved.status_code == 200
+        assert moved.json()["provider_message_id"] == provider_id  # sandbox ids survive a move
         tree = {node["name"]: node for node in client.get("/api/mail/primary/folders", headers=HEADERS).json()["tree"]}
         assert (tree["Inbox"]["total"], tree["Archive"]["total"], tree["Sent"]["total"]) == (0, 1, 1)
 
@@ -259,3 +268,66 @@ def test_mail_api_serves_the_local_mailbox_like_a_provider(workspace) -> None:
     assert received["subject"] == "Re: Quote request: Scottish Highlands"
     assert received["in_reply_to"] and received["thread_id"]
     assert get_attachment_bytes(customer.raw_bytes(received["id"]), "1") == PDF
+
+
+def test_mail_list_keyword_search_pages_and_filters_in_the_open_folder(workspace) -> None:
+    runtime, root = workspace
+    for n in range(5):
+        deliver_local_message(root, AGENCY, _quote_request(f"Highlands trip {n}"))
+    deliver_local_message(root, AGENCY, _quote_request("Lisbon weekend", text="City break."))
+    app = create_app(runtime, ApiSettings(docs_enabled=False, mail_watch_enabled=False))
+    with TestClient(app) as client:
+        def page(**params):
+            response = client.get("/api/mail/primary/messages", params={"folder": "Inbox", **params}, headers=HEADERS)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        first = page(q="highlands", page_size=2)
+        assert [m["subject"] for m in first["messages"]] == ["Highlands trip 4", "Highlands trip 3"]
+        assert first["total"] == 5 and first["next_cursor"]
+        subjects = [m["subject"] for m in first["messages"]]
+        cursor = first["next_cursor"]
+        while cursor:
+            more = page(q="highlands", page_size=2, cursor=cursor)
+            subjects += [m["subject"] for m in more["messages"]]
+            cursor = more["next_cursor"]
+        assert subjects == [f"Highlands trip {n}" for n in range(4, -1, -1)]
+
+        # Nothing matches: an empty page, not an error. Elsewhere in the folder: no match.
+        assert page(q="zanzibar") == {"mailbox_id": "primary", "messages": [], "next_cursor": None, "total": 0}
+        assert page(q="highlands", folder="Archive")["messages"] == []
+        # Read/flag filters still hold while searching (everything here is unread).
+        assert page(q="highlands", show="read")["messages"] == []
+        assert len(page(q="highlands", show="unread")["messages"]) == 5
+        # A blank box lists the whole folder.
+        assert len(page(q="   ")["messages"]) == 6
+
+
+def test_reply_all_recipients_and_headers_for_the_composer(workspace) -> None:
+    """The composer's Reply all prefill (To = Reply-To/From, Cc = everyone else, never the
+    mailbox itself) and the View headers modal's /headers read, against the sandbox."""
+    runtime, root = workspace
+    message = compose_local_message(
+        sender="Jane Smith <jane@example.com>",
+        to=[f"Quotes <{AGENCY.upper()}>", '"Doe, Bob" <bob@example.com>'],
+        cc=["carol@example.com", "BOB@example.com"],
+        subject="Group trip",
+        text="Five of us this time.",
+    )
+    message["Reply-To"] = "Trips Desk <trips@example.com>"
+    provider_id = deliver_local_message(root, AGENCY, message)
+
+    app = create_app(runtime, ApiSettings(docs_enabled=False))
+    with TestClient(app) as client:
+        base = f"/api/mail/primary/messages/{provider_id}"
+        reply = client.get(f"{base}/reply-recipients", headers=HEADERS)
+        assert reply.status_code == 200, reply.text
+        assert reply.json() == {"to": ["trips@example.com"], "cc": []}
+
+        reply_all = client.get(f"{base}/reply-recipients", params={"all": "true"}, headers=HEADERS).json()
+        assert reply_all == {"to": ["trips@example.com"], "cc": ["bob@example.com", "carol@example.com"]}
+
+        headers = client.get(f"{base}/headers", headers=HEADERS)
+        assert headers.status_code == 200, headers.text
+        raw = headers.json()["headers"]
+        assert raw["Subject"] == "Group trip" and raw["Reply-To"] == "Trips Desk <trips@example.com>"
