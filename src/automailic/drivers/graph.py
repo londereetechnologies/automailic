@@ -23,17 +23,20 @@ from automailic.email import (
     AuthorizationError,
     CredentialBundle,
     CredentialProvider,
+    CursorExpiredError,
     DriverCapabilities,
     EmailConnectionError,
     EmailDriver,
     EmailDriverError,
     EmailNotFoundError,
     EmailWatchEvent,
+    FolderExistsError,
     FolderNode,
     MailboxDescriptor,
     MailPollResult,
     MessageListItem,
     OutboundMessage,
+    ProtectedFolderError,
     ProviderError,
     QuotaExceededError,
     RateLimitError,
@@ -99,6 +102,8 @@ class MicrosoftGraphDriver(EmailDriver):
         # folder as an opaque id; automation conditions (`folder: Inbox`) are written
         # against names.
         self._folder_names: dict[str, str] = {}
+        # Well-known folder id -> its well-known name ("inbox"), looked up on first need.
+        self._well_known_folder_ids: dict[str, str] | None = None
         self._watch_tasks: dict[str, asyncio.Task[None]] = {}
         self._watch_stop_events: dict[str, asyncio.Event] = {}
 
@@ -263,15 +268,38 @@ class MicrosoftGraphDriver(EmailDriver):
         folder: str | None = None,
         page_cursor: str | None = None,
     ) -> list[MessageListItem]:
+        items, _, _ = await self.search_messages_page(mailbox_id, query, folder=folder, page_cursor=page_cursor)
+        return items
+
+    async def search_messages_page(
+        self,
+        mailbox_id: str,
+        query: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 50,
+    ) -> tuple[list[MessageListItem], str | None, int | None]:
+        """One page of ``$search`` results, newest first: ``(rows, next_link, None)``.
+
+        Graph refuses ``$filter`` (and ``$orderby``) alongside ``$search`` on messages, so
+        a folder is searched through its own ``messages`` collection (an id or a
+        well-known name like ``inbox``), never by filtering on ``parentFolderId``."""
         self._ensure_mailbox(mailbox_id)
-        params = {
-            "$search": f'"{query}"',
-            "$select": "id,subject,receivedDateTime,bodyPreview,isRead,hasAttachments,categories,from,flag,conversationId",
-        }
-        if folder:
-            params["$filter"] = f"parentFolderId eq '{folder}'"
-        response = await self._request_json("GET", "/me/messages", params=params)
-        return [self._message_list_item_from_graph(item) for item in response.get("value", [])]
+        if page_cursor and page_cursor.startswith("http"):
+            response = await self._request_json("GET", page_cursor)
+        else:
+            text = " ".join(str(query or "").split())
+            params: dict[str, Any] = {
+                # One KQL string: a backslash or double quote in the query is escaped so it
+                # can't end the string early.
+                "$search": '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"',
+                "$top": max(1, min(int(page_size), 1000)),
+                "$select": "id,subject,receivedDateTime,bodyPreview,isRead,hasAttachments,categories,from,flag,conversationId",
+            }
+            path = f"/me/mailFolders/{folder}/messages" if folder else "/me/messages"
+            response = await self._request_json("GET", path, params=params)
+        items = [self._message_list_item_from_graph(item) for item in response.get("value", [])]
+        return items, response.get("@odata.nextLink") or None, None
 
     async def find_message_by_message_id(self, mailbox_id: str, message_id: str) -> str | None:
         """The current Graph id of the message whose Message-ID header is ``message_id``.
@@ -540,12 +568,42 @@ class MicrosoftGraphDriver(EmailDriver):
         return payload["id"]
 
     async def delete_folder(self, mailbox_id: str, folder_id: str) -> None:
+        """Delete a folder. Exchange moves it — subfolders and messages included — into
+        Deleted Items, where it can be restored from."""
         self._ensure_mailbox(mailbox_id)
+        await self._refuse_well_known_folder(folder_id, "deleted")
         await self._request_json("DELETE", f"/me/mailFolders/{folder_id}")
 
-    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
+    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str:
+        """Rename in place (``displayName``); Graph folder ids survive a rename."""
         self._ensure_mailbox(mailbox_id)
+        await self._refuse_well_known_folder(folder_id, "renamed")
         await self._request_json("PATCH", f"/me/mailFolders/{folder_id}", json_body={"displayName": new_name})
+        self._folder_names.clear()  # its path and its subfolders' paths changed
+        return folder_id
+
+    # Folders Exchange itself relies on. Their display names are localized ("Posteingang"),
+    # so they are told apart by id, looked up through their well-known names.
+    _WELL_KNOWN_FOLDERS = (
+        "inbox", "sentitems", "drafts", "deleteditems", "junkemail", "archive", "outbox",
+        "msgfolderroot", "conversationhistory", "scheduled", "clutter",
+    )
+
+    async def _refuse_well_known_folder(self, folder_id: str, verb: str) -> None:
+        known = self._well_known_folder_ids
+        if known is None:
+            async def lookup(name: str) -> tuple[str, str | None]:
+                try:
+                    payload = await self._request_json("GET", f"/me/mailFolders/{name}", params={"$select": "id"})
+                except EmailNotFoundError:  # not every mailbox has every one (clutter, archive)
+                    return name, None
+                return name, payload.get("id")
+
+            found = await asyncio.gather(*(lookup(name) for name in self._WELL_KNOWN_FOLDERS))
+            known = {folder: name for name, folder in found if folder}
+            self._well_known_folder_ids = known
+        if folder_id in known or folder_id.lower() in self._WELL_KNOWN_FOLDERS:
+            raise ProtectedFolderError(f"the {known.get(folder_id, folder_id)!r} folder is a system folder and cannot be {verb}")
 
     async def search_contacts(self, mailbox_id: str, query: str, *, limit: int = 10) -> list[dict[str, str]]:
         # Graph /me/people is relevance-ranked and spans contacts + frequent
@@ -622,13 +680,16 @@ class MicrosoftGraphDriver(EmailDriver):
 
     async def move_message(
         self, mailbox_id: str, provider_message_id: str, target_folder: str
-    ) -> None:
+    ) -> str | None:
+        """Move one message; returns its new id (Graph gives a moved message a new id)."""
         self._ensure_mailbox(mailbox_id)
-        await self._request_json(
+        moved = await self._request_json(
             "POST",
             f"/me/messages/{provider_message_id}/move",
             json_body={"destinationId": await self._resolve_folder_id(mailbox_id, target_folder)},
         )
+        new_id = moved.get("id") if isinstance(moved, dict) else None
+        return new_id if isinstance(new_id, str) and new_id else None
 
     async def _resolve_folder_id(self, mailbox_id: str, folder: str) -> str:
         """Accept what callers actually have — a path as ``list_folders`` reports it
@@ -659,17 +720,17 @@ class MicrosoftGraphDriver(EmailDriver):
             return target
         raise ValueError(f"unknown folder: {folder}")
 
-    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
-        await self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
+    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> str | None:
+        return await self.move_message(mailbox_id, provider_message_id, self._config.archive_folder)
 
     async def delete_message(
         self, mailbox_id: str, provider_message_id: str, permanent: bool = False
-    ) -> None:
+    ) -> str | None:
         self._ensure_mailbox(mailbox_id)
         if permanent:
             await self._request_json("DELETE", f"/me/messages/{provider_message_id}")
-            return
-        await self.move_message(mailbox_id, provider_message_id, self._config.deleted_folder)
+            return None
+        return await self.move_message(mailbox_id, provider_message_id, self._config.deleted_folder)
 
     async def add_labels(
         self, mailbox_id: str, provider_message_id: str, labels: list[str]
@@ -786,7 +847,13 @@ class MicrosoftGraphDriver(EmailDriver):
                 f"/me/mailFolders/{self._config.inbox_folder}/messages/delta",
             )
         else:
-            response = await self._request_json("GET", cursor)
+            try:
+                response = await self._request_json("GET", cursor)
+            except CursorExpiredError:
+                # The delta token is past what Graph keeps: forget it, so the next poll
+                # with no cursor primes a fresh feed.
+                self._delta_links.pop(mailbox_id, None)
+                raise
 
         delta_link = response.get("@odata.deltaLink")
         next_link = response.get("@odata.nextLink")
@@ -1065,8 +1132,13 @@ class MicrosoftGraphDriver(EmailDriver):
             return AuthenticationError(message)
         if response.status_code == 403 or code == "SendAsDenied":
             return AuthorizationError(message)
+        if response.status_code == 410 or code.lower() in _DELTA_RESYNC_CODES:
+            # A delta token Graph no longer keeps (410 Gone, "syncStateNotFound").
+            return CursorExpiredError(message)
         if response.status_code == 404 or code == "MailboxNotFound":
             return EmailNotFoundError(message)
+        if code == "ErrorFolderExists":
+            return FolderExistsError(message)
         if response.status_code == 429:
             parsed = parse_retry_after(response.headers.get("Retry-After"))
             retry_after = int(parsed) if parsed else None
@@ -1181,6 +1253,9 @@ class MicrosoftGraphDriver(EmailDriver):
             json_body={"categories": sorted(categories)},
         )
 
+
+# Graph error codes that mean "this delta token is gone; start the sync again".
+_DELTA_RESYNC_CODES = frozenset({"syncstatenotfound", "syncstateinvalid", "resyncrequired"})
 
 # Graph caps mail-folder subscriptions at ~4230 minutes; request just under so the
 # supervisor's renew loop has a comfortable margin before the provider expires it.

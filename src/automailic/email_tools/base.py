@@ -28,6 +28,7 @@ from automailic.email_tools.attachments import (
     serialize_draft_attachment,
 )
 from automailic.email_tools.text import QUOTE_MARKER_RE, build_forward_html, build_forward_text, html_to_text, join_text_sections, merge_html_sections, resolve_forwarded_attachments, text_to_html
+from automailic.email_tools.recipients import ReplyRecipients, reply_recipients
 
 logger = logging.getLogger(__name__)
 
@@ -383,25 +384,10 @@ class EmailToolServiceBase:
     ) -> list[OutboundAttachment]:
         return await resolve_forwarded_attachments(driver, mailbox_id, provider_message_id, raw_message)
 
-    def _reply_recipients(self, raw_message: RawMessage, mailbox: Mailbox, *, reply_all: bool) -> list[str]:
-        mailbox_address = mailbox.address.lower()
-        if not reply_all:
-            sender = self._first_address(raw_message.raw_headers.get("From", ""))
-            return [sender] if sender and sender.lower() != mailbox_address else []
-        candidates = [
-            self._first_address(raw_message.raw_headers.get("From", "")),
-            *self._addresses(raw_message.raw_headers.get("To", "")),
-            *self._addresses(raw_message.raw_headers.get("Cc", "")),
-        ]
-        recipients: list[str] = []
-        seen: set[str] = set()
-        for address in candidates:
-            normalized = address.lower()
-            if not address or normalized == mailbox_address or normalized in seen:
-                continue
-            seen.add(normalized)
-            recipients.append(address)
-        return recipients
+    def _reply_recipients(self, raw_message: RawMessage, mailbox: Mailbox, *, reply_all: bool) -> ReplyRecipients:
+        """To (Reply-To / From) and, for reply-all, Cc (the other recipients), never the
+        mailbox itself — the same rule the web UI's composer prefills with."""
+        return reply_recipients(raw_message.raw_headers, [mailbox.address], reply_all=reply_all)
 
     def _build_forward_text(self, raw_message: RawMessage) -> str:
         return build_forward_text(raw_message)

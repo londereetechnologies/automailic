@@ -19,16 +19,19 @@ from automailic.email import (
     AuthorizationError,
     CredentialBundle,
     CredentialProvider,
+    CursorExpiredError,
     DriverCapabilities,
     EmailConnectionError,
     EmailDriver,
     EmailModel,
     EmailNotFoundError,
     EmailWatchEvent,
+    FolderExistsError,
     MailboxDescriptor,
     MailPollResult,
     MessageListItem,
     OutboundMessage,
+    ProtectedFolderError,
     ProviderError,
     QuotaExceededError,
     RateLimitError,
@@ -95,6 +98,12 @@ class GmailApiDriver(EmailDriver):
         self._watch_enabled: set[str] = set()
         self._watch_tasks: dict[str, asyncio.Task[None]] = {}
         self._watch_stop_events: dict[str, asyncio.Event] = {}
+        # Label name -> label id. The folder tree, rules and agent tools name Gmail
+        # labels by *name* ("Receipts", "Projects/2026"), but every labelIds /
+        # addLabelIds / removeLabelIds parameter takes the label *id* ("Label_123").
+        # System labels happen to share name and id ("INBOX"), user labels do not.
+        # Filled lazily from GET /labels and refreshed when a value is not found.
+        self._label_ids_by_name: dict[str, str] | None = None
 
     async def connect(self, credentials: CredentialBundle) -> None:
         self._credentials = credentials
@@ -169,7 +178,7 @@ class GmailApiDriver(EmailDriver):
             "GET",
             "/messages",
             params={
-                "labelIds": folder or self._config.inbox_label,
+                "labelIds": await self._resolve_label_id(folder or self._config.inbox_label),
                 "maxResults": page_size,
                 "pageToken": page_cursor,
             },
@@ -209,13 +218,27 @@ class GmailApiDriver(EmailDriver):
         folder: str | None = None,
         page_cursor: str | None = None,
     ) -> list[MessageListItem]:
+        items, _, _ = await self.search_messages_page(mailbox_id, query, folder=folder, page_cursor=page_cursor)
+        return items
+
+    async def search_messages_page(
+        self,
+        mailbox_id: str,
+        query: str,
+        folder: str | None = None,
+        page_cursor: str | None = None,
+        page_size: int = 100,
+    ) -> tuple[list[MessageListItem], str | None, int | None]:
+        """One page of Gmail search (Gmail's own query syntax) in ``folder``'s label:
+        ``(rows, next_page_token, None)`` — Gmail only estimates the match count."""
         self._ensure_mailbox(mailbox_id)
         payload = await self._request_json(
             "GET",
             "/messages",
             params={
                 "q": query,
-                "labelIds": folder,
+                "labelIds": await self._resolve_label_id(folder) if folder else None,
+                "maxResults": max(1, min(int(page_size), 500)),
                 "pageToken": page_cursor,
             },
         )
@@ -227,7 +250,7 @@ class GmailApiDriver(EmailDriver):
                 params={"format": "metadata", "metadataHeaders": "*"},
             )
             items.append(self._message_list_item_from_gmail(message))
-        return items
+        return items, payload.get("nextPageToken") or None, None
 
     async def list_attachments(
         self, mailbox_id: str, provider_message_id: str
@@ -302,27 +325,76 @@ class GmailApiDriver(EmailDriver):
 
     async def list_labels(self, mailbox_id: str) -> list[str]:
         self._ensure_mailbox(mailbox_id)
-        payload = await self._request_json("GET", "/labels")
-        return [item["name"] for item in payload.get("labels", [])]
+        labels = await self._refresh_labels()
+        return list(labels)
 
     async def create_folder(self, mailbox_id: str, name: str, parent_id: str | None = None) -> str:
         # Gmail has labels, not folders. Nesting is by "Parent/Child" naming, so a
-        # parent_id (an existing label id) is resolved to its name and prefixed.
+        # parent (a label id, or a name as the folder tree gives it) is resolved to its
+        # name and prefixed.
         self._ensure_mailbox(mailbox_id)
         full_name = name
         if parent_id:
-            parent = await self._request_json("GET", f"/labels/{parent_id}")
+            parent = self._find_label(await self._all_labels(), parent_id)
             full_name = f"{parent['name']}/{name}"
         payload = await self._request_json("POST", "/labels", json_body={"name": full_name})
+        self._label_ids_by_name = None
         return payload["id"]
 
     async def delete_folder(self, mailbox_id: str, folder_id: str) -> None:
+        """Delete a user label and its nested labels. Gmail only takes the label off its
+        messages: they stay in All Mail and under any other labels they carry."""
         self._ensure_mailbox(mailbox_id)
-        await self._request_json("DELETE", f"/labels/{folder_id}")
+        labels = await self._all_labels()
+        label = self._find_label(labels, folder_id, user_only="deleted")
+        prefix = f"{label['name']}/"
+        nested = [item for item in labels if str(item.get("name") or "").startswith(prefix)]
+        for item in [*nested, label]:
+            await self._request_json("DELETE", f"/labels/{item['id']}")
+        self._label_ids_by_name = None
 
-    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
+    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str:
+        """Rename a user label in place (*new_name* is the new leaf; the label keeps its
+        parent) and carry its nested labels along, as Gmail's own UI does. Returns the new
+        full name: the folder tree names Gmail labels by name."""
         self._ensure_mailbox(mailbox_id)
-        await self._request_json("PATCH", f"/labels/{folder_id}", json_body={"name": new_name})
+        labels = await self._all_labels()
+        label = self._find_label(labels, folder_id, user_only="renamed")
+        old_name = str(label["name"])
+        parent = old_name.rsplit("/", 1)[0] if "/" in old_name else None
+        renamed = f"{parent}/{new_name}" if parent else new_name
+        if renamed == old_name:
+            return old_name
+        if any(
+            str(item.get("name") or "").casefold() == renamed.casefold() and item["id"] != label["id"]
+            for item in labels
+        ):
+            raise FolderExistsError(f"label {renamed!r} already exists")
+        nested = [item for item in labels if str(item.get("name") or "").startswith(f"{old_name}/")]
+        await self._request_json("PATCH", f"/labels/{label['id']}", json_body={"name": renamed})
+        for item in nested:
+            moved = renamed + str(item["name"])[len(old_name):]
+            await self._request_json("PATCH", f"/labels/{item['id']}", json_body={"name": moved})
+        self._label_ids_by_name = None
+        return renamed
+
+    async def _all_labels(self) -> list[dict[str, Any]]:
+        payload = await self._request_json("GET", "/labels")
+        return [item for item in payload.get("labels", []) if item.get("id")]
+
+    @staticmethod
+    def _find_label(labels: list[dict[str, Any]], value: str, *, user_only: str | None = None) -> dict[str, Any]:
+        """The label *value* names, by id or by name (Gmail names are unique ignoring case).
+        With *user_only* (the verb, "renamed"/"deleted"), refuse Gmail's system labels."""
+        folded = value.casefold()
+        label = next((item for item in labels if item["id"] == value), None) or next(
+            (item for item in labels if str(item.get("name") or "").casefold() == folded), None
+        )
+        if label is None:
+            raise EmailNotFoundError(f"unknown label {value!r}")
+        if user_only and label.get("type") == "system":
+            raise ProtectedFolderError(f"{label.get('name') or value!r} is a Gmail system label and cannot be {user_only}")
+        return label
 
     async def set_flags(
         self, mailbox_id: str, provider_message_id: str, flags: dict[str, bool]
@@ -352,35 +424,39 @@ class GmailApiDriver(EmailDriver):
 
     async def move_message(
         self, mailbox_id: str, provider_message_id: str, target_folder: str
-    ) -> None:
+    ) -> str | None:
         self._ensure_mailbox(mailbox_id)
+        target_id = await self._resolve_label_id(target_folder)
         payload = await self._request_json("GET", f"/messages/{provider_message_id}", params={"format": "metadata"})
         existing = set(payload.get("labelIds") or [])
-        remove_labels = [label for label in existing if label in {"INBOX", "TRASH", "SPAM", "SENT", "DRAFT"} and label != target_folder]
-        await self._modify_labels(provider_message_id, add_labels=[target_folder], remove_labels=remove_labels)
+        remove_labels = [label for label in existing if label in {"INBOX", "TRASH", "SPAM", "SENT", "DRAFT"} and label != target_id]
+        await self._modify_labels(provider_message_id, add_labels=[target_id], remove_labels=remove_labels)
+        return provider_message_id  # a Gmail message keeps its id when its labels change
 
-    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> None:
+    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> str | None:
         self._ensure_mailbox(mailbox_id)
         await self._modify_labels(provider_message_id, add_labels=[], remove_labels=["INBOX"])
+        return provider_message_id
 
     async def delete_message(
         self, mailbox_id: str, provider_message_id: str, permanent: bool = False
-    ) -> None:
+    ) -> str | None:
         self._ensure_mailbox(mailbox_id)
         if permanent:
             await self._request_json("DELETE", f"/messages/{provider_message_id}")
-            return
+            return None
         await self._request_json("POST", f"/messages/{provider_message_id}/trash")
+        return provider_message_id
 
     async def add_labels(
         self, mailbox_id: str, provider_message_id: str, labels: list[str]
     ) -> None:
-        await self._modify_labels(provider_message_id, add_labels=labels, remove_labels=[])
+        await self._modify_labels(provider_message_id, add_labels=await self._resolve_label_ids(labels), remove_labels=[])
 
     async def remove_labels(
         self, mailbox_id: str, provider_message_id: str, labels: list[str]
     ) -> None:
-        await self._modify_labels(provider_message_id, add_labels=[], remove_labels=labels)
+        await self._modify_labels(provider_message_id, add_labels=[], remove_labels=await self._resolve_label_ids(labels))
 
     async def watch(
         self,
@@ -487,7 +563,14 @@ class GmailApiDriver(EmailDriver):
             }
             if page_token:
                 params["pageToken"] = page_token
-            payload = await self._request_json("GET", "/history", params=params)
+            try:
+                payload = await self._request_json("GET", "/history", params=params)
+            except EmailNotFoundError as exc:
+                # Gmail answers 404 when startHistoryId is older than the history it keeps
+                # (about a week): retrying it can never work. Forget it, so the next poll
+                # with no cursor starts a fresh baseline.
+                self._history_state.pop(mailbox_id, None)
+                raise CursorExpiredError(f"Gmail history {history_id} has expired") from exc
             head_cursor = _max_history_id(head_cursor, str(payload.get("historyId") or ""))
             for item in payload.get("history") or []:
                 if item.get("id"):
@@ -709,6 +792,48 @@ class GmailApiDriver(EmailDriver):
     def _build_gmail_raw(self, message: OutboundMessage, *, message_id: str) -> str:
         email_message = build_mime_message(self._config.email_address or "", message, message_id=message_id)
         return _urlsafe_b64encode(serialize_message(email_message))
+
+    async def _refresh_labels(self) -> dict[str, str]:
+        payload = await self._request_json("GET", "/labels")
+        self._label_ids_by_name = {
+            str(item["name"]): str(item["id"]) for item in payload.get("labels", []) if item.get("name") and item.get("id")
+        }
+        return self._label_ids_by_name
+
+    @staticmethod
+    def _lookup_label_id(labels: dict[str, str], value: str) -> str | None:
+        if value in labels:
+            return labels[value]
+        if value in labels.values():
+            return value
+        # Gmail label names are unique case-insensitively ("receipts" == "Receipts").
+        folded = value.casefold()
+        for name, label_id in labels.items():
+            if name.casefold() == folded:
+                return label_id
+        return None
+
+    async def _resolve_label_ids(self, values: list[str]) -> list[str]:
+        """Map label names (or ids) to the ids the Gmail API expects.
+
+        Accepts either form: a label id is kept, a name is looked up. The cached
+        label list is refreshed once on a miss (a label created elsewhere since);
+        a value that still matches nothing is passed through unchanged, so the
+        Gmail API reports it as it always has.
+        """
+        if not values:
+            return []
+        labels = self._label_ids_by_name
+        if labels is None:
+            labels = await self._refresh_labels()
+        resolved = [self._lookup_label_id(labels, value) for value in values]
+        if any(item is None for item in resolved):
+            labels = await self._refresh_labels()
+            resolved = [self._lookup_label_id(labels, value) for value in values]
+        return [item if item is not None else value for item, value in zip(resolved, values, strict=True)]
+
+    async def _resolve_label_id(self, value: str) -> str:
+        return (await self._resolve_label_ids([value]))[0]
 
     async def _modify_labels(
         self,

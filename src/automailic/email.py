@@ -285,6 +285,54 @@ class QuotaExceededError(EmailDriverError):
     pass
 
 
+class CursorExpiredError(EmailDriverError):
+    """The stored change-feed cursor is too old for the provider to resume from.
+
+    Providers keep their change history for a limited time (Gmail's ``historyId``
+    about a week, a Graph delta token some days): a server that was off longer gets
+    this instead of the changes. The driver has dropped its own copy of the cursor by
+    the time it raises, so a poll with no cursor starts a fresh feed; the mail watch
+    then catches up from the inbox listing (``MailWatchSupervisor``).
+    """
+
+
+class ProtectedFolderError(EmailDriverError):
+    """A folder the provider (or the app) relies on — Inbox, Sent, Trash… — that the user
+    may not rename or delete, or a new folder name that would collide with one."""
+
+
+class FolderExistsError(EmailDriverError):
+    """A folder by that name already exists where the new or renamed one would go."""
+
+
+# Top-level folder names every provider reserves, lower-cased. Drivers also know their own
+# system folders precisely (special-use flags, Gmail system labels, Graph well-known ids);
+# this is the shared floor the API checks before calling any driver.
+SYSTEM_FOLDER_NAMES: frozenset[str] = frozenset(
+    {
+        "inbox", "sent", "sent items", "sent mail", "sent messages", "drafts", "trash",
+        "deleted", "deleted items", "deleted messages", "junk", "junk email", "junk e-mail",
+        "spam", "archive", "outbox", "all mail", "starred", "important",
+        # Gmail's system label ids, which its folder tree lists by name.
+        "draft", "unread", "chat",
+    }
+)
+
+
+def is_system_folder_path(path: str) -> bool:
+    """Whether a folder path ("Inbox", "Projects/2026") names a provider system folder.
+
+    Only the top level counts ("Projects/Archive" is the user's own), plus Gmail's
+    ``[Gmail]``/``[Google Mail]`` IMAP namespace and ``CATEGORY_*`` labels, which hold
+    nothing but system folders.
+    """
+    text = (path or "").strip().strip("/")
+    lowered = text.lower()
+    if lowered.startswith(("[gmail]", "[google mail]", "category_")):
+        return True
+    return "/" not in text and lowered in SYSTEM_FOLDER_NAMES
+
+
 @runtime_checkable
 class EmailDriver(Protocol):
     def connect(self, credentials: CredentialBundle) -> None: ...
@@ -393,7 +441,10 @@ class EmailDriver(Protocol):
     def delete_folder(self, mailbox_id: str, folder_id: str) -> None:
         raise EmailDriverError("driver does not support folder management")
 
-    def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None:
+    def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str:
+        """Rename a folder/label in place: *new_name* is the new leaf name, the folder keeps
+        its parent. Returns the folder's id afterwards (a path-addressed provider's id
+        changes with the name)."""
         raise EmailDriverError("driver does not support folder management")
 
     def search_contacts(self, mailbox_id: str, query: str, *, limit: int = 10) -> list[dict[str, str]]:
@@ -427,13 +478,13 @@ class EmailDriver(Protocol):
 
     def move_message(
         self, mailbox_id: str, provider_message_id: str, target_folder: str
-    ) -> None: ...
+    ) -> str | None: ...
 
-    def archive_message(self, mailbox_id: str, provider_message_id: str) -> None: ...
+    def archive_message(self, mailbox_id: str, provider_message_id: str) -> str | None: ...
 
     def delete_message(
         self, mailbox_id: str, provider_message_id: str, permanent: bool = False
-    ) -> None: ...
+    ) -> str | None: ...
 
     def add_labels(
         self, mailbox_id: str, provider_message_id: str, labels: list[str]
@@ -583,7 +634,7 @@ class AsyncEmailDriver(Protocol):
 
     async def delete_folder(self, mailbox_id: str, folder_id: str) -> None: ...
 
-    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> None: ...
+    async def rename_folder(self, mailbox_id: str, folder_id: str, new_name: str) -> str: ...
 
     async def search_contacts(
         self, mailbox_id: str, query: str, *, limit: int = 10
@@ -605,13 +656,13 @@ class AsyncEmailDriver(Protocol):
 
     async def move_message(
         self, mailbox_id: str, provider_message_id: str, target_folder: str
-    ) -> None: ...
+    ) -> str | None: ...
 
-    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> None: ...
+    async def archive_message(self, mailbox_id: str, provider_message_id: str) -> str | None: ...
 
     async def delete_message(
         self, mailbox_id: str, provider_message_id: str, permanent: bool = False
-    ) -> None: ...
+    ) -> str | None: ...
 
     async def add_labels(
         self, mailbox_id: str, provider_message_id: str, labels: list[str]

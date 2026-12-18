@@ -54,7 +54,7 @@ export function SearchBar({
               onSubmit();
             }
           }}
-          placeholder="Search your inbox…"
+          placeholder="Ask AI to find mail…"
           className="w-full rounded-full border border-stone-200 bg-white py-2 pl-9 pr-3 text-sm text-stone-800 outline-none placeholder:text-stone-400 focus:border-[var(--ac-accent)]"
         />
       </div>

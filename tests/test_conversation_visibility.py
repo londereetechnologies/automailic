@@ -75,6 +75,7 @@ MAIL_READ_ROUTES: list[tuple[str, dict[str, str]]] = [
     ("/api/mail/{mailbox}/messages/provider-msg-1", {}),
     ("/api/mail/{mailbox}/messages/provider-msg-1/body", {}),
     ("/api/mail/{mailbox}/messages/provider-msg-1/headers", {}),
+    ("/api/mail/{mailbox}/messages/provider-msg-1/reply-recipients", {"all": "true"}),
     ("/api/mail/{mailbox}/messages/provider-msg-1/conversation", {}),
     ("/api/mail/{mailbox}/messages/provider-msg-1/attachments", {}),
     ("/api/mail/{mailbox}/messages/provider-msg-1/attachments/att-1", {"tenant": TENANT}),
@@ -573,6 +574,23 @@ def test_mailbox_directory_lists_only_visible_mailboxes(tmp_path) -> None:
         # org_admin reads every mailbox.
         folders = client.get(f"/api/mail/{MAILBOX_A}/folders", headers=_as(tokens[ADMIN]))
         assert folders.status_code == 200, folders.text
+
+
+def test_folders_are_managed_only_in_mailboxes_the_caller_can_reach(tmp_path) -> None:
+    """Creating, renaming and deleting folders changes a mailbox: another user's session is
+    refused before any driver call; the owner's goes through."""
+    runtime = _seed(tmp_path)
+    tokens = {user: _login(runtime, user) for user in (USER_A, USER_B)}
+    with TestClient(create_app(runtime, ApiSettings(docs_enabled=False))) as client:
+        intruder = _as(tokens[USER_B])
+        assert client.post(f"/api/mail/{MAILBOX_A}/folders", json={"name": "Loot"}, headers=intruder).status_code == 403
+        assert client.patch(f"/api/mail/{MAILBOX_A}/folders/Archive", json={"name": "X"}, headers=intruder).status_code == 403
+        assert client.delete(f"/api/mail/{MAILBOX_A}/folders/Archive", headers=intruder).status_code == 403
+        assert _drivers(runtime)[MAILBOX_A].created_folders == []
+
+        created = client.post(f"/api/mail/{MAILBOX_A}/folders", json={"name": "Receipts"}, headers=_as(tokens[USER_A]))
+        assert created.status_code == 200, created.text
+        assert _drivers(runtime)[MAILBOX_A].created_folders == ["Receipts"]
 
 
 # --------------------------------------------------------------------------- mailbox connection authority

@@ -5,6 +5,8 @@ import asyncio
 import base64
 from copy import deepcopy
 
+import pytest
+
 from automailic.drivers.graph import MicrosoftGraphDriver, MicrosoftGraphDriverConfig
 from automailic.drivers.rest import HttpResponse
 from automailic.email import CredentialBundle
@@ -126,6 +128,15 @@ class FakeGraphHttpClient:
                    "parentFolderId": parent, "childFolderCount": 0}
             self.child_folders.setdefault(parent, []).append(new)
             return HttpResponse(201, json_body=new)
+        if path.startswith("/me/mailFolders/") and path.count("/") == 3 and method == "GET":
+            # One folder, by id or well-known name (the fake's well-known folders use the
+            # well-known name as their id; real Graph answers with the opaque id).
+            fid = path.split("/")[-1]
+            every = [*self.folders, *(child for children in self.child_folders.values() for child in children)]
+            found = next((folder for folder in every if folder["id"] == fid), None)
+            if found is None:
+                return HttpResponse(404, json_body={"error": {"code": "ErrorItemNotFound", "message": "not found"}})
+            return HttpResponse(200, json_body=deepcopy(found))
         if path.startswith("/me/mailFolders/") and method == "PATCH":
             fid = path.split("/")[-1]
             for folder in self.folders:
@@ -655,3 +666,65 @@ def test_requests_are_bounded_per_mailbox() -> None:
 
     run(burst())
     assert in_flight["peak"] <= 3
+
+
+def test_graph_poll_changes_reports_an_expired_delta_token() -> None:
+    """Graph answers 410 Gone for a delta token it no longer keeps: the driver says the
+    cursor expired and forgets its own copy, so a poll with no cursor primes afresh."""
+    from automailic.email import CursorExpiredError
+
+    stale = "https://graph.microsoft.com/v1.0/delta/inbox/stale"
+
+    class _ExpiredDelta(FakeGraphHttpClient):
+        async def request(self, method, url, **kwargs):
+            if url == stale:
+                return HttpResponse(
+                    410, json_body={"error": {"code": "SyncStateNotFound", "message": "sync state gone"}}
+                )
+            return await super().request(method, url, **kwargs)
+
+    driver = MicrosoftGraphDriver(
+        MicrosoftGraphDriverConfig(mailbox_id="mailbox_graph", email_address="ops@example.com", max_retries=0),
+        http_client=_ExpiredDelta(),
+        sleep_func=_noop_sleep,
+    )
+    run(driver.connect(CredentialBundle(kind="oauth2", values={"access_token": "token"})))
+
+    with pytest.raises(CursorExpiredError):
+        run(driver.poll_changes("mailbox_graph", since_state=stale))
+
+    fresh = run(driver.poll_changes("mailbox_graph"))
+    assert fresh.events == []
+    assert fresh.cursor == "https://graph.microsoft.com/v1.0/delta/inbox/1"
+
+
+def test_graph_search_in_a_folder_uses_its_collection_not_a_filter() -> None:
+    driver = make_driver()
+    client = driver._http_client
+    calls: list[tuple[str, dict[str, object]]] = []
+    original = client.request
+    next_link = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$skiptoken=abc"
+
+    async def request(method, url, *, headers=None, params=None, json_body=None, data=None):
+        path = url.split("/v1.0", 1)[-1]
+        if method == "GET" and path.split("?")[0] in {"/me/mailFolders/inbox/messages", "/me/messages"} and (
+            "$search" in (params or {}) or "skiptoken" in path
+        ):
+            calls.append((path, dict(params or {})))
+            if "skiptoken" in path:
+                return HttpResponse(200, json_body={"value": []})
+            return HttpResponse(200, json_body={"value": [deepcopy(client.messages["msg_1"])], "@odata.nextLink": next_link})
+        return await original(method, url, headers=headers, params=params, json_body=json_body, data=data)
+
+    client.request = request
+    rows, cursor, total = run(driver.search_messages_page("mailbox_graph", 'say "hi" \\ there', folder="inbox", page_size=25))
+    assert [r.provider_message_id for r in rows] == ["msg_1"] and cursor == next_link and total is None
+    path, params = calls[0]
+    # Graph rejects $filter alongside $search: the folder is the collection searched.
+    assert path == "/me/mailFolders/inbox/messages" and "$filter" not in params and "$orderby" not in params
+    assert params["$search"] == '"say \\"hi\\" \\\\ there"' and params["$top"] == 25
+    rows, cursor, _ = run(driver.search_messages_page("mailbox_graph", "x", folder="inbox", page_cursor=cursor))
+    assert rows == [] and cursor is None and calls[1][0].endswith("$skiptoken=abc")
+    # Without a folder it searches the whole mailbox; the unpaged call still answers a list.
+    assert [r.provider_message_id for r in run(driver.search_messages("mailbox_graph", "graph"))] == ["msg_1"]
+    assert calls[2][0] == "/me/messages" and "$filter" not in calls[2][1]

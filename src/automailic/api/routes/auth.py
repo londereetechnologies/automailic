@@ -73,6 +73,16 @@ def register(app, deps):
         reachable before a session exists."""
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         providers: dict[str, object] = {}
+        settings = deps.resolved_settings
+        if settings.entra_sign_in_client_id and settings.entra_sign_in_tenant_id:
+            # The operator's own Entra app (AUTOMAILIC_ENTRA_*): a first sign-in path that
+            # needs no mailbox, and the one sign-in is pinned to (identity only: User.Read).
+            providers["microsoft"] = {
+                "client_id": settings.entra_sign_in_client_id,
+                "authority": f"https://login.microsoftonline.com/{settings.entra_sign_in_tenant_id}",
+                "scopes": ["User.Read"],
+            }
+            return {"require_session": settings.require_session, "providers": providers}
         try:
             descriptor = await deps.runtime.setup_service.sso_descriptor(resolved_tenant_id, None)
         except Exception:  # noqa: BLE001 — a missing/unconfigured mailbox just means no provider

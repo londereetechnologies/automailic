@@ -72,7 +72,7 @@ class ComposeMixin:
         conversation = await self._conversation(context)
         original = await driver.get_message(mailbox.id, provider_message_id)
         recipients = self._reply_recipients(original, mailbox, reply_all=bool(args.get("reply_all", False)))
-        if not recipients:
+        if not recipients.to:
             raise ToolValidationError("reply produced no recipients")
         subject = original.raw_headers.get("Subject") or message_record.subject
         if not subject.lower().startswith("re:"):
@@ -85,8 +85,8 @@ class ComposeMixin:
         outbound = await self._outbound_from_args(
             {
                 **args,
-                "to": recipients,
-                "cc": [],
+                "to": recipients.to,
+                "cc": recipients.cc,
                 "subject": subject,
             },
             context,
