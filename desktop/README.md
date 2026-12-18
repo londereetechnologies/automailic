@@ -78,6 +78,7 @@ Icons come from `src-tauri/icons/source.png` (a placeholder); regenerate them wi
 | Quit (SIGTERM, same code path as tray Quit and Cmd+Q) | Server shut down gracefully ("Application shutdown complete") in 3.5 s, under the 5 s kill limit |
 | Shell killed with SIGKILL / crash | Server is orphaned unless it has londereetechnologies/automailic#16, which stops it within about 2 s via `AUTOMAILIC_PARENT_PID` |
 | User agent | The UI request carried `Mozilla/5.0 (Macintosh; …) AppleWebKit/605.1.15 (KHTML, like Gecko) AutomailicDesktop/0.1.0` |
+| Pages outside the server | A `window.open` and a navigation to another address both opened in the system browser; the window stayed on its page |
 | Windows | Type-checks (`cargo check --target x86_64-pc-windows-msvc`); not built or run |
 
 Not verified: running on Windows, the tray menu clicked by hand, the untrusted-certificate page, and
@@ -93,10 +94,14 @@ Not verified: running on Windows, the tray menu clicked by hand, the untrusted-c
    `timeout_graceful_shutdown` already landed with the cloud deployment work. When a server
    the app started exits during startup, the status page shows the last line it logged, which is
    where those errors go.
-3. **Sign-in outside the window.** MCP sign-in opens a popup and reports back through
-   `window.opener` (`frontend/src/features/connections/useMcpSignIn.ts`). Webviews block popups
-   and Google refuses embedded sign-in, so this has to move to the system browser, with the result
-   coming back over the server's event stream. It should also do this in an installed PWA.
+3. **Sign-in outside the window.** The shell sends every page outside the server (navigations,
+   `window.open`, `target=_blank` links) to the system browser and keeps the window where it was
+   (`stays_in_window` in `src-tauri/src/lib.rs`; checked on macOS: both went to Chrome and the
+   window kept running). The MCP sign-in side is a separate change: in the desktop app the UI
+   navigates to the provider instead of opening a popup, and learns the result by asking the
+   server about the sign-in attempt, which also helps installed PWAs whose popup loses
+   `window.opener`. Cell mode will need more: the system browser has no Automailic session, which
+   the callback page requires when sessions are enforced.
 4. **Native notifications** through the `notify(alert)` adapter in `frontend/src/lib/notify.ts`.
 5. **Launch at login, signing and notarization** (Apple Developer ID; a Windows code-signing
    certificate), plus the Tauri updater with a signed feed.

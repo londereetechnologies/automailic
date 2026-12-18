@@ -337,6 +337,26 @@ fn last_log_line(path: &PathBuf, start: u64) -> Option<String> {
     Some(line.chars().take(400).collect())
 }
 
+/// Whether the main window loads `url` itself: the bundled status page, and the server.
+fn stays_in_window(url: &Url, server: Option<&Url>) -> bool {
+    match url.scheme() {
+        "tauri" | "asset" | "ipc" | "about" | "data" | "blob" => true,
+        // Windows serves the bundled page from http(s)://tauri.localhost.
+        "http" | "https" => {
+            url.host_str() == Some("tauri.localhost") || server.is_some_and(|server| server.origin() == url.origin())
+        }
+        _ => false,
+    }
+}
+
+/// Hand a page the window won't load to the system browser (or mail app). Anything else
+/// (custom schemes, file:) is dropped rather than handed to whatever app claims it.
+fn open_outside(app: &AppHandle, url: &Url) {
+    if matches!(url.scheme(), "http" | "https" | "mailto") {
+        let _ = app.opener().open_url(url.as_str(), None::<&str>);
+    }
+}
+
 /// Attach to a running server, or start one and wait for it. Runs on its own thread.
 fn supervise(app: AppHandle) {
     let shell = app.state::<Shell>();
@@ -532,6 +552,31 @@ pub fn run() {
         .manage(shell)
         .invoke_handler(tauri::generate_handler![get_status, report_user_agent, retry, trust_certificate, open_log])
         .setup(|app| {
+            // The main window is built here (create: false in tauri.conf.json) so it can send
+            // pages outside Automailic to the system browser: sign-in pages above all, since
+            // Google refuses sign-in inside an embedded window and the web UI's popups don't
+            // exist here. The server reports sign-in results to the UI by itself.
+            let server = Url::parse(&app.state::<Shell>().info.origin()).ok();
+            let (nav_app, popup_app) = (app.handle().clone(), app.handle().clone());
+            let config = app.config().app.windows.first().cloned().expect("main window config");
+            let server_for_popups = server.clone();
+            tauri::WebviewWindowBuilder::from_config(app, &config)?
+                .on_navigation(move |url| {
+                    if stays_in_window(url, server.as_ref()) {
+                        return true;
+                    }
+                    open_outside(&nav_app, url);
+                    false
+                })
+                .on_new_window(move |url, _features| {
+                    // target=_blank links and window.open: never a second webview.
+                    if !stays_in_window(&url, server_for_popups.as_ref()) {
+                        open_outside(&popup_app, &url);
+                    }
+                    tauri::webview::NewWindowResponse::Deny
+                })
+                .build()?;
+
             let open = MenuItemBuilder::with_id("open", "Open Automailic").build(app)?;
             let browser = MenuItemBuilder::with_id("browser", "Open in Browser").build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "Quit Automailic").build(app)?;
