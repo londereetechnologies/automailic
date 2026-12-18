@@ -19,12 +19,13 @@ import logging
 import os
 import secrets
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from automailic.email import (
     AuthenticationError,
     AuthorizationError,
+    CursorExpiredError,
     EmailConnectionError,
     EmailNotFoundError,
     SubscriptionHandle,
@@ -58,6 +59,16 @@ _MAX_INGEST_ATTEMPTS = 3
 #: Dead letters kept per mailbox (newest last).
 _MAX_DEAD_LETTERS = 100
 
+
+# When a provider has dropped the stored cursor (the server was off longer than the
+# provider keeps its change history), the watch starts a fresh feed and catches up from
+# the inbox listing: every message received since the last good poll, less this margin
+# for clock skew between us and the provider. Ingest de-duplicates the overlap.
+_CATCH_UP_MARGIN = timedelta(hours=1)
+#: Newest inbox messages listed for that catch-up (providers cap a page near here).
+_CATCH_UP_LIMIT = 500
+#: Pages walked to prime a fresh feed (a Graph delta re-sync can page).
+_REPRIME_MAX_PAGES = 200
 
 # How close to a subscription's expiry we proactively renew it inside the loop.
 _SUBSCRIPTION_RENEW_MARGIN = timedelta(minutes=10)
@@ -95,6 +106,11 @@ def _error_text(error: object) -> str | None:
     if isinstance(error, BaseException):
         return str(error) or type(error).__name__
     return str(error) or None
+
+
+def _as_utc(value: datetime) -> datetime:
+    """A listing date, compared as UTC (a naive one is taken to be UTC)."""
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
 class MailWatchSupervisor:
@@ -168,6 +184,7 @@ class MailWatchSupervisor:
             # Durable-wake reconciliation (T01.7): replay any agent turns orphaned by
             # a crash. They run in the background (a few at a time) so startup and live
             # polling don't wait on them. Best-effort per tenant.
+            reconciled: list[str] = []
             try:
                 reconciled = await self._conversation_manager.reconcile_pending_wakes(
                     tenant.id, background=True
@@ -180,6 +197,14 @@ class MailWatchSupervisor:
                     )
             except Exception:  # noqa: BLE001 - reconciliation must not block startup
                 logger.exception("mail-watch: wake reconciliation failed for tenant %s", tenant.id)
+            # The program's arrival work (copy, mark, move, `later:`) a stop cut off. The
+            # conversations just re-run get theirs after their turn, so skip them here.
+            try:
+                await self._conversation_manager.resume_pending_arrivals(
+                    tenant.id, exclude=set(reconciled)
+                )
+            except Exception:  # noqa: BLE001 - must not block startup
+                logger.exception("mail-watch: resuming arrival work failed for tenant %s", tenant.id)
             # Reap orphaned RUNNING runs (T01.8): a crash mid-turn (e.g. during an
             # approval resume) leaves a run RUNNING with no executor, pinning the
             # conversation. Mark such runs FAILED — never re-execute — so the
@@ -438,12 +463,40 @@ class MailWatchSupervisor:
             await self._maybe_renew_subscription(tenant_id, mailbox_id, driver, state)
         self._push_live[key] = self._subscription_live(state.subscription)
 
-        result = await poll_for_changes(driver, mailbox_id, state.cursor)
+        try:
+            result = await poll_for_changes(driver, mailbox_id, state.cursor)
+        except CursorExpiredError as exc:
+            return await self._recover_expired_cursor(driver, tenant_id, mailbox_id, state, exc)
+        new_messages = await self._ingest_events(
+            driver,
+            tenant_id,
+            mailbox_id,
+            state,
+            [event.provider_message_id for event in result.events if event.provider_message_id is not None],
+        )
+
+        if result.cursor is not None:
+            state.cursor = result.cursor
+        state.last_polled_at = utc_now()
+        state.last_error = None
+        state.consecutive_failures = 0
+        await self._store.put(tenant_id, state)
+        return result.fully_drained, new_messages
+
+    async def _ingest_events(
+        self,
+        driver: Any,
+        tenant_id: str,
+        mailbox_id: str,
+        state: WatchState,
+        message_ids: list[str],
+    ) -> int:
+        """Ingest each changed message as live mail; returns how many were new. A message
+        that keeps failing is dead-lettered; any other failure raises, so the round retries
+        and the cursor stays put."""
+        key = (tenant_id, mailbox_id)
         new_messages = 0
-        for event in result.events:
-            if event.provider_message_id is None:
-                continue
-            message_id = event.provider_message_id
+        for message_id in message_ids:
             try:
                 ingested = await self._ingest_one(tenant_id, mailbox_id, message_id, driver=driver)
             except (AuthenticationError, AuthorizationError):
@@ -461,14 +514,71 @@ class MailWatchSupervisor:
             self._ingest_failures.pop((*key, message_id), None)
             if not getattr(ingested, "deduplicated", False):
                 new_messages += 1
+        return new_messages
 
-        if result.cursor is not None:
-            state.cursor = result.cursor
+    async def _recover_expired_cursor(
+        self,
+        driver: Any,
+        tenant_id: str,
+        mailbox_id: str,
+        state: WatchState,
+        error: CursorExpiredError,
+    ) -> tuple[bool, int]:
+        """The provider no longer keeps the changes since our cursor (the server was off
+        longer than its history lasts). Retrying that cursor can never work, so: start a
+        fresh feed, then ingest, as live mail, every inbox message received since the last
+        good poll. The fresh baseline comes first, so mail landing meanwhile is in both and
+        ingest de-duplicates it. If anything fails, nothing is saved and the next round
+        starts the recovery over (already-ingested mail is de-duplicated)."""
+        logger.warning(
+            "mail-watch: the change cursor for %s/%s has expired (%s); starting a fresh feed "
+            "and catching up on mail received since %s",
+            tenant_id, mailbox_id, error, state.last_polled_at.isoformat() if state.last_polled_at else "never",
+        )
+        cursor: str | None = None
+        for _ in range(_REPRIME_MAX_PAGES):
+            # Priming rounds report the feed's starting point, not new mail: their events
+            # (a Graph re-sync lists the whole folder) are not ingested.
+            primed = await poll_for_changes(driver, mailbox_id, cursor)
+            cursor = primed.cursor or cursor
+            if primed.fully_drained:
+                break
+
+        caught_up = listed = 0
+        if state.last_polled_at is not None:
+            since = state.last_polled_at - _CATCH_UP_MARGIN
+            items = await driver.list_messages(mailbox_id, page_size=_CATCH_UP_LIMIT)
+            listed = len(items)
+            missed = sorted(
+                (item for item in items if _as_utc(item.date) >= since),
+                key=lambda item: _as_utc(item.date),
+            )
+            if missed and len(missed) == listed and listed >= _CATCH_UP_LIMIT:
+                logger.warning(
+                    "mail-watch: catch-up for %s/%s listed %d messages, all since %s; older "
+                    "missed mail may remain unprocessed",
+                    tenant_id, mailbox_id, listed, since.isoformat(),
+                )
+            caught_up = await self._ingest_events(
+                driver, tenant_id, mailbox_id, state, [item.provider_message_id for item in missed]
+            )
+
+        state.cursor = cursor
         state.last_polled_at = utc_now()
         state.last_error = None
         state.consecutive_failures = 0
+        state.extra["cursor_reset"] = {
+            "at": state.last_polled_at.isoformat(),
+            "reason": _error_text(error),
+            "listed": listed,
+            "caught_up": caught_up,
+        }
         await self._store.put(tenant_id, state)
-        return result.fully_drained, new_messages
+        logger.info(
+            "mail-watch: recovered %s/%s from an expired cursor; %d missed message(s) ingested",
+            tenant_id, mailbox_id, caught_up,
+        )
+        return True, caught_up
 
     def _record_ingest_failure(
         self, key: tuple[str, str], state: WatchState, message_id: str, exc: Exception

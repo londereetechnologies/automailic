@@ -11,10 +11,31 @@ from automailic.domain import AutomationMode, ConversationRecord, Mailbox, Messa
 from automailic.email import RawMessage, folder_name_of
 from automailic.events import EmailMovedPayload, EmailReceivedPayload, Event, EventSource, EventType, RuleDryRunPayload, RuleEscalatePayload, RuleFiredPayload, RuleNotifyPayload, create_event
 from automailic.identity import apply_metadata_classifier
+from automailic.persistence.base import PersistenceNotFoundError
 from automailic.rules import AutomationStartPolicy, RoutingAction, RuleDefinition, RuleEvaluationContext, RuleEvaluationResult
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# What a program does to a message as it arrives (copy, mark, move, schedule `later:`) runs
+# after the agent's turn on it, so it can outlive the ingest that decided it. Until it has
+# run, it is kept here (tenant config, one key per message) so a server stopped in between
+# does it at the next start instead of never (``resume_pending_arrivals``).
+_PENDING_ARRIVAL_PREFIX = "arrival_pending:"
+
+
+def _pending_arrival_key(conversation_id: str, message_id: str) -> str:
+    return f"{_PENDING_ARRIVAL_PREFIX}{conversation_id}:{message_id}"
+
+
+def _has_arrival_work(rule_evaluation: RuleEvaluationResult | None) -> bool:
+    if rule_evaluation is None:
+        return False
+    effects = rule_evaluation.merged_effects
+    route = effects.route
+    moves = route is not None and route.action is RoutingAction.MOVE_TO_FOLDER and bool(route.folder)
+    return bool(effects.copy_to or effects.mark or effects.later or moves)
+
 
 class OrchestrationMixin:
     async def _get_default_automation_mode(self, tenant_id: str) -> AutomationMode:
@@ -292,6 +313,108 @@ class OrchestrationMixin:
             return conversation
         updated = conversation.model_copy(update={"orchestration_mode": new_mode})
         return await self._persistence.upsert_conversation(updated)
+
+    async def _record_pending_arrival(
+        self,
+        mailbox: Any,
+        raw_message: RawMessage,
+        message_id: str,
+        conversation_id: str,
+        rule_evaluation: RuleEvaluationResult | None,
+    ) -> None:
+        """Keep what the program will do to this message on arrival, before the message is
+        stored: once it is stored, the mail watch moves past it, and only this record says
+        the work is still owed. Best effort; nothing is kept when there is nothing to do."""
+        if not _has_arrival_work(rule_evaluation):
+            return
+        assert rule_evaluation is not None
+        entry = {
+            "mailbox_id": mailbox.id,
+            "conversation_id": conversation_id,
+            "message_id": message_id,
+            "provider_message_id": raw_message.provider_message_id,
+            "folders": list(raw_message.folders),
+            "folder_name": raw_message.provider_metadata.get("folder_name"),
+            # Only what the arrival work reads: the merged effects, and the steps that
+            # scheduled a `later:` (it is filed under the step's name). No mail content.
+            "rule_evaluation": {
+                "merged_effects": rule_evaluation.merged_effects.model_dump(mode="json"),
+                "matched_rules": [
+                    rule.model_dump(mode="json") for rule in rule_evaluation.matched_rules if rule.effects.later
+                ],
+            },
+            "recorded_at": utc_now().isoformat(),
+        }
+        try:
+            await self._persistence.set_config(
+                mailbox.tenant_id, _pending_arrival_key(conversation_id, message_id), entry
+            )
+        except Exception:  # noqa: BLE001 - never let the bookkeeping break ingestion
+            logger.warning("could not record the pending arrival work for %s", message_id, exc_info=True)
+
+    async def _complete_arrival(
+        self,
+        mailbox: Any,
+        raw_message: RawMessage,
+        message_id: str,
+        conversation_id: str,
+        rule_evaluation: RuleEvaluationResult | None,
+    ) -> None:
+        """Do the program's arrival work for a message, then drop its pending record."""
+        await self._apply_arrival_routing(mailbox, raw_message, message_id, conversation_id, rule_evaluation)
+        if _has_arrival_work(rule_evaluation):
+            try:
+                await self._persistence.delete_config(
+                    mailbox.tenant_id, _pending_arrival_key(conversation_id, message_id)
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("could not clear the pending arrival work for %s", message_id, exc_info=True)
+
+    async def resume_pending_arrivals(
+        self,
+        tenant_id: str,
+        *,
+        conversation_id: str | None = None,
+        exclude: set[str] | frozenset[str] = frozenset(),
+    ) -> list[str]:
+        """Do the arrival work a stopped server left undone (copy, mark, move, `later:`).
+
+        Run at start-up, after ``reconcile_pending_wakes``: a conversation it re-ran a turn
+        for gets its arrival work after that turn (as on arrival), so pass those in
+        ``exclude``. A record whose message was never stored is dropped: the mail watch has
+        not moved past that message, so it arrives again and the program runs anew.
+        Best effort per message. Returns the message ids whose work was done."""
+        prefix = _PENDING_ARRIVAL_PREFIX + (f"{conversation_id}:" if conversation_id else "")
+        done: list[str] = []
+        for key in await self._persistence.list_config_keys(tenant_id, prefix=prefix):
+            try:
+                entry = await self._persistence.get_config(tenant_id, key)
+                if not isinstance(entry, dict) or entry.get("conversation_id") in exclude:
+                    continue
+                message_id = str(entry["message_id"])
+                try:
+                    await self._persistence.get_message(tenant_id, message_id)
+                except PersistenceNotFoundError:
+                    await self._persistence.delete_config(tenant_id, key)
+                    continue
+                mailbox = await self._resolve_mailbox(str(entry["mailbox_id"]), tenant_id=tenant_id)
+                folder_name = entry.get("folder_name")
+                raw_message = RawMessage(
+                    provider_message_id=str(entry["provider_message_id"]),
+                    message_id=message_id,
+                    folders=list(entry.get("folders") or []),
+                    provider_metadata={"folder_name": folder_name} if folder_name else {},
+                )
+                rule_evaluation = RuleEvaluationResult.model_validate(entry["rule_evaluation"])
+                await self._complete_arrival(
+                    mailbox, raw_message, message_id, str(entry["conversation_id"]), rule_evaluation
+                )
+                done.append(message_id)
+            except Exception:  # noqa: BLE001 - one bad record must not stop the rest
+                logger.exception("could not resume the pending arrival work %s", key)
+        if done:
+            logger.info("resumed the program's arrival work for %d message(s)", len(done))
+        return done
 
     async def _apply_arrival_routing(
         self,

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import logging
 import inspect
+import logging
+from functools import partial
 
 from automailic.domain import AgentRunState, AutomationMode, ConversationRecord, ConversationState, utc_now
 from automailic.events import AgentRunFailedPayload, ApprovalDeniedPayload, ApprovalExpiredPayload, ApprovalGrantedPayload, ApprovalModifiedPayload, Event, EventSource, EventType, create_event
@@ -224,10 +225,15 @@ class WakeMixin:
             if owed is None:
                 continue
             wake_event, trigger = owed
+            # The program's arrival work (a move, say) follows the turn, as on arrival.
+            arrivals = partial(self.resume_pending_arrivals, tenant_id, conversation_id=conversation.id)
             if background:
-                self._spawn_background_wake(tenant_id, conversation.id, wake_event, limited=True)
+                self._spawn_background_wake(
+                    tenant_id, conversation.id, wake_event, limited=True, then=arrivals
+                )
             else:
                 await self._dispatch_wake(tenant_id, conversation.id, trigger, wake_event)
+                await arrivals()
             reconciled.append(conversation.id)
         return reconciled
 

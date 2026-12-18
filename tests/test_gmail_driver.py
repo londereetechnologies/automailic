@@ -82,9 +82,11 @@ class FakeGmailHttpClient:
         self.watch_stopped = False
         self.quota_error = quota_error
         self.history_polls = 0
+        self.calls: list[tuple[str, str, object, object]] = []
 
     async def request(self, method, url, *, headers=None, params=None, json_body=None, data=None):
         path = url.split("/gmail/v1/users/me", 1)[-1]
+        self.calls.append((method, path, deepcopy(params), deepcopy(json_body)))
         if self.quota_error and path == "/profile" and method == "GET":
             return HttpResponse(
                 403,
@@ -548,3 +550,200 @@ def test_gmail_driver_service_account_impersonates_mailbox_address() -> None:
     assert claims["sub"] == "ops@example.com"  # impersonates the configured mailbox
     # The connect()/health_check GET /profile carried the minted bearer token.
     assert fake.auth_headers and fake.auth_headers[0] == "Bearer sa-token"
+
+def test_gmail_poll_changes_reports_an_expired_history_id() -> None:
+    """A server off longer than Gmail keeps history gets 404 from history.list: the driver
+    says the cursor expired (retrying it can never work) and forgets its own copy."""
+    from automailic.email import CursorExpiredError
+
+    class _ExpiredHistory(FakeGmailHttpClient):
+        async def request(self, method, url, **kwargs):
+            if url.endswith("/history") and method == "GET":
+                return HttpResponse(404, json_body={"error": {"message": "Requested entity was not found."}})
+            return await super().request(method, url, **kwargs)
+
+    driver = GmailApiDriver(
+        GmailApiDriverConfig(mailbox_id="mailbox_gmail", email_address="ops@example.com", max_retries=0),
+        http_client=_ExpiredHistory(),
+        sleep_func=_noop_sleep,
+    )
+    run(driver.connect(CredentialBundle(kind="oauth2", values={"access_token": "token"})))
+
+    with pytest.raises(CursorExpiredError):
+        run(driver.poll_changes("mailbox_gmail", since_state="3"))
+
+    # With no cursor, the next poll starts a fresh baseline from the profile.
+    fresh = run(driver.poll_changes("mailbox_gmail"))
+    assert fresh.events == [] and fresh.cursor == "10"
+
+
+def test_gmail_search_pages_with_the_label_and_page_token() -> None:
+    driver = make_driver()
+    client = driver._http_client
+    client.messages["gm_2"] = gmail_payload(
+        "gm_2", subject="Invoice 2", text="t", html="<p>t</p>", labels=["INBOX"], history_id="11"
+    )
+    calls: list[dict[str, object]] = []
+    original = client.request
+
+    async def request(method, url, *, headers=None, params=None, json_body=None, data=None):
+        path = url.split("/gmail/v1/users/me", 1)[-1]
+        if path == "/messages" and method == "GET":
+            calls.append(dict(params or {}))
+            if params.get("pageToken") is None:
+                return HttpResponse(200, json_body={"messages": [{"id": "gm_1"}], "nextPageToken": "tok-2"})
+            return HttpResponse(200, json_body={"messages": [{"id": "gm_2"}]})
+        return await original(method, url, headers=headers, params=params, json_body=json_body, data=data)
+
+    client.request = request
+    first, cursor, total = run(driver.search_messages_page("mailbox_gmail", "invoice", folder="INBOX", page_size=1))
+    assert [m.provider_message_id for m in first] == ["gm_1"] and cursor == "tok-2" and total is None
+    second, cursor, _ = run(driver.search_messages_page("mailbox_gmail", "invoice", folder="INBOX", page_cursor=cursor, page_size=1))
+    assert [m.provider_message_id for m in second] == ["gm_2"] and cursor is None
+    assert calls[0] == {"q": "invoice", "labelIds": "INBOX", "maxResults": 1, "pageToken": None}
+    assert calls[1]["pageToken"] == "tok-2"
+    # The unpaged call still answers with a list.
+    assert [m.provider_message_id for m in run(driver.search_messages("mailbox_gmail", "invoice"))] == ["gm_1"]
+
+
+# --- Label names vs label ids ---------------------------------------------------
+# The folder tree, rules and agent tools name Gmail labels by name; the Gmail API's
+# labelIds / addLabelIds / removeLabelIds take ids. System labels share name and id
+# ("INBOX"); user labels do not ("Receipts" is "Label_7").
+
+
+def make_labelled_driver() -> GmailApiDriver:
+    driver = make_driver()
+    driver._http_client.labels = [
+        {"id": "INBOX", "name": "INBOX"},
+        {"id": "TRASH", "name": "TRASH"},
+        {"id": "UNREAD", "name": "UNREAD"},
+        {"id": "Label_7", "name": "Receipts"},
+        {"id": "Label_8", "name": "Projects/2026"},
+    ]
+    return driver
+
+
+def modify_bodies(http_client: FakeGmailHttpClient) -> list[dict[str, object]]:
+    return [body for method, path, _params, body in http_client.calls if method == "POST" and path.endswith("/modify")]
+
+
+def test_gmail_move_into_user_label_sends_its_id() -> None:
+    driver = make_labelled_driver()
+    http_client = driver._http_client
+
+    assert "Receipts" in run(driver.list_folders("mailbox_gmail"))
+    run(driver.move_message("mailbox_gmail", "gm_1", "Receipts"))
+
+    body = modify_bodies(http_client)[-1]
+    assert body["addLabelIds"] == ["Label_7"]
+    assert body["removeLabelIds"] == ["INBOX"]
+    assert http_client.messages["gm_1"]["labelIds"] == ["Label_7", "UNREAD"]
+
+
+def test_gmail_move_accepts_label_id_and_nested_name() -> None:
+    driver = make_labelled_driver()
+    http_client = driver._http_client
+
+    run(driver.move_message("mailbox_gmail", "gm_1", "Label_7"))
+    assert modify_bodies(http_client)[-1]["addLabelIds"] == ["Label_7"]
+
+    run(driver.move_message("mailbox_gmail", "gm_1", "projects/2026"))
+    assert modify_bodies(http_client)[-1]["addLabelIds"] == ["Label_8"]
+
+
+def test_gmail_move_into_system_label_is_unchanged() -> None:
+    driver = make_labelled_driver()
+    http_client = driver._http_client
+
+    run(driver.move_message("mailbox_gmail", "gm_1", "TRASH"))
+
+    body = modify_bodies(http_client)[-1]
+    assert body["addLabelIds"] == ["TRASH"]
+    assert body["removeLabelIds"] == ["INBOX"]
+
+
+def test_gmail_move_back_to_inbox_keeps_inbox() -> None:
+    driver = make_labelled_driver()
+    http_client = driver._http_client
+    http_client.messages["gm_1"]["labelIds"] = ["Label_7", "TRASH"]
+
+    run(driver.move_message("mailbox_gmail", "gm_1", "INBOX"))
+
+    body = modify_bodies(http_client)[-1]
+    assert body["addLabelIds"] == ["INBOX"]
+    assert body["removeLabelIds"] == ["TRASH"]
+
+
+def test_gmail_label_and_unlabel_resolve_names() -> None:
+    driver = make_labelled_driver()
+    http_client = driver._http_client
+
+    run(driver.add_labels("mailbox_gmail", "gm_1", ["Receipts", "UNREAD"]))
+    assert modify_bodies(http_client)[-1]["addLabelIds"] == ["Label_7", "UNREAD"]
+
+    run(driver.remove_labels("mailbox_gmail", "gm_1", ["Receipts"]))
+    assert modify_bodies(http_client)[-1]["removeLabelIds"] == ["Label_7"]
+
+
+def test_gmail_list_and_search_by_user_label_send_its_id() -> None:
+    driver = make_labelled_driver()
+    http_client = driver._http_client
+
+    run(driver.list_messages("mailbox_gmail", folder="Receipts"))
+    run(driver.search_messages("mailbox_gmail", "invoice", folder="Receipts"))
+    run(driver.list_messages("mailbox_gmail"))
+
+    list_params = [params for method, path, params, _body in http_client.calls if method == "GET" and path == "/messages"]
+    assert [params["labelIds"] for params in list_params] == ["Label_7", "Label_7", "INBOX"]
+
+
+def test_gmail_label_lookup_is_cached_and_refreshed_on_miss() -> None:
+    driver = make_labelled_driver()
+    http_client = driver._http_client
+
+    def label_fetches() -> int:
+        return sum(1 for method, path, _p, _b in http_client.calls if method == "GET" and path == "/labels")
+
+    run(driver.move_message("mailbox_gmail", "gm_1", "Receipts"))
+    run(driver.move_message("mailbox_gmail", "gm_1", "Receipts"))
+    assert label_fetches() == 1
+
+    # A label created outside this driver: the miss refreshes the cache once.
+    http_client.labels.append({"id": "Label_9", "name": "Travel"})
+    run(driver.move_message("mailbox_gmail", "gm_1", "Travel"))
+    assert modify_bodies(http_client)[-1]["addLabelIds"] == ["Label_9"]
+    assert label_fetches() == 2
+
+
+def test_gmail_rename_and_delete_folder_accept_label_name() -> None:
+    driver = make_labelled_driver()
+    http_client = driver._http_client
+
+    run(driver.rename_folder("mailbox_gmail", "Receipts", "Bills"))
+    assert {"id": "Label_7", "name": "Bills"} in http_client.labels
+    run(driver.move_message("mailbox_gmail", "gm_1", "Bills"))
+    assert modify_bodies(http_client)[-1]["addLabelIds"] == ["Label_7"]
+
+    run(driver.delete_folder("mailbox_gmail", "Bills"))
+    assert "Label_7" not in {label["id"] for label in http_client.labels}
+
+
+def test_gmail_label_cache_is_dropped_when_folders_change() -> None:
+    """A label deleted and made again under the same name gets a new id: a move after
+    that must not use the old id still in the name -> id cache."""
+    driver = make_labelled_driver()
+    http_client = driver._http_client
+
+    run(driver.move_message("mailbox_gmail", "gm_1", "Receipts"))
+    assert modify_bodies(http_client)[-1]["addLabelIds"] == ["Label_7"]
+
+    run(driver.delete_folder("mailbox_gmail", "Receipts"))
+    new_id = run(driver.create_folder("mailbox_gmail", "Receipts"))
+    assert new_id != "Label_7"
+    run(driver.move_message("mailbox_gmail", "gm_1", "Receipts"))
+    assert modify_bodies(http_client)[-1]["addLabelIds"] == [new_id]
+
+    run(driver.rename_folder("mailbox_gmail", "Receipts", "Bills"))
+    run(driver.move_message("mailbox_gmail", "gm_1", "Bills"))
+    assert modify_bodies(http_client)[-1]["addLabelIds"] == [new_id]

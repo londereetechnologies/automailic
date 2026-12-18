@@ -179,6 +179,25 @@ def test_search_returns_the_newest_hundred_in_a_few_bulk_fetches() -> None:
     assert len(fetches) == 1 + 4  # headers for all 100, bodies 25 at a time
 
 
+def test_search_pages_newest_first_by_uid_with_the_match_count() -> None:
+    client = BulkFakeImap(_inbox(30))
+    driver = _driver(client)
+    seen: list[str] = []
+    cursor = None
+    for _ in range(5):
+        rows, cursor, total = driver.search_messages_page("primary", "deals@shop.example", "INBOX", cursor, 8)
+        assert total == 20
+        seen += [r.provider_message_id for r in rows]
+        if cursor is None:
+            break
+    expected = [f"INBOX:{i}" for i in range(30, 0, -1) if i % 3]
+    assert seen == expected  # every hit once, in order, over three pages
+    # A list page reads headers only; previews stream in afterwards.
+    client.commands.clear()
+    driver.search_messages_page("primary", "deals@shop.example", "INBOX", None, 8)
+    assert len([c for c in client.commands if c[0] == "FETCH"]) == 1
+
+
 def test_listing_the_inbox_is_bulk_not_one_round_trip_per_message() -> None:
     client = BulkFakeImap(_inbox(120))
     rows = _driver(client).list_messages("primary", "INBOX", page_size=50)
