@@ -33,5 +33,9 @@ _AUTH_EXEMPT_PREFIXES = (
     # requires the session (enforced mode) and answers a missing/expired/other-user session
     # with an HTML page instead of JSON 401 (api/routes/mcp_oauth.py).
     "/api/mcp/oauth/callback",
+    # --- platform --- hosted cells: the platform surface carries its own operator credential
+    # (api/routes/platform.py), and attestation evidence is public by design.
+    "/api/platform/",
+    "/api/attestation",
 )
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})

@@ -36,6 +36,28 @@ ALLOW_USER_TOOLS_SETTING_KEY = "allow_user_tools"
 # --- Standing roles (values of User.roles) ---
 ROLE_ORG_ADMIN = "org_admin"
 
+# --- Platform operator (hosted cells; docs/hosted-zero-operator-access.md §5.3, §10) ---
+# The maintainer running hosted cells. Deliberately *not* a tenant role: it is never stored in
+# ``User.roles``, never resolves to a tenant, and is confined to the platform surface below
+# (health, billing counters, cell metadata). It holds no config scope and no permission, and its
+# presence in a role list voids every other role, so it can't be combined into a superuser.
+ROLE_PLATFORM_OPERATOR = "platform_operator"
+
+# Paths a platform-operator credential may reach. Everything else (every tenant-data route)
+# answers 403 to a request that presents one, whatever else it carries.
+PLATFORM_OPERATOR_PATHS = ("/api/platform/", "/api/attestation", "/health", "/ready")
+
+
+def is_platform_operator_path(path: str) -> bool:
+    """Whether ``path`` is on the platform surface a platform operator may use."""
+    for allowed in PLATFORM_OPERATOR_PATHS:
+        if allowed.endswith("/"):
+            if path.startswith(allowed):
+                return True
+        elif path == allowed:
+            return True
+    return False
+
 
 def mailbox_admin_role(mailbox_id: str) -> str:
     """Role a user holds to administer a particular shared mailbox."""
@@ -62,6 +84,8 @@ def required_permission_for_scope(scope: RuleScope) -> str | None:
 
 def can_write_scope(roles: list[str], scope: RuleScope, *, actor_user_id: str | None) -> bool:
     """Whether an actor with ``roles`` (and identity ``actor_user_id``) may write ``scope``."""
+    if ROLE_PLATFORM_OPERATOR in roles:
+        return False  # never a tenant actor, whatever else the list claims
     if ROLE_ORG_ADMIN in roles:
         return True  # config superuser
     if scope.kind == RuleScopeKind.USER:
@@ -81,6 +105,8 @@ def permission_granted(roles: list[str], required: str | None) -> bool:
     permission (including admin-mode entry). Keeping this in one place is what stops the
     role vocabulary from drifting (e.g. an owner who can enter admin mode but mysteriously
     cannot write GLOBAL scope, or vice versa)."""
+    if ROLE_PLATFORM_OPERATOR in roles:
+        return False  # holds no tenant permission, not even the "no permission needed" kind
     if required is None:
         return True
     if ROLE_ORG_ADMIN in roles:

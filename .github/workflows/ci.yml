@@ -17,7 +17,9 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - run: pip install -e ".[dev]"
+      # `cell` brings SQLCipher, so the whole-store encryption proof runs instead of skipping
+      # (tests/test_store_encryption.py; docs/hosted-zero-operator-access.md §10.2).
+      - run: pip install -e ".[dev,cell]"
       - run: pytest -q
         env:
           PYTHONPATH: src
