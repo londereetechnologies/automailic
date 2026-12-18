@@ -182,7 +182,7 @@ def test_start_request_validation_and_errors(app_env, tmp_path) -> None:
         assert client.post("/api/mcp/servers/notes/oauth/start").status_code == 200  # no body
         assert client.post("/api/mcp/servers/notes/oauth/start", json={}).status_code == 200
         ok = client.post("/api/mcp/servers/notes/oauth/start", json={"conversation_id": conversation_id})
-        assert ok.status_code == 200 and set(ok.json()) == {"authorization_url", "expires_at"}
+        assert ok.status_code == 200 and set(ok.json()) == {"authorization_url", "expires_at", "attempt_id"}
         assert ok.json()["authorization_url"].startswith("https://")
         extra = client.post("/api/mcp/servers/notes/oauth/start", json={"conversation_id": conversation_id, "x": 1})
         assert extra.status_code == 422
@@ -362,3 +362,22 @@ def test_start_refuses_a_conversation_the_session_cannot_see(tmp_path) -> None:
             "/api/mcp/servers/notes/oauth/start", json={"conversation_id": other.conversation_id}, headers={"X-CSRF-Token": csrf}
         )
     assert response.status_code == 403
+
+
+def test_callback_page_for_a_sign_in_opened_in_the_system_browser() -> None:
+    """The desktop app learns the result itself: send the user back to it, and never load
+    the app in a browser that may not even be signed in to it."""
+    for status in ("connected", "failed"):
+        response = render_callback_page(
+            CallbackOutcome(status=status, server_id="notes", server_name="Notes", app_origin=None, opened_outside=True)
+        )
+        body = response.body.decode()
+        assert "Return to the Automailic app" in body
+        assert "location.replace" not in body and "postMessage" not in body
+        assert "window.close()" in body
+    # A session problem still says so (the user has to sign in to Automailic first).
+    response = render_callback_page(
+        CallbackOutcome(status="failed", error="session_expired", server_id="notes", session_problem=True, opened_outside=True)
+    )
+    assert "Return to the Automailic app" not in response.body.decode()
+    assert "Your session expired" in response.body.decode()
