@@ -344,7 +344,7 @@ interfaces and is tested with fakes.
 
 - **Which cloud first?** The code is neutral. `azure-skr` exists, and GCP and AWS backends are
   each one more `KeyReleaseClient`.
-- **SQLCipher.** Taking `sqlcipher3-wheels` as an optional dependency needs sign-off, and so does
-  where the tests that need it run. They're skipped locally because it isn't installed; CI should
-  install the `cell` extra so the "no plaintext on disk" proof runs.
+- **SQLCipher: approved (2026-12-18)** as the optional `cell` extra. CI installs `.[dev,cell]`,
+  so the "no plaintext on disk" tests run there; locally they skip unless the extra is installed.
+  A guard test fails if any module opens SQLite without `connect_sqlite`.
 - **Support access.** Is the §10.3 grant design right, and should it be built before phase 4?

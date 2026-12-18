@@ -255,3 +255,14 @@ def test_store_key_comes_from_env_master_key(monkeypatch, tmp_path):
     conn.close()
     assert BODY.encode() not in (tmp_path / "data.db").read_bytes()
     assert not (tmp_path / "data.db.key").exists()  # the file tier was not used
+
+
+def test_every_store_opens_through_connect_sqlite():
+    """A direct sqlite3.connect would open a file the cell's encryption never sees."""
+    src = Path(__file__).resolve().parents[1] / "src" / "automailic"
+    offenders = [
+        str(path.relative_to(src))
+        for path in src.rglob("*.py")
+        if path.name != "connect.py" and "sqlite3.connect(" in path.read_text(encoding="utf-8")
+    ]
+    assert offenders == [], f"open SQLite through persistence.connect.connect_sqlite: {offenders}"
