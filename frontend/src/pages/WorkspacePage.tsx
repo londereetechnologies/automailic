@@ -56,6 +56,7 @@ import { ProgramEditor } from "@/features/automation/ProgramEditor";
 import { AttentionBell } from "@/features/attention/AttentionBell";
 import { MyWatchesList } from "@/features/attention/MyWatchesList";
 import { DeviceNotifyToggle } from "@/features/attention/DeviceNotifyToggle";
+import { InstallAppCard } from "@/features/attention/InstallAppCard";
 import { useAlertStream } from "@/features/attention/useAlertStream";
 import { transitionAlert } from "@/features/attention/api";
 import type { Alert } from "@/features/attention/types";
@@ -2212,6 +2213,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
           // stream, banded (Needs you / Watching / FYI), draining to a confident "all clear".
           <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3 md:p-4">
             <div className="mb-4 flex flex-col gap-3">
+              <InstallAppCard />
               <DeviceNotifyToggle tenantId={tenantId} />
               <MyWatchesList tenantId={tenantId} />
             </div>

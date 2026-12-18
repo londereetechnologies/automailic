@@ -400,12 +400,20 @@ One image serves every cell. One pipeline:
 
 | Client | Ships as | Updates |
 |---|---|---|
-| Web + phone (PWA) | Served by the cell | With the cell; nothing to install |
+| Web + phone (PWA) | Served by the cell. The Attention view offers "Install" (Chrome and Edge on Android and desktop) or explains Add to Home Screen (iPhone and iPad Safari, where push needs it). The installed app shows the needs-you count on its icon. | With the cell; nothing to install |
 | Desktop | Tauri app, signed and notarized (Apple Developer ID; Windows code signing) | Tauri updater from the control plane's signed feed, one per OS and architecture. It's a shell around the cell's UI, so most changes arrive with the server. |
 | CLI / Claude Code | `pipx install automailic` for `automailic login` and `mcp-serve`; the Claude Code plugin from our marketplace, with the cell URL as a plugin option. A slim client-only package is worth splitting out: `bridge/client.py` needs only httpx, so it can wrap the client, the `remote` commands and `mcp-serve` (unassigned). | pipx / plugin marketplace |
 | Outlook add-in | Manifest pointing at the cell URL; admin-deployed (`docs/outlook-add-in-deployment.md`) | With the cell |
 | Gmail extension | Chrome Web Store (G9 still open) | Store |
 | Native phone apps | Capacitor wrapper, only if the PWA falls short (iOS push reliability, store presence) | App stores |
+
+**Android app (Trusted Web Activity) for our own cell.** A thin Android app that opens the cell's
+`/ui` full-screen in Chrome; Web Push and device sessions work in it unchanged. Android drops the
+address bar only if the cell vouches for the app at `/.well-known/assetlinks.json`, which the cell
+serves from `AUTOMAILIC_ANDROID_APP_PACKAGE` and `AUTOMAILIC_ANDROID_CERT_SHA256` (comma-separated
+SHA-256 fingerprints: the upload key's and, with Play App Signing, Google's). The app's list of
+trusted origins is fixed when it's built, so one TWA build fits one cell, or a fixed set; store
+apps for many customer cells are the Capacitor row above.
 
 ### 4.8 Data safety
 

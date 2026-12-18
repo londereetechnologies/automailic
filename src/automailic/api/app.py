@@ -132,7 +132,7 @@ from automailic.tool_framework import (
     ToolValidationError,
 )
 import automailic.audit as _audit  # T14.C1 — audit registration + export endpoint
-from automailic.web import build_frame_urls, mount_ui_assets, ui_router
+from automailic.web import build_frame_urls, mount_ui_assets, ui_router, well_known_router
 from types import SimpleNamespace
 from automailic.api.routes import register_system
 from automailic.api.routes import register_auth
@@ -472,6 +472,7 @@ def create_app(
     app.state.alert_store = alert_store
     mount_ui_assets(app)
     app.include_router(ui_router)
+    app.include_router(well_known_router)
 
     # CORS is path-scoped: the operator's explicit origins apply everywhere, while the
     # well-known plugin embedding origins (Outlook, Gmail, local plugin dev servers) only

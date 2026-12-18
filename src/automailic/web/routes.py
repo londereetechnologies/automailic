@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from urllib.parse import urlencode
 
@@ -19,6 +20,17 @@ APP_STATIC_ROOT = STATIC_ROOT / "app"
 #: Pages the installed app covers. ``/ui`` (no slash) is the workspace's own URL.
 APP_SCOPE = "/ui"
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+#: Routes served at the site root rather than under ``/ui``.
+well_known_router = APIRouter(tags=["ui"])
+
+#: The Android app that may open this server's pages full-screen (a Trusted Web Activity):
+#: its package name, and the SHA-256 fingerprints of its signing certificates, comma
+#: separated (the upload key's and Play App Signing's, when both are used).
+ANDROID_PACKAGE_ENV = "AUTOMAILIC_ANDROID_APP_PACKAGE"
+ANDROID_FINGERPRINTS_ENV = "AUTOMAILIC_ANDROID_CERT_SHA256"
+_ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
+_SHA256_FINGERPRINT_RE = re.compile(r"^([0-9A-F]{2}:){31}[0-9A-F]{2}$")
 
 
 @router.get("")
@@ -101,3 +113,32 @@ def service_worker():
         media_type="text/javascript",
         headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": APP_SCOPE},
     )
+
+
+@well_known_router.get("/.well-known/assetlinks.json")
+def android_asset_links():
+    """Digital Asset Links: lets our Android app show this server's pages full-screen.
+
+    Android checks this file before a Trusted Web Activity drops the browser's address bar.
+    It is public by design (it names an app and its signing certificates, nothing about this
+    server). With no app configured, or a malformed setting, there is nothing to vouch for.
+    """
+    package = os.environ.get(ANDROID_PACKAGE_ENV, "").strip()
+    fingerprints = [
+        part.strip().upper() for part in os.environ.get(ANDROID_FINGERPRINTS_ENV, "").split(",") if part.strip()
+    ]
+    if (
+        not _ANDROID_PACKAGE_RE.match(package)
+        or not fingerprints
+        or not all(_SHA256_FINGERPRINT_RE.match(f) for f in fingerprints)
+    ):
+        return JSONResponse({"detail": "no Android app is configured"}, status_code=404)
+    statement = {
+        "relation": ["delegate_permission/common.handle_all_urls"],
+        "target": {
+            "namespace": "android_app",
+            "package_name": package,
+            "sha256_cert_fingerprints": fingerprints,
+        },
+    }
+    return JSONResponse([statement], headers={"Cache-Control": "public, max-age=3600"})

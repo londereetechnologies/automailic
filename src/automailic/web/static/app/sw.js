@@ -90,6 +90,10 @@ async function showPushed(data) {
     const showing = await self.registration.getNotifications({ tag: data.tag });
     if (showing.some((n) => n.title === data.title && n.body === (data.body || ""))) return;
   }
+  // Mark the app icon while it's closed; the open app sets the exact count (AttentionBell).
+  if (self.navigator && typeof self.navigator.setAppBadge === "function") {
+    self.navigator.setAppBadge().catch(() => {});
+  }
   return showAlert(data);
 }
 

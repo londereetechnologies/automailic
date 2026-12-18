@@ -91,3 +91,62 @@ def test_workspace_page_links_the_manifest_and_registers_optionally(tmp_path) ->
     # Optional by design: skipped in iframes (mail add-ins) and where unsupported.
     assert "window.self !== window.top" in register
     assert '"serviceWorker" in navigator' in register
+
+
+# --- Android app links (Trusted Web Activity) --------------------------------------------
+
+_FINGERPRINT = ":".join(["AB"] * 32)
+
+
+def test_asset_links_vouch_for_the_configured_android_app(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("AUTOMAILIC_ANDROID_APP_PACKAGE", "com.automailic.app")
+    # Two certificates (upload key and Play App Signing), lower case and padded: normalised.
+    monkeypatch.setenv("AUTOMAILIC_ANDROID_CERT_SHA256", f" {_FINGERPRINT.lower()} , {':'.join(['01'] * 32)}")
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    # Public even where every API call needs a session: Android fetches it signed out.
+    with TestClient(create_app(runtime, ApiSettings(docs_enabled=False, require_session=True))) as client:
+        response = client.get("/.well-known/assetlinks.json")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == [
+        {
+            "relation": ["delegate_permission/common.handle_all_urls"],
+            "target": {
+                "namespace": "android_app",
+                "package_name": "com.automailic.app",
+                "sha256_cert_fingerprints": [_FINGERPRINT, ":".join(["01"] * 32)],
+            },
+        }
+    ]
+
+
+def test_asset_links_are_absent_until_an_app_is_configured(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("AUTOMAILIC_ANDROID_APP_PACKAGE", raising=False)
+    monkeypatch.delenv("AUTOMAILIC_ANDROID_CERT_SHA256", raising=False)
+    with _client(tmp_path) as client:
+        assert client.get("/.well-known/assetlinks.json").status_code == 404
+
+
+def test_asset_links_refuse_malformed_settings(tmp_path, monkeypatch) -> None:
+    with _client(tmp_path) as client:
+        for package, fingerprints in (
+            ("com.automailic.app", "not-a-fingerprint"),
+            ("com.automailic.app", _FINGERPRINT + ",AB:CD"),
+            ("automailic", _FINGERPRINT),
+            ('com.x"y', _FINGERPRINT),
+        ):
+            monkeypatch.setenv("AUTOMAILIC_ANDROID_APP_PACKAGE", package)
+            monkeypatch.setenv("AUTOMAILIC_ANDROID_CERT_SHA256", fingerprints)
+            assert client.get("/.well-known/assetlinks.json").status_code == 404, (package, fingerprints)
+
+
+def test_install_offer_is_caught_before_the_app_bundle_runs() -> None:
+    register = (APP_STATIC_ROOT / "register-sw.js").read_text()
+    assert "beforeinstallprompt" in register
+    assert "__automailicInstallPrompt" in register
+
+
+def test_a_push_marks_the_app_icon() -> None:
+    worker = (APP_STATIC_ROOT / "sw.js").read_text()
+    assert "setAppBadge" in worker

@@ -4,6 +4,12 @@
 (function () {
   try {
     if (window.self !== window.top) return;
+    // The browser's install offer can fire before the app's bundle runs: keep it for the app's
+    // "Install app" card (frontend/src/lib/install.ts picks it up).
+    window.addEventListener("beforeinstallprompt", function (event) {
+      event.preventDefault();
+      window.__automailicInstallPrompt = event;
+    });
     if (!window.isSecureContext || !("serviceWorker" in navigator)) return;
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/ui/sw.js", { scope: "/ui" }).catch(function () {});
