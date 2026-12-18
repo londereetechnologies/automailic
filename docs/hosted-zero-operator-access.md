@@ -220,6 +220,8 @@ interfaces and is tested with fakes.
   - the sidecar can't be reached;
   - config is missing;
   - `AUTOMAILIC_MASTER_KEY` is also set (an attested root must not be shadowed).
+  - `AUTOMAILIC_KEY_PROVIDER` names no known provider (a typo such as `azure_skr` would
+    otherwise fall through to a key file beside the database). Surrounding whitespace is ignored.
   Nothing falls back to the env, keychain, file or memory tiers.
 - **One release per process.** The provider is cached process-wide, so the vault and the store
   layer share a single release. The root lives only in memory. `rotate()` is refused in-process:

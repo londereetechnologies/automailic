@@ -342,7 +342,9 @@ def resolve_attestation_source(environ: dict[str, str] | None = None) -> Attesta
     env = os.environ if environ is None else environ
     if env.get(ATTESTATION_ENV) == "mock":
         return MockAttestationSource()
-    selected = env.get("AUTOMAILIC_KEY_PROVIDER")
+    # Stripped exactly as keyprovider.resolve_key_provider does, so the vault and this endpoint
+    # always agree on which backend is selected.
+    selected = (env.get("AUTOMAILIC_KEY_PROVIDER") or "").strip()
     if selected == AZURE_SKR_BACKEND:
         return AzureSkrSidecar(AzureSkrConfig.from_env(dict(env)))
     if selected in _BACKENDS:
