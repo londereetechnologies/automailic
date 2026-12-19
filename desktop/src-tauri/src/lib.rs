@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, State, Url, WindowEvent};
@@ -24,6 +24,9 @@ use tauri_plugin_opener::OpenerExt;
 
 /// How long a freshly started server gets to answer before the shell reports a failure.
 const START_TIMEOUT: Duration = Duration::from_secs(90);
+/// The same, right after local mode installed it: the OS checks every new native library the
+/// first time it loads (macOS XProtect, Windows Defender), which can make that start slow.
+const FIRST_START_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a quit waits for the server to stop after SIGTERM before killing it. uvicorn's
 /// graceful shutdown waits for open connections, and the UI's alert event stream never closes
 /// on its own, so without this bound quitting could hang.
@@ -142,18 +145,23 @@ fn find_on_path(name: &str, path: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// `AUTOMAILIC_BIN` wins; otherwise `automailic` on the login-shell PATH. A release build
-/// would bundle a frozen server as a Tauri sidecar instead (see desktop/README.md).
-/// The server to run: `AUTOMAILIC_BIN`, else the one bundled with the app (a release build;
-/// see desktop/sidecar), else `automailic` on the login shell's PATH (a developer's install).
+/// The server to run, without installing anything: `AUTOMAILIC_BIN`, else the frozen server
+/// bundled with the app (desktop/sidecar), else the one local mode installed (desktop/runtime),
+/// else `automailic` on the login shell's PATH (a developer's install).
 fn find_automailic(app: &AppHandle, path: &str) -> Option<PathBuf> {
+    explicit_or_bundled(app)
+        .or_else(|| local_runtime(app).and_then(|runtime| runtime.installed()))
+        .or_else(|| find_on_path("automailic", path))
+}
+
+fn explicit_or_bundled(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("AUTOMAILIC_BIN") {
         let explicit = expand_tilde(explicit.trim());
         if explicit.is_file() {
             return Some(explicit);
         }
     }
-    bundled_server(app).or_else(|| find_on_path("automailic", path))
+    bundled_server(app)
 }
 
 /// The frozen server shipped in the app's resources (`server/automailic/automailic[.exe]`).
@@ -161,6 +169,214 @@ fn bundled_server(app: &AppHandle) -> Option<PathBuf> {
     let name = if cfg!(windows) { "automailic.exe" } else { "automailic" };
     let bin = app.path().resource_dir().ok()?.join("server").join("automailic").join(name);
     bin.is_file().then_some(bin)
+}
+
+// ---------------------------------------------------------------------------------------
+// Local mode: install the server on first launch (desktop/runtime/build.py)
+// ---------------------------------------------------------------------------------------
+
+/// `runtime/manifest.json` in the app's resources, written by desktop/runtime/build.py.
+#[derive(Debug, Deserialize)]
+struct RuntimeManifest {
+    /// Changes whenever the wheel, the pinned dependencies or the Python version do.
+    id: String,
+    python: String,
+    wheel: String,
+    version: String,
+}
+
+/// The app ships uv, Automailic's wheel and its pinned, hashed dependencies; on first launch
+/// uv downloads a Python and installs them under the app's local data folder:
+///
+/// ```text
+/// runtime/python/        Pythons uv manages (none of them on PATH or in the registry)
+/// runtime/cache/         uv's cache, reused by the next update
+/// runtime/envs/<id>/     the server's environment; only the current id is kept
+/// runtime/install.log    the last install's output
+/// ```
+struct LocalRuntime {
+    resources: PathBuf,
+    root: PathBuf,
+    manifest: RuntimeManifest,
+}
+
+fn local_runtime(app: &AppHandle) -> Option<LocalRuntime> {
+    let resources = app.path().resource_dir().ok()?.join("runtime");
+    let manifest = serde_json::from_slice(&fs::read(resources.join("manifest.json")).ok()?).ok()?;
+    let root = app.path().app_local_data_dir().ok()?.join("runtime");
+    Some(LocalRuntime { resources, root, manifest })
+}
+
+impl LocalRuntime {
+    fn uv(&self) -> PathBuf {
+        self.resources.join(if cfg!(windows) { "uv.exe" } else { "uv" })
+    }
+
+    fn envs(&self) -> PathBuf {
+        self.root.join("envs")
+    }
+
+    fn env(&self) -> PathBuf {
+        self.envs().join(&self.manifest.id)
+    }
+
+    fn env_bin(&self, name: &str) -> PathBuf {
+        if cfg!(windows) {
+            self.env().join("Scripts").join(format!("{name}.exe"))
+        } else {
+            self.env().join("bin").join(name)
+        }
+    }
+
+    /// Written last, so an install that was interrupted is never mistaken for a finished one.
+    fn marker(&self) -> PathBuf {
+        self.env().join(".automailic-installed")
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.root.join("install.log")
+    }
+
+    fn installed(&self) -> Option<PathBuf> {
+        let server = self.env_bin("automailic");
+        (self.marker().is_file() && server.is_file()).then_some(server)
+    }
+
+    /// Whether an earlier version's environment is there (an update rather than a first run).
+    fn updating(&self) -> bool {
+        fs::read_dir(self.envs())
+            .map(|entries| entries.flatten().any(|entry| entry.file_name() != self.manifest.id.as_str()))
+            .unwrap_or(false)
+    }
+}
+
+/// Why an install stopped: a message and detail for the status page, or `None` when the app
+/// is quitting (it killed the installer).
+type InstallError = Option<(String, Option<String>)>;
+
+fn install_failed(message: impl Into<String>, detail: impl Into<Option<String>>) -> InstallError {
+    Some((message.into(), detail.into()))
+}
+
+/// Install the server for this version of the app, reporting each step on the status page.
+fn install_runtime(shell: &Shell, runtime: &LocalRuntime) -> Result<PathBuf, InstallError> {
+    let python = &runtime.manifest.python;
+    let env = runtime.env();
+    let headline = if runtime.updating() {
+        format!("Updating Automailic to {}", runtime.manifest.version)
+    } else {
+        "Getting Automailic ready for first use".to_string()
+    };
+    fs::create_dir_all(runtime.envs()).map_err(|e| install_failed("Couldn't create the app's data folder.", e.to_string()))?;
+    // Left over from an install that didn't finish (the app quit or crashed mid-way).
+    if env.exists() {
+        fs::remove_dir_all(&env).map_err(|e| install_failed("Couldn't clear an unfinished install.", e.to_string()))?;
+    }
+    let log_path = runtime.log_path();
+    let log = fs::File::create(&log_path).map_err(|e| install_failed("Couldn't write the install log.", e.to_string()))?;
+
+    let steps: [(String, Vec<std::ffi::OsString>); 4] = [
+        (
+            format!("Downloading Python {python}…"),
+            // --no-bin / --no-registry: this Python is the app's alone, not the user's.
+            os_args(&["python", "install", python, "--no-bin", "--no-registry"]),
+        ),
+        ("Creating the server's environment…".into(), [os_args(&["venv", "--python", python]), vec![env.clone().into()]].concat()),
+        (
+            "Downloading Automailic's libraries…".into(),
+            [
+                os_args(&["pip", "install", "--python"]),
+                vec![runtime.env_bin("python").into()],
+                // Every pin carries hashes (build.py), and uv refuses anything that differs.
+                // Compile bytecode now, while progress shows, not on the server's first start.
+                os_args(&["--require-hashes", "--compile-bytecode", "--requirement"]),
+                vec![runtime.resources.join("requirements.txt").into()],
+            ]
+            .concat(),
+        ),
+        (
+            format!("Installing Automailic {}…", runtime.manifest.version),
+            [
+                os_args(&["pip", "install", "--no-deps", "--compile-bytecode", "--python"]),
+                vec![runtime.env_bin("python").into(), runtime.resources.join(&runtime.manifest.wheel).into()],
+            ]
+            .concat(),
+        ),
+    ];
+
+    for (index, (label, args)) in steps.iter().enumerate() {
+        let message = format!("{headline} (step {} of {}). {label}", index + 1, steps.len());
+        shell.set("starting", &message, None);
+        let start = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let mut command = Command::new(runtime.uv());
+        command
+            .args(args)
+            .env("UV_PYTHON_INSTALL_DIR", runtime.root.join("python"))
+            .env("UV_CACHE_DIR", runtime.root.join("cache"))
+            // Never use (or change) a Python the user installed, nor their uv settings.
+            .env("UV_PYTHON_PREFERENCE", "only-managed")
+            .env("UV_NO_CONFIG", "1")
+            .env("UV_NO_PROGRESS", "1")
+            // Check downloads against the OS's certificates, as the user's browser does
+            // (a company proxy that inspects TLS is trusted there).
+            .env("UV_NATIVE_TLS", "1")
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("CONDA_PREFIX")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(|e| install_failed("Couldn't write the install log.", e.to_string()))?)
+            .stderr(log.try_clone().map_err(|e| install_failed("Couldn't write the install log.", e.to_string()))?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = command.spawn().map_err(|e| install_failed("Couldn't run the installer that ships with the app.", e.to_string()))?;
+        *shell.installer.lock().unwrap() = Some(child);
+        loop {
+            let finished = {
+                let mut guard = shell.installer.lock().unwrap();
+                match guard.as_mut().map(|child| child.try_wait()) {
+                    // quit() took the installer: the app is closing.
+                    None => return Err(None),
+                    Some(Ok(Some(status))) => {
+                        guard.take();
+                        Some(status)
+                    }
+                    Some(Err(err)) => {
+                        guard.take();
+                        return Err(install_failed("Lost track of the installer.", err.to_string()));
+                    }
+                    Some(Ok(None)) => None,
+                }
+            };
+            if let Some(status) = finished {
+                if !status.success() {
+                    return Err(install_failed(
+                        "Couldn't finish setting up Automailic. It needs an internet connection the first time.",
+                        last_log_line(&log_path, start),
+                    ));
+                }
+                break;
+            }
+            // uv's latest line (what it is downloading) as the detail.
+            shell.set("starting", &message, last_log_line(&log_path, start));
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    fs::write(runtime.marker(), &runtime.manifest.id).map_err(|e| install_failed("Couldn't finish the install.", e.to_string()))?;
+    // Earlier versions' environments. The cache stays, so the next update downloads less.
+    if let Ok(entries) = fs::read_dir(runtime.envs()) {
+        for entry in entries.flatten().filter(|entry| entry.path() != env) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    runtime.installed().ok_or_else(|| install_failed("The install finished but the server isn't there.", None))
+}
+
+fn os_args(args: &[&str]) -> Vec<std::ffi::OsString> {
+    args.iter().map(|arg| arg.into()).collect()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -220,6 +436,8 @@ struct Shell {
     path: String,
     status: Mutex<Status>,
     child: Mutex<Option<Child>>,
+    /// uv, while local mode installs the server (killed if the app quits mid-install).
+    installer: Mutex<Option<Child>>,
     /// The webview's own user agent, reported by the status page (see `report_user_agent`).
     default_user_agent: Mutex<Option<String>>,
 }
@@ -232,6 +450,11 @@ impl Shell {
         status.message = message.into();
         status.detail = detail;
         status.owns_server = owns_server;
+    }
+
+    /// The log "Open log" shows: the server's, or the installer's after a failed install.
+    fn set_log(&self, path: &PathBuf) {
+        self.status.lock().unwrap().log_path = path.display().to_string();
     }
 }
 
@@ -385,15 +608,45 @@ fn supervise(app: AppHandle) {
         Probe::Down => {}
     }
 
-    let Some(bin) = find_automailic(&app, &shell.path) else {
-        return shell.set(
-            "not_found",
-            "Couldn't find the automailic command.",
-            Some("Install it (pip install automailic) or set AUTOMAILIC_BIN to its full path, then retry.".into()),
-        );
+    shell.set_log(&shell.info.log_path());
+    let mut start_timeout = START_TIMEOUT;
+    let bin = match explicit_or_bundled(&app) {
+        Some(bin) => bin,
+        None => match local_runtime(&app) {
+            // Local mode: install the server on first launch (and after each update).
+            Some(runtime) => match runtime.installed() {
+                Some(bin) => bin,
+                None => match install_runtime(&shell, &runtime) {
+                    Ok(bin) => {
+                        start_timeout = FIRST_START_TIMEOUT;
+                        bin
+                    }
+                    Err(Some((message, detail))) => {
+                        shell.set_log(&runtime.log_path());
+                        return shell.set("failed", message, detail);
+                    }
+                    Err(None) => return,
+                },
+            },
+            None => match find_on_path("automailic", &shell.path) {
+                Some(bin) => bin,
+                None => {
+                    return shell.set(
+                        "not_found",
+                        "Couldn't find the automailic command.",
+                        Some("Install it (pip install automailic) or set AUTOMAILIC_BIN to its full path, then retry.".into()),
+                    )
+                }
+            },
+        },
     };
 
-    shell.set("starting", "Starting the Automailic server…", Some(bin.display().to_string()));
+    let starting = if start_timeout == FIRST_START_TIMEOUT {
+        "Starting Automailic for the first time. This can take a minute…"
+    } else {
+        "Starting the Automailic server…"
+    };
+    shell.set("starting", starting, Some(bin.display().to_string()));
     // Where this run's output starts in the (appended) log, to show why it stopped if it does.
     let log_start = fs::metadata(shell.info.log_path()).map(|m| m.len()).unwrap_or(0);
     match spawn_server(&shell, &bin) {
@@ -401,7 +654,7 @@ fn supervise(app: AppHandle) {
         Err(err) => return shell.set("failed", "Couldn't start the server.", Some(err.to_string())),
     }
 
-    let deadline = Instant::now() + START_TIMEOUT;
+    let deadline = Instant::now() + start_timeout;
     while Instant::now() < deadline {
         // Stop waiting as soon as the child exits: the log says why.
         let exited = {
@@ -436,7 +689,7 @@ fn supervise(app: AppHandle) {
             Probe::Down => thread::sleep(Duration::from_millis(500)),
         }
     }
-    shell.set("failed", "The server didn't answer within 90 seconds.", None);
+    shell.set("failed", format!("The server didn't answer within {} seconds.", start_timeout.as_secs()), None);
 }
 
 fn owns_server(app: &AppHandle) -> bool {
@@ -456,6 +709,11 @@ fn quit(app: &AppHandle) {
 /// Stop the server this app started. A server the app merely attached to is left running.
 fn stop_owned_server(app: &AppHandle) {
     let shell = app.state::<Shell>();
+    // An unfinished install is cleared and redone on the next launch.
+    if let Some(mut installer) = shell.installer.lock().unwrap().take() {
+        let _ = installer.kill();
+        let _ = installer.wait();
+    }
     let Some(mut child) = shell.child.lock().unwrap().take() else { return };
     // Drop the UI's open event streams first so the server can finish its graceful shutdown.
     if let Some(window) = app.get_webview_window("main") {
@@ -530,8 +788,8 @@ fn trust_certificate(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn open_log(app: AppHandle) -> Result<(), String> {
-    let path = app.state::<Shell>().info.log_path();
-    app.opener().open_path(path.display().to_string(), None::<&str>).map_err(|e| e.to_string())
+    let path = app.state::<Shell>().status.lock().unwrap().log_path.clone();
+    app.opener().open_path(path, None::<&str>).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -553,6 +811,7 @@ pub fn run() {
         info,
         path,
         child: Mutex::new(None),
+        installer: Mutex::new(None),
         default_user_agent: Mutex::new(None),
     };
 

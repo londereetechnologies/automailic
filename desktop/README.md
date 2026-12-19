@@ -67,11 +67,36 @@ Build an app bundle (unsigned) that uses your installed `automailic`:
 npm run build -- --debug --bundles app
 ```
 
-### With the server bundled (what users would get)
+### Local mode: install the server on first launch (what users would get)
 
-A release ships the server inside the app, frozen with PyInstaller, so users don't install
-Python. The shell runs `AUTOMAILIC_BIN` if set, else the bundled server, else `automailic` on
-`PATH`. Freeze it with a Python 3.13 environment holding PyInstaller and a regular (not
+The app ships uv, Automailic's own wheel and a pinned list of its dependencies, not Python
+itself. On first launch the shell has uv download Python 3.13 and install everything into the
+app's data folder (`~/Library/Application Support/com.londereetechnologies.automailic/runtime/`,
+`%LOCALAPPDATA%\com.londereetechnologies.automailic\runtime\`), showing each step on the
+status page, then starts the server from there. Nothing touches the user's own Python, `PATH`
+or uv settings. Prepare the files (on each platform you build for, with uv installed), then
+build the app with them:
+
+```bash
+npm run build:runtime
+npm run build:local -- --debug --bundles app
+```
+
+`runtime/build.py` writes `src-tauri/runtime/` (gitignored): the `uv` binary, the wheel (built
+from the repo, so the prebuilt UI must be current), `requirements.txt` resolved once for every
+platform with hashes (the install refuses anything that doesn't match), and `manifest.json`,
+whose `id` changes whenever any of those does. An app update with a new `id` installs a fresh
+environment (mostly from uv's cache) and deletes the old one. An install interrupted by a quit
+or crash is cleared and redone on the next launch, and a failed one (offline, say) shows uv's
+last line with Try again and Open log.
+
+The shell runs the first of: `AUTOMAILIC_BIN`, a frozen server bundled with the app (below),
+the local-mode install, `automailic` on the login shell's `PATH`.
+
+### Or: the server frozen into the app
+
+The alternative ships the server inside the app, frozen with PyInstaller: no download on first
+launch, but a bigger app, every library to sign, and freezing problems to chase. Freeze it with a Python 3.13 environment holding PyInstaller and a regular (not
 editable) install of the repo:
 
 ```bash
@@ -104,6 +129,7 @@ Icons come from `src-tauri/icons/source.png` (a placeholder); regenerate them wi
 | Shell killed with SIGKILL / crash | Server is orphaned unless it has londereetechnologies/automailic#16, which stops it within about 2 s via `AUTOMAILIC_PARENT_PID` |
 | User agent | The UI request carried `Mozilla/5.0 (Macintosh; …) AppleWebKit/605.1.15 (KHTML, like Gecko) AutomailicDesktop/0.1.0` |
 | Bundled server (`npm run build:bundled`) | With no `AUTOMAILIC_BIN`, the app started the frozen server from its own resources; it answered 3.9 s after launch, the window loaded the UI, and it shut down 0.6 s after Quit. The frozen server alone, with no Python on `PATH`, answered in 2.2 s. Size: 215 MB frozen (106 MB compressed); the debug app 283 MB |
+| Local mode (`npm run build:local`) | Clean first launch: uv installed Python and the server in 33 s, which answered 13 s later and the window loaded the UI. Next launch: 3 s. Simulated update (new `id`): 18 s from uv's cache, old environment removed. Quit during the install: uv stopped, and the next launch cleared the partial install and finished. Offline (`UV_OFFLINE=1`): failed with uv's reason and the app stayed up. Sizes: app 69 MB (debug; uv is 28 MB of it), install about 70 MB Python + 500 MB environment + 440 MB cache as `du` counts them (APFS clones share much of the environment with the cache). Not seen: the status page during the install (checked through its logs) |
 | Pages outside the server | A `window.open` and a navigation to another address both opened in the system browser; the window stayed on its page |
 | Windows | Type-checks (`cargo check --target x86_64-pc-windows-msvc`); not built or run |
 
@@ -112,12 +138,13 @@ Not verified: running on Windows, the tray menu clicked by hand, the untrusted-c
 
 ## Not done yet (what a release needs)
 
-1. **Bundle the server, for real.** Freezing works (see "With the server bundled"). Still to
-   do: build it on Windows and in CI; trim it (pydantic-ai pulls in every model provider's SDK,
-   and `psycopg[binary]` isn't needed locally); sign every library in the folder for
-   notarization; and decide whether a frozen build is the right long-term shape. An embedded
-   Python runtime with installed wheels avoids freezing problems like the logfire one, and
-   Nuitka (compiled to C) starts faster and is harder to read back, at a much slower build.
+1. **Ship local mode.** Build `runtime/` on Windows and in CI (uv for each target); try it on
+   Windows, where Defender scans each new library on first load (the shell allows the first
+   start 5 minutes); keep one app instance at a time (Tauri's single-instance plugin), since two
+   installing at once would collide; trim the dependencies (pydantic-ai pulls in every model
+   provider's SDK, and `psycopg[binary]` isn't needed locally); offer an offline installer built
+   on the frozen server; and consider a lock file in the repo so releases pin what CI tested
+   (today build.py resolves the newest versions pyproject.toml allows).
 2. **Server-side lifecycle**: londereetechnologies/automailic#16 adds a workspace lock (the CLI
    and the app can't both serve one workspace), a clear error when the port is taken, and
    `AUTOMAILIC_PARENT_PID`, which the shell sets so a crashed app doesn't orphan its server.
