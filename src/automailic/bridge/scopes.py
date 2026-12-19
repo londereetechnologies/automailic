@@ -198,6 +198,8 @@ _APP_ROUTE_RULES: tuple[_RouteRule, ...] = (
     _rule("POST", rf"^/api/conversations/{_C_LEGACY}/deny$", (SCOPE_APPROVALS_DECIDE,), "plain"),
     # The bridge's own app-facing surface.
     _rule("GET", r"^/api/bridge/whoami$", (), "none"),
+    # Signing out: an app token may revoke its own registration (and so itself), nothing else.
+    _rule("POST", r"^/api/bridge/whoami/revoke$", (), "none"),
     _rule("GET", r"^/api/bridge/events$", (SCOPE_TASKS_WORK, SCOPE_APPROVALS_READ), "any"),
     _rule("GET", r"^/api/bridge/approvals$", (SCOPE_APPROVALS_READ,), "plain"),
     _rule("GET", r"^/api/bridge/tasks$", (SCOPE_TASKS_WORK,), "any"),

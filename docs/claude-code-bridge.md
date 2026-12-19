@@ -436,3 +436,69 @@ phases: `docs/claude-admin-console.md`.
   or a worker automailic starts), each input file as a chip, the instructions and the expected files.
   It also says "Asking because files are leaving automailic…" when the files are why it asks. An
   unreadable input fails before anyone is asked.
+
+## 14. Remote servers: device sign-in and profiles (added 2026-12-11)
+
+`automailic apps register` only works on the machine that runs the server. To use automailic from
+somewhere else, for example Claude Code on a laptop working against a hosted or Docker server, a
+client signs in by **device code** (in the style of RFC 8628) and saves the token to a named
+**profile**.
+
+```bash
+automailic remote login https://mail.example.com     # or: automailic login https://…
+# To connect, a signed-in person opens https://mail.example.com/device
+# and types this code: QXPQ-XCZC
+automailic remote status                              # reachable? token still good?
+automailic bridge whoami                              # every bridge/triage/mcp-serve command now uses it
+automailic remote use local                           # back to this machine's server
+automailic remote logout                              # revokes the app on the server, deletes the profile
+```
+
+**Flow.**
+1. The client calls `POST /api/auth/device/start` with `{client_name, client_kind, scopes?}`. No
+   session is needed. The client gets a secret `device_code` and a short `user_code`.
+2. A person signed in to automailic opens `/device`, **types** the code, checks the client's name
+   and kind, and ticks the scopes it gets. The code is never a clickable link, so nobody can be
+   tricked into approving someone else's device.
+3. The client polls `POST /api/auth/device/token`. Once the request is approved, that call
+   registers an app for the approver, mints its token and returns it. That is the only time the
+   token exists in plaintext. Until then, pending requests hold nothing secret. The poll answers
+   `authorization_pending`, `slow_down`, `access_denied` or `expired_token` as RFC 8628 describes.
+
+**Security properties.**
+- **Per user, per tenant.** The token is an ordinary app token for whoever approved it: their
+  tenant, their user and mailboxes, and at most the scopes they ticked. There is no operator-wide
+  token, and the client never sends `X-Tenant-Id` or role headers.
+- **Never shown.** The CLI saves the token to `$AUTOMAILIC_HOME/remotes/<name>.json` (`0600`, in a
+  `0700` directory) and never prints it, so it can't land in an agent's transcript.
+- **Profiles are used whole.** A profile's URL, token and CA file always go together: a token is
+  never sent to a server that didn't issue it.
+- **Profile precedence.** An explicit `--url`/`--token` beats `AUTOMAILIC_PROFILE`, which beats the
+  environment and plugin URL/token. The environment and plugin URL/token in turn beat the *current*
+  profile.
+- **HTTPS only.** Plain `http://` is refused for anything but loopback. `--ca-file` trusts a server
+  with its own certificate (such as the Docker default).
+- **No spawned workers.** Device-sign-in apps are minted with spawn mode off: the server never
+  launches a worker for a remote client.
+- **Against code phishing** (an attacker starts a sign-in and sends someone the code): the
+  approval page shows the client's name, kind, IP and how long ago it asked, and warns to deny
+  codes received from someone else. Approval needs the code *typed* plus an explicit click; there
+  is no prefilled link. Requests expire after 10 minutes.
+- **Forgery-resistant approval.** The approval forms carry a double-submit token in a
+  `SameSite=Strict` cookie scoped to `/device` (`Secure` by the session cookie's rule), so a post with no `Origin` header is still refused. They also refuse cross-site `Origin` / `Sec-Fetch-Site`.
+  They use `Referrer-Policy: same-origin`: under `no-referrer`, browsers post `Origin: null`, which
+  the host guard refuses.
+- **Rate limits.** In server mode the token poll has its own per-IP bucket (60/min), and the store
+  answers `slow_down` when a device code is polled faster than its interval. `/device` counts
+  against the auth bucket.
+  Behind a proxy, every per-IP limit (this one included) needs `AUTOMAILIC_FORWARDED_ALLOW_IPS`
+  set to the proxy's real source range. Otherwise every client shares the proxy's IP and one
+  busy client uses up the limit for everyone.
+- **Sign-out.** `POST /api/bridge/whoami/revoke` lets an app token revoke its own registration.
+  `automailic remote logout` calls it. Task tokens can't.
+- **Kept per server.** Pending requests live in the config store under a reserved pseudo-tenant
+  (`__device_auth__`), keyed by hashes, and expire after 10 minutes.
+- **Client-agnostic.** `client_kind` is a display label (`cli`, `claude_code`, `mobile`…) saved on
+  the app registration as `client_kind`. A phone or desktop client can reuse the same flow.
+
+Clients identify themselves with `X-Automailic-Client: cli/<version>`.

@@ -13,6 +13,16 @@ Connection settings resolve in this order (first non-empty wins):
 * TLS:   ``AUTOMAILIC_CA_FILE`` → client config ``ca_file`` → the local server's self-signed
   certificate (for a loopback https URL) → system trust. ``AUTOMAILIC_INSECURE_TLS=1`` disables
   verification (not recommended).
+
+**Remote profiles** (``automailic remote login``) name a server and the token a person approved
+for it, saved together in ``$AUTOMAILIC_HOME/remotes/<name>.json`` (``0600``). A profile is always
+used whole (its URL, token and CA file together), so a token is never sent to a server it wasn't
+issued by. Which one applies:
+
+* ``profile=`` / ``AUTOMAILIC_PROFILE`` names one explicitly: it wins over the URL/token sources
+  above (an explicit ``url``/``token`` argument still wins over it);
+* otherwise the *current* profile (``automailic remote use``) applies only when no URL or token was
+  given by argument or environment, ahead of the client config file and the saved local server.
 """
 
 from __future__ import annotations
@@ -20,6 +30,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import ssl
 import stat
 from dataclasses import dataclass, field
@@ -33,6 +44,11 @@ from automailic._legacy import LEGACY_NAME, prefer_existing
 
 DEFAULT_URL = "http://127.0.0.1:3000"
 CLIENT_CONFIG_FILENAME = "claude-code-bridge.json"
+PROFILES_DIRNAME = "remotes"
+_CURRENT_PROFILE_FILE = "current"
+#: ``automailic remote use local`` (or no current profile) means "this machine's own server".
+LOCAL_PROFILE = "local"
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 
@@ -137,6 +153,144 @@ def resolve_server_endpoint(explicit_url: str | None = None) -> ServerEndpoint:
     return ServerEndpoint(url=url, ca_file=str(ca_file) if ca_file else None, verify=verify)
 
 
+# ---------------------------------------------------------------------------------------------
+# Remote profiles
+# ---------------------------------------------------------------------------------------------
+
+
+class ProfileError(ValueError):
+    """A profile name is invalid or the profile doesn't exist."""
+
+
+def profiles_dir() -> Path:
+    return automailic_home() / PROFILES_DIRNAME
+
+
+def profile_name_for_url(url: str) -> str:
+    """A default profile name from a server URL: ``https://Mail.Example.com:8443`` → ``mail.example.com``."""
+    host = (urlparse(url).hostname or "remote").lower()
+    name = re.sub(r"[^a-z0-9._-]+", "-", host).strip("-.") or "remote"
+    return name[:64] if name != LOCAL_PROFILE else "local-server"
+
+
+def validate_profile_name(name: str) -> str:
+    clean = str(name or "").strip().lower()
+    if not _PROFILE_NAME_RE.match(clean) or clean in {LOCAL_PROFILE, _CURRENT_PROFILE_FILE}:
+        raise ProfileError(
+            f"invalid profile name {name!r}: use lowercase letters, digits, '.', '_' or '-' "
+            f"(not {LOCAL_PROFILE!r} or {_CURRENT_PROFILE_FILE!r})"
+        )
+    return clean
+
+
+def profile_path(name: str) -> Path:
+    return profiles_dir() / f"{validate_profile_name(name)}.json"
+
+
+def read_profile(name: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(profile_path(name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("url"), str) or not isinstance(data.get("token"), str):
+        return None
+    return data
+
+
+def write_profile(name: str, payload: dict[str, Any]) -> Path:
+    """Save a profile owner-only (``0600`` file in a ``0700`` directory), created that way from the start."""
+    target = profile_path(name)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(target.parent, stat.S_IRWXU)
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({k: v for k, v in payload.items() if v is not None}, indent=2, sort_keys=True) + "\n")
+    os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+    return target
+
+
+def delete_profile(name: str) -> bool:
+    path = profile_path(name)
+    existed = path.exists()
+    path.unlink(missing_ok=True)
+    if current_profile_name() == validate_profile_name(name):
+        set_current_profile(None)
+    return existed
+
+
+def current_profile_name() -> str | None:
+    try:
+        name = (profiles_dir() / _CURRENT_PROFILE_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    try:
+        return validate_profile_name(name) if name else None
+    except ProfileError:
+        return None
+
+
+def set_current_profile(name: str | None) -> None:
+    """Make ``name`` the current profile; ``None`` or ``"local"`` goes back to this machine's server."""
+    marker = profiles_dir() / _CURRENT_PROFILE_FILE
+    if name is None or str(name).strip().lower() == LOCAL_PROFILE:
+        marker.unlink(missing_ok=True)
+        return
+    clean = validate_profile_name(name)
+    if read_profile(clean) is None:
+        raise ProfileError(f"no remote profile named {clean!r}; run `automailic remote login <url>` first")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(clean + "\n", encoding="utf-8")
+
+
+def list_profiles() -> list[dict[str, Any]]:
+    """Every saved profile, listing-safe: no token, only its last 4 characters."""
+    current = current_profile_name()
+    items: list[dict[str, Any]] = []
+    try:
+        paths = sorted(profiles_dir().glob("*.json"))
+    except OSError:
+        return items
+    for path in paths:
+        name = path.stem
+        try:
+            data = read_profile(name)
+        except ProfileError:
+            continue
+        if data is None:
+            continue
+        public = {k: v for k, v in data.items() if k != "token"}
+        public["name"] = name
+        public["token_hint"] = data["token"][-4:]
+        public["current"] = name == current
+        items.append(public)
+    return items
+
+
+def _explicit_profile(profile: str | None) -> str | None:
+    name = profile or _env("AUTOMAILIC_PROFILE")
+    if not name:
+        return None
+    return None if name.strip().lower() == LOCAL_PROFILE else name
+
+
+def _profile_config(name: str, *, source: str) -> BridgeClientConfig:
+    data = read_profile(name)
+    if data is None:
+        raise ProfileError(f"no remote profile named {name!r}; run `automailic remote login <url>` or `automailic remote list`")
+    ca_file = data.get("ca_file")
+    if ca_file and not Path(str(ca_file)).expanduser().is_file():
+        ca_file = None
+    verify = os.environ.get("AUTOMAILIC_INSECURE_TLS", "").strip() not in {"1", "true", "yes"}
+    return BridgeClientConfig(
+        url=str(data["url"]).rstrip("/"),
+        token=str(data["token"]),
+        ca_file=str(ca_file) if ca_file else None,
+        verify=verify,
+        token_source=f"profile {validate_profile_name(name)} ({source})",
+        profile=validate_profile_name(name),
+    )
+
+
 @dataclass(slots=True)
 class BridgeClientConfig:
     url: str
@@ -145,9 +299,24 @@ class BridgeClientConfig:
     verify: bool = True
     token_source: str = "none"
     extra_headers: dict[str, str] = field(default_factory=dict)
+    profile: str | None = None
 
 
-def resolve_client_config(url: str | None = None, token: str | None = None) -> BridgeClientConfig:
+def resolve_client_config(
+    url: str | None = None, token: str | None = None, *, profile: str | None = None
+) -> BridgeClientConfig:
+    """Where to connect and with which token (module docstring has the order). Raises
+    :class:`ProfileError` when a named profile doesn't exist."""
+    if not url and not token:
+        explicit = _explicit_profile(profile)
+        if explicit:
+            return _profile_config(explicit, source="AUTOMAILIC_PROFILE" if not profile else "--profile")
+        env_given = _env(
+            "AUTOMAILIC_URL", "CLAUDE_PLUGIN_OPTION_AUTOMAILIC_URL", "AUTOMAILIC_TOKEN", "CLAUDE_PLUGIN_OPTION_AUTOMAILIC_TOKEN"
+        )
+        current = current_profile_name()
+        if current and not env_given and read_profile(current) is not None:
+            return _profile_config(current, source="current")
     endpoint = resolve_server_endpoint(url)
     file_config = read_client_config_file()
     token_source = "none"
@@ -172,6 +341,16 @@ def resolve_client_config(url: str | None = None, token: str | None = None) -> B
         verify=endpoint.verify,
         token_source=token_source,
     )
+
+
+#: Tells the server which client and version is calling (it may answer with minimum versions).
+CLIENT_HEADER = "X-Automailic-Client"
+
+
+def client_header_value(kind: str = "cli") -> str:
+    from automailic import __version__  # noqa: PLC0415 - tiny module, kept lazy for slim clients
+
+    return f"{kind}/{__version__}"
 
 
 class BridgeClientError(Exception):
@@ -211,7 +390,7 @@ class BridgeClient:
         timeout: float = 30.0,
     ) -> None:
         self.config = config
-        headers = {"Accept": "application/json", **config.extra_headers}
+        headers = {"Accept": "application/json", CLIENT_HEADER: client_header_value(), **config.extra_headers}
         if config.token:
             headers["Authorization"] = f"Bearer {config.token}"
         verify: bool | ssl.SSLContext = config.verify
@@ -544,3 +723,118 @@ class BridgeClient:
 
 def _drop_none(values: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in values.items() if value is not None}
+
+
+# ---------------------------------------------------------------------------------------------
+# Device sign-in (``automailic remote login``): automailic/bridge/device_auth.py is the server side
+# ---------------------------------------------------------------------------------------------
+
+
+def check_remote_url(url: str) -> str:
+    """Normalize a server URL for sign-in. Plain ``http`` is refused except on this machine: the
+    token would otherwise cross the network in clear text."""
+    raw = url.strip()
+    if "://" not in raw:
+        raw = f"https://{raw}"
+    parsed = urlparse(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise BridgeClientError(f"not a server URL: {url!r}", code="invalid_url")
+    if parsed.scheme == "http" and parsed.hostname not in _LOOPBACK_HOSTS:
+        raise BridgeClientError(
+            f"refusing plain http for {parsed.hostname}: use https:// (the token must not cross the network unencrypted)",
+            code="insecure_url",
+        )
+    if parsed.query or parsed.fragment or parsed.username:
+        raise BridgeClientError("give just the server address, e.g. https://mail.example.com", code="invalid_url")
+    return raw.rstrip("/")
+
+
+def _device_error(response: httpx.Response) -> tuple[str, str]:
+    try:
+        body = response.json()
+    except ValueError:
+        return "http_error", (response.text.strip()[:300] or f"HTTP {response.status_code}")
+    if isinstance(body, dict) and isinstance(body.get("error"), str):
+        return body["error"], str(body.get("error_description") or body["error"])
+    message, code = _error_message(response)
+    return code or "http_error", message
+
+
+async def device_login(
+    url: str,
+    *,
+    client_name: str,
+    client_kind: str = "cli",
+    scopes: list[str] | None = None,
+    ca_file: str | None = None,
+    on_code: Any = None,
+    max_wait_s: float | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    sleep: Any = None,
+) -> dict[str, Any]:
+    """Run a device sign-in against ``url`` and return the server's token response.
+
+    ``on_code(user_code, verification_uri, expires_in)`` is called once with what to show the
+    person. Polls at the server's interval (backing off on ``slow_down``) until approved, denied,
+    expired or ``max_wait_s`` elapses; failures raise :class:`BridgeClientError`.
+    """
+    import asyncio  # noqa: PLC0415
+    import time  # noqa: PLC0415
+
+    sleeper = sleep or asyncio.sleep
+    verify: bool | ssl.SSLContext = os.environ.get("AUTOMAILIC_INSECURE_TLS", "").strip() not in {"1", "true", "yes"}
+    if verify and ca_file:
+        verify = ssl.create_default_context(cafile=str(Path(ca_file).expanduser()))
+    headers = {"Accept": "application/json", CLIENT_HEADER: client_header_value(client_kind or "cli")}
+    async with httpx.AsyncClient(base_url=url, headers=headers, verify=verify, timeout=30.0, transport=transport) as http:
+        try:
+            started = await http.post(
+                "/api/auth/device/start",
+                json={"client_name": client_name, "client_kind": client_kind, "scopes": scopes},
+            )
+        except httpx.ConnectError as exc:
+            raise BridgeClientError(f"Can't reach automailic at {url} ({exc})", code="unreachable") from exc
+        except httpx.HTTPError as exc:
+            raise BridgeClientError(f"HTTP error talking to automailic at {url}: {exc}", code="http_error") from exc
+        if started.status_code == 404:
+            raise BridgeClientError(
+                f"{url} doesn't offer device sign-in (is it an automailic server, and up to date?)", code="unsupported"
+            )
+        if started.status_code >= 400:
+            code, message = _device_error(started)
+            raise BridgeClientError(message, status_code=started.status_code, code=code)
+        grant = started.json()
+        verification_uri = f"{url}/device"  # what *we* reached, not what a proxy thinks it is
+        expires_in = int(grant.get("expires_in") or 600)
+        if on_code is not None:
+            on_code(grant["user_code"], verification_uri, expires_in)
+        interval = max(1, int(grant.get("interval") or 5))
+        deadline = time.monotonic() + min(expires_in, max_wait_s if max_wait_s is not None else expires_in)
+        while True:
+            if time.monotonic() >= deadline:
+                raise BridgeClientError("nobody approved the request in time; run the command again", code="expired_token")
+            await sleeper(interval)
+            try:
+                response = await http.post("/api/auth/device/token", json={"device_code": grant["device_code"]})
+            except httpx.TimeoutException:
+                continue
+            except httpx.HTTPError as exc:
+                raise BridgeClientError(f"HTTP error while waiting for approval: {exc}", code="http_error") from exc
+            if response.status_code == 200:
+                return response.json()
+            if response.status_code == 429:
+                interval += 5
+                continue
+            code, message = _device_error(response)
+            if code == "authorization_pending":
+                continue
+            if code == "slow_down":
+                interval += 5
+                continue
+            raise BridgeClientError(message, status_code=response.status_code, code=code)
+
+
+async def self_revoke(config: BridgeClientConfig, *, transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
+    """Revoke the app behind ``config``'s token on its server (sign-out)."""
+    async with BridgeClient(config, transport=transport) as client:
+        return await client._json("POST", "/api/bridge/whoami/revoke")
