@@ -42,6 +42,12 @@ from automailic.persistence.base import AsyncPersistenceDriver, PersistenceNotFo
 GRAPH_ME_URL = "https://graph.microsoft.com/v1.0/me"
 GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 DEFAULT_SESSION_TTL = timedelta(hours=12)
+# Device sessions (automailic.devices): a remembered phone, desktop app or browser stays signed
+# in while it's used — the idle window slides forward on use — up to a hard cap, then signs in
+# again. Renewal is written at most once per DEVICE_SESSION_RENEW_EVERY to keep reads cheap.
+DEVICE_SESSION_IDLE_TTL = timedelta(days=30)
+DEVICE_SESSION_MAX_TTL = timedelta(days=90)
+DEVICE_SESSION_RENEW_EVERY = timedelta(hours=1)
 # Sessions live in the tenant-scoped config KV under the hash of their token, so a
 # database read never yields a usable token.
 _SESSION_KEY_PREFIX = "appsession."
@@ -173,6 +179,8 @@ class Principal:
     mailbox_ids: tuple[str, ...]
     roles: tuple[str, ...]
     session_id: str
+    # The remembered device this session belongs to (automailic.devices), else None.
+    device_id: str | None = None
 
 
 class AppSessionRecord(BaseModel):
@@ -190,6 +198,10 @@ class AppSessionRecord(BaseModel):
     # route allowlist (automailic.bridge.scopes). Both None = an ordinary user session.
     app_id: str | None = None
     scopes: list[str] | None = None
+    # Device session (automailic.devices): the device it belongs to, and the hard cap the
+    # sliding ``expires_at`` can never pass. Both None = an ordinary fixed-length session.
+    device_id: str | None = None
+    absolute_expires_at: datetime | None = None
 
 
 # Bridge app tokens are recognisable on sight (``<tenant>.acapp_<random>``), like other
@@ -302,6 +314,15 @@ class AppSessionService:
     def _session_key(token: str) -> str:
         return _SESSION_KEY_PREFIX + hashlib.sha256(token.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def session_key(token: str) -> str:
+        """The config key a token's record is stored under (its hash; never the token)."""
+        return AppSessionService._session_key(token)
+
+    async def save(self, token: str, record: AppSessionRecord) -> None:
+        """Rewrite a session's record (e.g. when it becomes a device session)."""
+        await self._persistence.set_config(record.tenant_id, self._session_key(token), record.model_dump(mode="json"))
+
     async def mint(
         self,
         *,
@@ -353,10 +374,24 @@ class AppSessionService:
             hashlib.sha256(record.tenant_id.encode("utf-8")).digest(),
         ):
             raise AppAuthError("session not found")
-        if record.expires_at <= utc_now():
+        now = utc_now()
+        if record.expires_at <= now or (record.absolute_expires_at is not None and record.absolute_expires_at <= now):
             await self._persistence.delete_config(tenant_id, key)
             raise AppAuthError("session expired")
+        if record.device_id is not None:
+            record = await self._renew_device_session(key, record, now)
         return record
+
+    async def _renew_device_session(self, key: str, record: AppSessionRecord, now: datetime) -> AppSessionRecord:
+        """Slide a device session's idle window forward on use, never past its hard cap."""
+        if record.last_validated_at is not None and now - record.last_validated_at < DEVICE_SESSION_RENEW_EVERY:
+            return record
+        expires_at = now + DEVICE_SESSION_IDLE_TTL
+        if record.absolute_expires_at is not None:
+            expires_at = min(expires_at, record.absolute_expires_at)
+        renewed = record.model_copy(update={"expires_at": expires_at, "last_validated_at": now})
+        await self._persistence.set_config(record.tenant_id, key, renewed.model_dump(mode="json"))
+        return renewed
 
     async def revoke(self, token: str | None) -> None:
         if not token or "." not in token:
