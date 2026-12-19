@@ -415,7 +415,12 @@ class BackupImportRequest(ApiModel):
 
 class BackupExportRequest(ApiModel):
     passphrase: str
+    # "program" | "full" | "migration" (docs/migration.md).
     scope: str = "full"
+    # Migration only: carry stored credentials in the encrypted bundle.
+    include_secrets: bool = True
+    # Migration only: stop processing mail here first (the importing deployment takes over).
+    handoff: bool = False
 
 class PluginQuickActionRequest(ApiModel):
     conversation_id: str

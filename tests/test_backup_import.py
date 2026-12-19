@@ -255,3 +255,43 @@ def test_export_then_import_over_http(tmp_path) -> None:
 
     # The request is now fulfilled.
     assert asyncio.run(runtime.backup_coordinator.get_request("t1", request.id)).status == "fulfilled"
+
+
+def test_migration_export_with_handoff_over_http(tmp_path) -> None:
+    from automailic.ingest.contract import get_handoff
+
+    runtime = _runtime(tmp_path)
+    ingest = asyncio.run(runtime.conversation_manager.ingest_message("mbx", _raw_message()))
+    request = asyncio.run(runtime.backup_coordinator.open_import_request("t1", ingest.conversation_id))
+
+    app = create_app(runtime, ApiSettings(docs_enabled=False))
+    with TestClient(app) as client:
+        headers = {"X-Tenant-Id": "t1"}
+        export = client.post(
+            "/api/backups/export",
+            json={"passphrase": "pw-long-enough", "scope": "migration", "handoff": True},
+            headers=headers,
+        )
+        assert export.status_code == 200
+        assert export.headers["x-automailic-handoff"] == "1"
+        # This deployment stops processing mail until it imports a bundle or resumes.
+        assert asyncio.run(get_handoff(runtime.persistence, "t1")) is not None
+
+        resumed = client.post("/api/backups/handoff/resume", headers=headers)
+        assert resumed.status_code == 200
+        assert asyncio.run(get_handoff(runtime.persistence, "t1")) is None
+
+        # Importing a migration bundle takes the mail over (and clears any handoff here).
+        asyncio.run(runtime.persistence.set_config("t1", "deployment.handoff", {"at": "earlier"}))
+        imported = client.post(
+            "/api/backups/import",
+            json={
+                "request_id": request.id,
+                "file_base64": base64.b64encode(export.content).decode("ascii"),
+                "passphrase": "pw-long-enough",
+            },
+            headers=headers,
+        )
+        assert imported.status_code == 200, imported.text
+        assert imported.json()["result"]["kind"] == "migration"
+        assert asyncio.run(get_handoff(runtime.persistence, "t1")) is None

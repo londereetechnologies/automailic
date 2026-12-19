@@ -61,6 +61,8 @@ WORKSPACE_ROUTES: list[tuple[str, str, dict | None]] = [
     ("POST", "/api/config/decision/check", None),
     ("POST", "/api/backups/import", {"request_id": "missing", "file_base64": "", "passphrase": "x"}),
     ("POST", "/api/backups/export", {"passphrase": "correct horse battery staple"}),
+    ("POST", "/api/backups/export", {"passphrase": "correct horse battery staple", "scope": "migration", "handoff": True}),
+    ("POST", "/api/backups/handoff/resume", None),
     ("POST", "/api/tools/register", {"manifest": {"type": "mcp_server", "server": SERVER}}),
     ("POST", "/api/mcp/servers", {"server": SERVER}),
     ("DELETE", "/api/mcp/servers/cms", None),
