@@ -13,6 +13,7 @@ from datetime import timedelta
 from fastapi.testclient import TestClient
 
 from automailic.api import ApiSettings, create_app
+from automailic.api.models import desktop_oauth_from_env, resolve_desktop_oauth
 from automailic.auth import (
     AppAuthError,
     AppAuthService,
@@ -482,3 +483,55 @@ def test_auth_descriptor_reachable_unauthenticated_and_reports_enforcement(tmp_p
         body = resp.json()
         assert body["require_session"] is True
         assert "providers" in body  # empty here (fake mailbox), shape is what the UI reads
+        assert body["desktop"] == {"providers": {}}  # no desktop clients configured
+
+
+def test_auth_descriptor_publishes_desktop_oauth_clients(tmp_path) -> None:
+    """The desktop app reads its own native-app OAuth clients from the descriptor before it
+    has a session; unset fields (Microsoft secret, Google authority) are left out."""
+    runtime, _, _ = seed_setup_runtime(tmp_path)
+    desktop = desktop_oauth_from_env(
+        {
+            "AUTOMAILIC_DESKTOP_MICROSOFT_CLIENT_ID": "ms-desktop-id",
+            "AUTOMAILIC_DESKTOP_MICROSOFT_TENANT_ID": "11111111-2222-3333-4444-555555555555",
+            "AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_ID": "g-desktop-id.apps.googleusercontent.com",
+            "AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_SECRET": "g-installed-app-secret",
+        }
+    )
+    app = create_app(runtime, ApiSettings(docs_enabled=False, require_session=True, desktop_oauth=desktop))
+    with TestClient(app) as client:
+        resp = client.get("/api/auth/descriptor", headers={"X-Tenant-Id": "tenant_a"})
+        assert resp.status_code == 200
+        assert resp.json()["desktop"]["providers"] == {
+            "microsoft": {
+                "client_id": "ms-desktop-id",
+                "tenant_id": "11111111-2222-3333-4444-555555555555",
+                "authority": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555",
+                "scopes": ["openid", "profile", "email", "User.Read"],
+            },
+            "google": {
+                "client_id": "g-desktop-id.apps.googleusercontent.com",
+                "scopes": ["openid", "email", "profile"],
+                "client_secret": "g-installed-app-secret",
+            },
+        }
+
+
+def test_desktop_oauth_from_env_skips_unconfigured_providers() -> None:
+    assert desktop_oauth_from_env({}) == {}
+    assert desktop_oauth_from_env({"AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_ID": "   "}) == {}
+    # The environment only names a directory when it is set; create_app resolves the rest.
+    only_ms = desktop_oauth_from_env({"AUTOMAILIC_DESKTOP_MICROSOFT_CLIENT_ID": "ms-id"})
+    assert list(only_ms) == ["microsoft"]
+    assert only_ms["microsoft"].tenant_id is None
+    assert resolve_desktop_oauth(only_ms, web_sign_in_tenant_id=None)["microsoft"].tenant_id == "common"
+    assert resolve_desktop_oauth(only_ms, web_sign_in_tenant_id="web-tid")["microsoft"].tenant_id == "web-tid"
+    # A desktop-specific directory wins over the web sign-in's.
+    pinned = resolve_desktop_oauth(
+        desktop_oauth_from_env(
+            {"AUTOMAILIC_DESKTOP_MICROSOFT_CLIENT_ID": "ms-id", "AUTOMAILIC_DESKTOP_MICROSOFT_TENANT_ID": "desktop-tid"}
+        ),
+        web_sign_in_tenant_id="web-tid",
+    )
+    assert pinned["microsoft"].tenant_id == "desktop-tid"
+    assert pinned["microsoft"].authority == "https://login.microsoftonline.com/desktop-tid"
