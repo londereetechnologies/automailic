@@ -34,6 +34,14 @@ from automailic.events import AutomationStartRequestedPayload, ConversationCreat
 SYSTEM_MAILBOX_ID = "__system__"
 from automailic.persistence import SQLitePersistenceDriver
 from automailic.runtime_bootstrap import DEFAULT_AGENT_MODEL, DEFAULT_OPENAI_COMPATIBLE_BASE_URL
+from automailic.server_lifecycle import (
+    WorkspaceInUseError,
+    WorkspaceLock,
+    parent_pid_from_env,
+    port_in_use,
+    port_in_use_message,
+    watch_parent,
+)
 from automailic.tls import LOOPBACK_BIND_HOSTS, ensure_managed_cert
 from automailic.manifest import (
     ManifestConfigError,
@@ -825,6 +833,46 @@ def launch_server(
             "Supply --ssl-certfile and --ssl-keyfile, or bind to a loopback address "
             "(127.0.0.1 / localhost) for local development."
         )
+    launch_url = build_page_url(config, page=page)
+    # One server per workspace: a second `serve` (or the desktop app starting one while the CLI
+    # already serves) stops here instead of racing the first for the same SQLite database.
+    workspace_lock = WorkspaceLock(config.data_path, url=launch_url)
+    try:
+        workspace_lock.acquire()
+    except WorkspaceInUseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    try:
+        _serve_locked(
+            config,
+            launch_url=launch_url,
+            open_browser=open_browser,
+            log_level=log_level,
+            mail_watch=mail_watch,
+            proxy_tls=proxy_tls,
+            managed_tls=managed_tls,
+            is_remote=is_remote,
+            entra_client_id=entra_client_id,
+            entra_tenant_id=entra_tenant_id,
+        )
+    finally:
+        workspace_lock.release()
+
+
+def _serve_locked(
+    config: LocalCliConfig,
+    *,
+    launch_url: str,
+    open_browser: bool,
+    log_level: str,
+    mail_watch: dict[str, object],
+    proxy_tls: bool,
+    managed_tls: bool,
+    is_remote: bool,
+    entra_client_id: str | None,
+    entra_tenant_id: str | None,
+) -> None:
+    """The rest of launch_server, run while this process holds the workspace lock."""
     runtime = ensure_local_runtime(config)
     # Any non-loopback bind is a remote exposure: require a session token on every
     # /api/* call instead of trusting the host. Loopback keeps the single-operator
@@ -870,16 +918,19 @@ def launch_server(
             "your reverse proxy's address.",
             err=True,
         )
-    launch_url = build_page_url(config, page=page)
+    # Started by the desktop app: stop gracefully if the app goes away (crash, force quit),
+    # so the server isn't left running with nothing to show or stop it.
+    parent_pid = parent_pid_from_env()
+    if parent_pid is not None:
+        watch_parent(parent_pid)
     try:
         if open_browser:
             threading.Timer(0.75, lambda: webbrowser.open(launch_url, new=2)).start()
         typer.echo(f"Automailic running at {launch_url}")
         typer.echo("Press Ctrl+C to stop.")
-        uvicorn.run(
+        _run_uvicorn(
+            config,
             app_instance,
-            host=config.host,
-            port=config.port,
             log_level=log_level,
             ssl_certfile=str(Path(config.ssl_certfile).expanduser()) if config.ssl_certfile else None,
             ssl_keyfile=str(Path(config.ssl_keyfile).expanduser()) if config.ssl_keyfile else None,
@@ -896,6 +947,17 @@ def launch_server(
         )
     finally:
         close_runtime(runtime)
+
+
+def _run_uvicorn(config: LocalCliConfig, app_instance: object, **options: object) -> None:
+    """uvicorn.run on the configured host and port, explaining a port that's already taken."""
+    try:
+        uvicorn.run(app_instance, host=config.host, port=config.port, **options)
+    except SystemExit as exc:
+        # uvicorn logs the bare OSError and exits 1 when it can't bind.
+        if exc.code not in (0, None) and port_in_use(config.host, config.port):
+            typer.echo(port_in_use_message(config.host, config.port), err=True)
+        raise
 
 
 # --- Terminal chat client (US-UMT-14) ---------------------------------------
