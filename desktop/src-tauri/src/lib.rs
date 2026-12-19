@@ -289,7 +289,8 @@ fn install_runtime(shell: &Shell, runtime: &LocalRuntime) -> Result<PathBuf, Ins
                 vec![runtime.env_bin("python").into()],
                 // Every pin carries hashes (build.py), and uv refuses anything that differs.
                 // Compile bytecode now, while progress shows, not on the server's first start.
-                os_args(&["--require-hashes", "--compile-bytecode", "--requirement"]),
+                // --no-build: never compile a package from source (there's no compiler).
+                os_args(&["--require-hashes", "--no-build", "--compile-bytecode", "--requirement"]),
                 vec![runtime.resources.join("requirements.txt").into()],
             ]
             .concat(),
@@ -354,7 +355,7 @@ fn install_runtime(shell: &Shell, runtime: &LocalRuntime) -> Result<PathBuf, Ins
                 if !status.success() {
                     return Err(install_failed(
                         "Couldn't finish setting up Automailic. It needs an internet connection the first time.",
-                        last_log_line(&log_path, start),
+                        last_log_line(&log_path, start).map(|line| uv_reason(&line)),
                     ));
                 }
                 break;
@@ -373,6 +374,13 @@ fn install_runtime(shell: &Shell, runtime: &LocalRuntime) -> Result<PathBuf, Ins
         }
     }
     runtime.installed().ok_or_else(|| install_failed("The install finished but the server isn't there.", None))
+}
+
+/// uv ends an error with its innermost cause (`  cause: dns error: …`): drop the label.
+fn uv_reason(line: &str) -> String {
+    let reason = line.trim().trim_start_matches("cause:").trim_start_matches("error:").trim();
+    let mut chars = reason.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 fn os_args(args: &[&str]) -> Vec<std::ffi::OsString> {
@@ -816,6 +824,9 @@ pub fn run() {
     };
 
     let app = tauri::Builder::default()
+        // One copy at a time: a second launch shows this one's window and exits. Two copies
+        // would supervise (and in local mode, install) the same server at once.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
         .plugin(tauri_plugin_opener::init())
         .manage(shell)
         .invoke_handler(tauri::generate_handler![get_status, report_user_agent, retry, trust_certificate, open_log])

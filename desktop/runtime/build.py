@@ -12,7 +12,10 @@ It writes ``src-tauri/runtime/`` (gitignored):
 
 - ``uv`` (``uv.exe``): copied from the uv it ran with.
 - ``automailic-<version>-py3-none-any.whl``: built from the repo, with the prebuilt UI.
-- ``requirements.txt``: every dependency pinned with hashes, resolved once for all platforms.
+- ``requirements.txt``: every dependency pinned with hashes, resolved for one platform (this
+  machine's, or ``TARGET_PLATFORM``, a uv ``--python-platform`` such as ``x86_64-apple-darwin``)
+  and only from prebuilt wheels: users' machines have no compiler, and a version with wheels
+  for one platform may have none for another.
 - ``manifest.json``: the Python version, the wheel's name, and an ``id`` that changes whenever
   any of the above does, so an updated app installs a fresh environment.
 
@@ -24,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -34,6 +38,19 @@ HERE = Path(__file__).resolve().parent
 DESKTOP = HERE.parent
 REPO = DESKTOP.parent
 OUT = DESKTOP / "src-tauri" / "runtime"
+
+
+def target_platform() -> str:
+    explicit = os.environ.get("TARGET_PLATFORM", "").strip()
+    if explicit:
+        return explicit
+    machine = platform.machine().lower()
+    arch = {"arm64": "aarch64", "aarch64": "aarch64", "amd64": "x86_64", "x86_64": "x86_64"}.get(machine, machine)
+    if sys.platform == "darwin":
+        return f"{arch}-apple-darwin"
+    if sys.platform == "win32":
+        return f"{arch}-pc-windows-msvc"
+    return f"{arch}-unknown-linux-gnu"
 
 
 def find_uv() -> Path | None:
@@ -73,12 +90,14 @@ def main() -> int:
         return 1
     wheel = wheels[0]
 
-    # One resolution for every platform (--universal): the app installs the same pins on macOS
-    # and Windows, and --require-hashes at install time refuses anything that doesn't match.
+    # --require-hashes at install time refuses anything that doesn't match these pins. The
+    # macOS platforms target macOS 12 and later (uv's default), whatever this machine runs.
     requirements = OUT / "requirements.txt"
+    target = target_platform()
     run(
         uv, "pip", "compile", REPO / "pyproject.toml",
-        "--universal", "--python-version", PYTHON, "--generate-hashes",
+        "--python-version", PYTHON, "--python-platform", target, "--generate-hashes",
+        "--only-binary", ":all:",
         "--no-header", "--no-annotate", "--quiet",
         "--output-file", requirements,
     )
@@ -90,7 +109,13 @@ def main() -> int:
     for part in (PYTHON.encode(), wheel.read_bytes(), requirements.read_bytes()):
         digest.update(hashlib.sha256(part).digest())
     version = wheel.name.split("-")[1]
-    manifest = {"id": f"{version}-{digest.hexdigest()[:12]}", "python": PYTHON, "wheel": wheel.name, "version": version}
+    manifest = {
+        "id": f"{version}-{digest.hexdigest()[:12]}",
+        "python": PYTHON,
+        "platform": target,
+        "wheel": wheel.name,
+        "version": version,
+    }
     (OUT / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     size = sum(p.stat().st_size for p in OUT.iterdir()) / 1e6

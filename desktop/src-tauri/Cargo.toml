@@ -20,6 +20,7 @@ serde_json = "1"
 # Health probe. native-tls checks certificates against the OS trust store, the same store
 # the webview (WKWebView / WebView2) uses, so "probe says untrusted" means "window would fail".
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
