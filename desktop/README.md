@@ -83,12 +83,20 @@ npm run build:local -- --debug --bundles app
 ```
 
 `runtime/build.py` writes `src-tauri/runtime/` (gitignored): the `uv` binary, the wheel (built
-from the repo, so the prebuilt UI must be current), `requirements.txt` resolved once for every
-platform with hashes (the install refuses anything that doesn't match), and `manifest.json`,
-whose `id` changes whenever any of those does. An app update with a new `id` installs a fresh
+from the repo, so the prebuilt UI must be current), `requirements.txt` with hashes (the install
+refuses anything that doesn't match), and `manifest.json`, whose `id` changes whenever any of
+those does. The requirements are resolved for the platform you build on (or `TARGET_PLATFORM`,
+such as `x86_64-apple-darwin`) and only from prebuilt wheels, and the install never compiles:
+users have no compiler, and a version with wheels for one platform can lack them on another
+(fastavro 1.14.0 has none for macOS). Windows on ARM can't be built yet: no allowed
+`cryptography` version has wheels for it. An app update with a new `id` installs a fresh
 environment (mostly from uv's cache) and deletes the old one. An install interrupted by a quit
 or crash is cleared and redone on the next launch, and a failed one (offline, say) shows uv's
-last line with Try again and Open log.
+last line with Try again and Open log. Only one copy of the app runs: a second launch shows the
+first one's window.
+
+`runtime/smoke_test.py` drives a built app through a first-launch install, the server
+answering, quit, and a relaunch; CI runs it on macOS and Windows (`.github/workflows/desktop.yml`).
 
 The shell runs the first of: `AUTOMAILIC_BIN`, a frozen server bundled with the app (below),
 the local-mode install, `automailic` on the login shell's `PATH`.
@@ -119,7 +127,7 @@ build the Windows server on Windows.
 
 Icons come from `src-tauri/icons/source.png` (a placeholder); regenerate them with `npm run icons`.
 
-## What was verified (macOS, Apple Silicon)
+## What was verified (macOS on Apple Silicon unless noted)
 
 | Path | Result |
 |---|---|
@@ -130,6 +138,7 @@ Icons come from `src-tauri/icons/source.png` (a placeholder); regenerate them wi
 | User agent | The UI request carried `Mozilla/5.0 (Macintosh; …) AppleWebKit/605.1.15 (KHTML, like Gecko) AutomailicDesktop/0.1.0` |
 | Bundled server (`npm run build:bundled`) | With no `AUTOMAILIC_BIN`, the app started the frozen server from its own resources; it answered 3.9 s after launch, the window loaded the UI, and it shut down 0.6 s after Quit. The frozen server alone, with no Python on `PATH`, answered in 2.2 s. Size: 215 MB frozen (106 MB compressed); the debug app 283 MB |
 | Local mode (`npm run build:local`) | Clean first launch: uv installed Python and the server in 33 s, which answered 13 s later and the window loaded the UI. Next launch: 3 s. Simulated update (new `id`): 18 s from uv's cache, old environment removed. Quit during the install: uv stopped, and the next launch cleared the partial install and finished. Offline (`UV_OFFLINE=1`): failed with uv's reason and the app stayed up. Sizes: app 69 MB (debug; uv is 28 MB of it), install about 70 MB Python + 500 MB environment + 440 MB cache as `du` counts them (APFS clones share much of the environment with the cache). Not seen: the status page during the install (checked through its logs) |
+| Local mode on Windows (CI, `windows-latest`) | Fresh machine: install 84 s, server answering 6 s later, UI page served. Killing the app (Windows has no gentle quit signal) stopped the server in 1.5 s through `AUTOMAILIC_PARENT_PID`. Relaunch: 9 s. The same job on `macos-latest`: install 29 s, then 4 s. The window itself stops at the certificate screen there, since nothing trusts the CI machine's local CA |
 | Pages outside the server | A `window.open` and a navigation to another address both opened in the system browser; the window stayed on its page |
 | Windows | Type-checks (`cargo check --target x86_64-pc-windows-msvc`); not built or run |
 
@@ -138,10 +147,8 @@ Not verified: running on Windows, the tray menu clicked by hand, the untrusted-c
 
 ## Not done yet (what a release needs)
 
-1. **Ship local mode.** Build `runtime/` on Windows and in CI (uv for each target); try it on
-   Windows, where Defender scans each new library on first load (the shell allows the first
-   start 5 minutes); keep one app instance at a time (Tauri's single-instance plugin), since two
-   installing at once would collide; trim the dependencies (pydantic-ai pulls in every model
+1. **Ship local mode.** Build signed release bundles per platform in CI (the smoke test builds
+   unsigned debug ones); trim the dependencies (pydantic-ai pulls in every model
    provider's SDK, and `psycopg[binary]` isn't needed locally); offer an offline installer built
    on the frozen server; and consider a lock file in the repo so releases pin what CI tested
    (today build.py resolves the newest versions pyproject.toml allows).
