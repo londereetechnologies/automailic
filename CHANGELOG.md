@@ -24,6 +24,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Fewer dependencies: the server now depends on `pydantic-ai-slim` with only the OpenAI and
+  Anthropic clients and MCP, instead of the full `pydantic-ai` with every provider's SDK (162
+  packages down to 89). The Postgres driver moved to an extra: install
+  `automailic[postgres]` to use `PostgresAsyncPersistenceDriver`. The Docker image includes it.
 - Renamed the project from *autocomms* to **Automailic**: the Python package, the CLI, the
   `AUTOMAILIC_*` environment variables, the `~/.automailic` workspace and the Claude Code plugin
   (`automailic@automailic-local`).

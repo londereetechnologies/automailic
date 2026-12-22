@@ -7,6 +7,8 @@ from datetime import datetime, timezone, timedelta
 
 import pytest
 
+pytest.importorskip("psycopg", reason='needs the "postgres" extra')
+
 from automailic.domain import (
     AgentRunRecord,
     AgentRunState,

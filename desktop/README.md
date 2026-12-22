@@ -121,8 +121,8 @@ npm run build:bundled -- --debug --bundles app
 
 The freeze is one folder, not one file: a one-file build unpacks itself to a temp folder on
 every launch, which is slow and trips Windows antivirus. `sidecar/automailic_server.py` turns off
-logfire's pydantic plugin (pulled in by pydantic-ai, unused here), which reads source code a frozen
-app doesn't have and otherwise crashes the server on startup. PyInstaller can't cross-compile:
+logfire's pydantic plugin in case logfire is installed (the full pydantic-ai package used to pull
+it in): it reads source code a frozen app doesn't have and would crash the server on startup. PyInstaller can't cross-compile:
 build the Windows server on Windows.
 
 Icons come from `src-tauri/icons/source.png` (a placeholder); regenerate them with `npm run icons`.
@@ -137,7 +137,7 @@ Icons come from `src-tauri/icons/source.png` (a placeholder); regenerate them wi
 | Shell killed with SIGKILL / crash | Server is orphaned unless it has londereetechnologies/automailic#16, which stops it within about 2 s via `AUTOMAILIC_PARENT_PID` |
 | User agent | The UI request carried `Mozilla/5.0 (Macintosh; …) AppleWebKit/605.1.15 (KHTML, like Gecko) AutomailicDesktop/0.1.0` |
 | Bundled server (`npm run build:bundled`) | With no `AUTOMAILIC_BIN`, the app started the frozen server from its own resources; it answered 3.9 s after launch, the window loaded the UI, and it shut down 0.6 s after Quit. The frozen server alone, with no Python on `PATH`, answered in 2.2 s. Size: 215 MB frozen (106 MB compressed); the debug app 283 MB |
-| Local mode (`npm run build:local`) | Clean first launch: uv installed Python and the server in 33 s, which answered 13 s later and the window loaded the UI. Next launch: 3 s. Simulated update (new `id`): 18 s from uv's cache, old environment removed. Quit during the install: uv stopped, and the next launch cleared the partial install and finished. Offline (`UV_OFFLINE=1`): failed with uv's reason and the app stayed up. Sizes: app 69 MB (debug; uv is 28 MB of it), install about 70 MB Python + 500 MB environment + 440 MB cache as `du` counts them (APFS clones share much of the environment with the cache). Not seen: the status page during the install (checked through its logs) |
+| Local mode (`npm run build:local`) | Clean first launch: uv installed Python and the server in 33 s, which answered 13 s later and the window loaded the UI. Next launch: 3 s. Simulated update (new `id`): 18 s from uv's cache, old environment removed. Quit during the install: uv stopped, and the next launch cleared the partial install and finished. Offline (`UV_OFFLINE=1`): failed with uv's reason and the app stayed up. Sizes: app 69 MB (debug; uv is 28 MB of it), install about 70 MB Python + 500 MB environment + 440 MB cache as `du` counts them (APFS clones share much of the environment with the cache). After trimming the dependencies (89 packages instead of 162): a clean first launch installed in 19 s, the server answered 17 s later, relaunch 4 s; 230 MB environment + 173 MB cache. Not seen: the status page during the install (checked through its logs) |
 | Local mode on Windows (CI, `windows-latest`) | Fresh machine: install 84 s, server answering 6 s later, UI page served. Killing the app (Windows has no gentle quit signal) stopped the server in 1.5 s through `AUTOMAILIC_PARENT_PID`. Relaunch: 9 s. The same job on `macos-latest`: install 29 s, then 4 s. The window itself stops at the certificate screen there, since nothing trusts the CI machine's local CA |
 | Pages outside the server | A `window.open` and a navigation to another address both opened in the system browser; the window stayed on its page |
 | Windows | Type-checks (`cargo check --target x86_64-pc-windows-msvc`); not built or run |
@@ -148,8 +148,7 @@ Not verified: running on Windows, the tray menu clicked by hand, the untrusted-c
 ## Not done yet (what a release needs)
 
 1. **Ship local mode.** Build signed release bundles per platform in CI (the smoke test builds
-   unsigned debug ones); trim the dependencies (pydantic-ai pulls in every model
-   provider's SDK, and `psycopg[binary]` isn't needed locally); offer an offline installer built
+   unsigned debug ones); offer an offline installer built
    on the frozen server; and consider a lock file in the repo so releases pin what CI tested
    (today build.py resolves the newest versions pyproject.toml allows).
 2. **Server-side lifecycle**: londereetechnologies/automailic#16 adds a workspace lock (the CLI

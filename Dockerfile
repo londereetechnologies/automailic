@@ -48,7 +48,7 @@ COPY --from=frontend /app/src/automailic/web/static/ui ./src/automailic/web/stat
 
 # Install the package and its dependencies (code stays root-owned and read-only to the
 # service user, so a compromised process cannot rewrite its own code).
-RUN pip install . \
+RUN pip install ".[postgres]" \
  && groupadd --system --gid 10001 automailic \
  && useradd --system --uid 10001 --gid automailic --home-dir /data --shell /usr/sbin/nologin automailic \
  && mkdir -p /data \

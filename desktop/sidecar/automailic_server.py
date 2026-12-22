@@ -3,9 +3,9 @@
 import multiprocessing
 import os
 
-# logfire (a pydantic-ai dependency Automailic doesn't use) registers a pydantic plugin that
-# reads pydantic's source code when it loads, and a frozen app ships only bytecode. Turn just
-# that plugin off; without it the server crashes on startup.
+# logfire, when installed (the full pydantic-ai package pulled it in; pydantic-ai-slim doesn't),
+# registers a pydantic plugin that reads pydantic's source code when it loads, and a frozen app
+# ships only bytecode. Turn just that plugin off, or the server would crash on startup.
 os.environ.setdefault("PYDANTIC_DISABLE_PLUGINS", "logfire-plugin")
 
 from automailic.cli import main  # noqa: E402
