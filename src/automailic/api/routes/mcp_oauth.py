@@ -1,7 +1,11 @@
 """HTTP routes for signing in to hosted MCP servers (docs/mcp-oauth.md).
 
-- ``POST /api/mcp/servers/{server_id}/oauth/start`` → ``{"authorization_url", "expires_at"}``
-  (the UI opens it in a popup).
+- ``POST /api/mcp/servers/{server_id}/oauth/start`` → ``{"authorization_url", "expires_at",
+  "attempt_id"}`` (the UI opens it in a popup; ``{"opened_outside": true}``: in the system
+  browser, as the desktop app does).
+- ``GET /api/mcp/oauth/attempts/{attempt_id}`` → ``{"status": "pending"|"connected"|"failed",
+  "server_id", "error"?}``: how a started sign-in stands, for a client the callback page can't
+  message (the system browser, or a popup whose provider severed ``window.opener``).
 - ``GET /api/mcp/oauth/callback`` — the provider's redirect target. Renders a tiny page
   (strict CSP, one nonce'd inline script, no external assets) that posts
   ``{"type": "automailic:mcp-oauth", "server_id", "status", "error"?}`` to the opener at the
@@ -68,6 +72,8 @@ class McpOAuthStartRequest(BaseModel):
 
     # The chat the operator is signing in from: woken (mcp.oauth_connected) when it completes.
     conversation_id: str | None = None
+    # The UI opens the sign-in in the system browser (the desktop app), not a popup.
+    opened_outside: bool = False
 
 
 def _clean_origin(value: str | None) -> str | None:
@@ -120,13 +126,24 @@ def render_callback_page(outcome: CallbackOutcome) -> HTMLResponse:
     else:
         title = f"Signed in to {name}" if connected else "Sign-in didn't complete"
     detail = outcome.message or ("You can close this window." if connected else "Please try again from Automailic.")
+    # Opened in the system browser by the desktop app: the app learns the result by itself
+    # (GET /api/mcp/oauth/attempts/…), so send the user back to it rather than loading the
+    # app here, in a browser that may not even be signed in to it.
+    outside = outcome.opened_outside and not session
     back = html.escape(APP_HOME_PATH, quote=True)
     # 1. drop ?code&state from the address bar/history; 2. tell same-origin app tabs
     # (BroadcastChannel); 3. a popup posts to its opener at the recorded app origin and
     # closes; 4. no opener (same-tab flow, or a provider page that severed it): go back to
     # the returnUrl the UI stashed (same origin only), else the app home. A session problem
     # only reports (1-3 without closing): the operator has to read the page and sign in.
-    if session:
+    if outside:
+        script = (
+            "(function(){"
+            'try{history.replaceState(null,"",location.pathname)}catch(e){}'
+            "setTimeout(function(){try{window.close()}catch(e){}},1500)"
+            "})();"
+        )
+    elif session:
         script = (
             "(function(){"
             f"var m={_js(message)};var t={_js(target)};"
@@ -176,7 +193,9 @@ def render_callback_page(outcome: CallbackOutcome) -> HTMLResponse:
         f"<h1><span>{'&#10003;' if connected else '&#9888;'}</span> {html.escape(title)}</h1>"
         f"<p>{html.escape(detail)}</p>"
         + (
-            f"<p><a href=\"{back}\" rel=\"noreferrer\">Sign in to Automailic</a></p>"
+            "<p>Return to the Automailic app to carry on. You can close this tab.</p>"
+            if outside
+            else f"<p><a href=\"{back}\" rel=\"noreferrer\">Sign in to Automailic</a></p>"
             if session
             else f"<p>Taking you back to Automailic&hellip; If nothing happens, <a href=\"{back}\" rel=\"noreferrer\">continue to Automailic</a>.</p>"
         )
@@ -278,6 +297,7 @@ def register(app, deps):
                 app_origin=origin,
                 actor_user_id=person if per_user else (session.user_id if session is not None else None),
                 conversation_id=conversation_id,
+                opened_outside=bool(payload is not None and payload.opened_outside),
             )
         except McpOAuthNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -287,6 +307,24 @@ def register(app, deps):
             return JSONResponse(status_code=502, content={"error": {"code": "mcp_oauth_unavailable", "message": str(exc)}})
         except McpOAuthError as exc:
             return JSONResponse(status_code=409, content={"error": {"code": "mcp_oauth_no_user", "message": str(exc)}})
+
+    @app.get("/api/mcp/oauth/attempts/{attempt_id}")
+    async def mcp_oauth_attempt(
+        attempt_id: str,
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> Any:
+        """How a sign-in this caller started stands. 404 for an unknown or expired attempt,
+        and for one someone else started (attempt ids are unguessable, but never shared)."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        manager = manager_for(request)
+        session, _ = await _caller(request, manager, resolved_tenant_id)  # refuses app tokens
+        result = await manager.attempt_result(
+            resolved_tenant_id, attempt_id, caller=session.user_id if session is not None else None
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="No such sign-in.")
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/mcp/oauth/callback", include_in_schema=False)
     async def mcp_oauth_callback(

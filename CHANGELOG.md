@@ -33,6 +33,9 @@ First public release.
   (Tailscale Serve, HTTPS on the `ts.net` name), with no app port open to the internet.
   `googleClientId` sets up Google sign-in, and the Entra IDs are now optional. See
   `docs/customer-hosted.md` §4.6 and `docs/private-cloud-gmail.md`.
+- Signing in to a hosted MCP server works from the desktop app, which opens the sign-in in the
+  system browser, and no longer depends on the sign-in window reporting back: the UI also asks the
+  server how the sign-in ended (`GET /api/mcp/oauth/attempts/{attempt_id}`).
 
 ### Fixed
 

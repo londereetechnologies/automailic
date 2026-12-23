@@ -1,5 +1,6 @@
-import { apiRequest } from "@/lib/api";
+import { ApiError, apiRequest } from "@/lib/api";
 import type {
+  McpOAuthAttemptResult,
   McpOAuthDisconnectResponse,
   McpOAuthStartResponse,
   McpServerSummary,
@@ -21,16 +22,17 @@ export async function listMcpServers(tenantId?: string): Promise<McpServerSummar
 // wake once connected; omit it when the sign-in starts outside a conversation (an alert).
 export async function startMcpOAuth(
   serverId: string,
-  opts: { conversationId?: string | null } = {},
+  // openedOutside: the sign-in opens in the system browser (the desktop app), so the
+  // server's result page sends the user back to the app instead of loading the app there.
+  opts: { conversationId?: string | null; openedOutside?: boolean } = {},
   tenantId?: string,
 ): Promise<McpOAuthStartResponse> {
+  const body: Record<string, unknown> = {};
+  if (opts.conversationId) body.conversation_id = opts.conversationId;
+  if (opts.openedOutside) body.opened_outside = true;
   const res = await apiRequest<McpOAuthStartResponse>(
     `/api/mcp/servers/${encodeURIComponent(serverId)}/oauth/start`,
-    {
-      method: "POST",
-      tenantId,
-      body: opts.conversationId ? { conversation_id: opts.conversationId } : {},
-    },
+    { method: "POST", tenantId, body },
   );
   if (!res || typeof res.authorization_url !== "string" || !res.authorization_url) {
     throw new Error("The server didn't return a sign-in page.");
@@ -46,6 +48,19 @@ export async function startMcpOAuth(
     throw new Error("The server returned an unusable sign-in address.");
   }
   return res;
+}
+
+// GET /api/mcp/oauth/attempts/{id} — how a started sign-in stands. null: the server doesn't
+// know it (expired, or a server that predates attempt results).
+export async function getMcpOAuthAttempt(attemptId: string, tenantId?: string): Promise<McpOAuthAttemptResult | null> {
+  try {
+    return await apiRequest<McpOAuthAttemptResult>(`/api/mcp/oauth/attempts/${encodeURIComponent(attemptId)}`, {
+      tenantId,
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return null;
+    throw err;
+  }
 }
 
 // POST /api/mcp/servers/{id}/oauth/disconnect — forget the stored sign-in: the shared one, or

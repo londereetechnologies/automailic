@@ -75,6 +75,7 @@ _NON_PORTABLE_CONFIG_PREFIXES = (
     "secure_input.",
     "file_drop.request.",
     "mcp.secret.oauth_state.",
+    "mcp.oauth_attempt.",
     "automailic.mcp_oauth.pending",
     "bridge.secret_link.",
     "bridge.secret.reveal.",
