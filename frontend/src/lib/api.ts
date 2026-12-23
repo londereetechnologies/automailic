@@ -3,6 +3,8 @@ import type { ConversationSummary, EventRecord } from "@/lib/types";
 
 export class ApiError extends Error {
   payload?: unknown;
+  // The HTTP status, when the server answered.
+  status?: number;
 }
 
 
@@ -110,6 +112,7 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
         : response.statusText
     );
     error.payload = payload;
+    error.status = response.status;
     throw error;
   }
   return payload as T;

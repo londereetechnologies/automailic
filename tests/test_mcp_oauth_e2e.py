@@ -96,7 +96,7 @@ def _sign_in(client: TestClient, conversation_id: str | None) -> httpx.Response:
     started = client.post("/api/mcp/servers/hub/oauth/start", json=body, headers={"Origin": APP_ORIGIN})
     assert started.status_code == 200, started.text
     payload = started.json()
-    assert set(payload) == {"authorization_url", "expires_at"}
+    assert set(payload) == {"authorization_url", "expires_at", "attempt_id"}
     authorization_url = payload["authorization_url"]
     assert authorization_url.startswith("http://127.0.0.1:")
     redirect = httpx.get(authorization_url, follow_redirects=False, timeout=10)
@@ -403,9 +403,19 @@ def test_manual_consent_deny_then_allow(tmp_path) -> None:
             assert failed[-1]["error"] == "access_denied" and failed[-1]["server_id"] == "hub"
             assert _server_auth(client, "hub")["status"] == "needs_sign_in"
 
-            start = client.post("/api/mcp/servers/hub/oauth/start", json={"conversation_id": conversation_id}, headers={"Origin": APP_ORIGIN})
+            # The desktop app: opened in the system browser, the result read back by attempt.
+            start = client.post(
+                "/api/mcp/servers/hub/oauth/start",
+                json={"conversation_id": conversation_id, "opened_outside": True},
+                headers={"Origin": APP_ORIGIN},
+            )
+            attempt = f"/api/mcp/oauth/attempts/{start.json()['attempt_id']}"
+            assert client.get(attempt).json() == {"status": "pending", "server_id": "hub"}
             page = client.get(_consent(start.json()["authorization_url"], "allow")[len(APP_ORIGIN):])
-            assert page.status_code == 200
+            assert page.status_code == 200 and "Return to the Automailic app" in page.text
+            assert client.get(attempt).json() == {"status": "connected", "server_id": "hub"}
+            assert client.get(attempt).headers["cache-control"] == "no-store"
+            assert client.get("/api/mcp/oauth/attempts/unknown").status_code == 404
             assert _server_auth(client, "hub")["status"] == "connected"
     finally:
         asyncio.run(runtime.setup_service.close_mcp_sessions())

@@ -117,6 +117,9 @@ _MCP_PROTOCOL_HEADER = "MCP-Protocol-Version"
 STATUS_KEY_PREFIX = "mcp.oauth."
 SECRET_KEY_PREFIX = "mcp.secret.oauth."
 STATE_KEY_PREFIX = "mcp.secret.oauth_state."
+# One started sign-in's result, so a client whose sign-in window can't message it back (a
+# desktop app or installed web app that opened it in the system browser) can ask for it.
+ATTEMPT_KEY_PREFIX = "mcp.oauth_attempt."
 
 #: What people are told when the provider rejects our OAuth client (``invalid_client``).
 CLIENT_FORGOTTEN_MESSAGE = "The tool no longer recognises this app — sign in again"
@@ -207,6 +210,10 @@ def clients_key(server_id: str) -> str:
 
 def state_key(state_hash: str) -> str:
     return f"{STATE_KEY_PREFIX}{state_hash}"
+
+
+def attempt_key(attempt_id: str) -> str:
+    return f"{ATTEMPT_KEY_PREFIX}{attempt_id}"
 
 
 def hash_state(state: str) -> str:
@@ -723,6 +730,11 @@ class PendingAuthorization(_Record):
     expires_at: float
     # OIDC nonce (sent when openid is requested): the exchanged id_token must echo it.
     nonce: str | None = None
+    # The result is recorded under this id for the app to ask about (see attempt_result).
+    attempt_id: str | None = None
+    # Opened in the system browser rather than a popup: the callback page can't reach the
+    # app, so it says "return to Automailic" instead of loading the app in that browser.
+    opened_outside: bool = False
 
 
 class StoredTokens(_Record):
@@ -763,6 +775,8 @@ class CallbackOutcome:
     # The Automailic session behind the callback was missing / expired / someone else's:
     # the page tells the operator to sign in to Automailic again (no auto-close/redirect).
     session_problem: bool = False
+    # The sign-in was opened in the system browser (PendingAuthorization.opened_outside).
+    opened_outside: bool = False
 
 
 # Asymmetric signatures an id_token can be checked against the provider's JWKS with.
@@ -2145,8 +2159,11 @@ class McpOAuthManager:
         actor_user_id: str | None = None,
         conversation_id: str | None = None,
         subject: str | None = None,
+        opened_outside: bool = False,
     ) -> dict[str, Any]:
-        """Begin a sign-in: ``{"authorization_url", "expires_at"}`` (open it in a popup).
+        """Begin a sign-in: ``{"authorization_url", "expires_at", "attempt_id"}`` (open it in a
+        popup, or in the system browser with *opened_outside*; ``attempt_result`` reports how
+        it ended).
 
         Whose sign-in it becomes: the workspace connection, or — for a per-user server — the
         person starting it (*actor_user_id*; the callback stores the tokens under them)."""
@@ -2172,6 +2189,7 @@ class McpOAuthManager:
         pkce = PKCEParameters.generate()
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(16) if "openid" in scopes else None
+        attempt_id = secrets.token_urlsafe(16)
         now = self._clock()
         pending = PendingAuthorization(
             tenant_id=tenant_id,
@@ -2194,8 +2212,21 @@ class McpOAuthManager:
             created_at=now,
             expires_at=now + STATE_TTL_S,
             nonce=nonce,
+            attempt_id=attempt_id,
+            opened_outside=opened_outside,
         )
         await self._purge_pending(tenant_id, server_id=server_id, subject=subject, keep=MAX_PENDING_PER_SERVER - 1)
+        await self._purge_attempts(tenant_id)
+        await self._persistence.set_config(
+            tenant_id,
+            attempt_key(attempt_id),
+            {
+                "server_id": server_id,
+                "actor_user_id": actor_user_id,
+                "status": "pending",
+                "expires_at": pending.expires_at,
+            },
+        )
         digest = hash_state(state)
         await self._persistence.set_config(tenant_id, state_key(digest), pending.model_dump(mode="json"))
         self._state_index[digest] = tenant_id
@@ -2216,7 +2247,51 @@ class McpOAuthManager:
         return {
             "authorization_url": _append_query(discovery.authorization_endpoint, params),
             "expires_at": _iso(pending.expires_at),
+            "attempt_id": attempt_id,
         }
+
+    async def _record_attempt(self, tenant_id: str, pending: PendingAuthorization, outcome: CallbackOutcome) -> CallbackOutcome:
+        """Keep how a sign-in ended for ``attempt_result`` (status and error code only), for
+        as long as a sign-in may take, and mark the outcome for the callback page."""
+        outcome.opened_outside = pending.opened_outside
+        if pending.attempt_id:
+            result: dict[str, Any] = {
+                "server_id": pending.server_id,
+                "actor_user_id": pending.actor_user_id,
+                "status": outcome.status,
+                "expires_at": self._clock() + STATE_TTL_S,
+            }
+            if outcome.status != "connected":
+                result["error"] = outcome.error or "sign_in_failed"
+            await self._persistence.set_config(tenant_id, attempt_key(pending.attempt_id), result)
+        return outcome
+
+    async def attempt_result(self, tenant_id: str, attempt_id: str, *, caller: str | None) -> dict[str, Any] | None:
+        """How a started sign-in stands: ``{"status": "pending"|"connected"|"failed",
+        "server_id", "error"?}``, or None when there is no such attempt (unknown, expired, or
+        started by someone else: a per-person sign-in is only ever its owner's to ask about)."""
+        if not attempt_id or len(attempt_id) > 64:
+            return None
+        raw = await self._persistence.get_config(tenant_id, attempt_key(attempt_id))
+        if not isinstance(raw, dict):
+            return None
+        if float(raw.get("expires_at") or 0) <= self._clock():
+            await self._persistence.delete_config(tenant_id, attempt_key(attempt_id))
+            return None
+        actor = raw.get("actor_user_id")
+        if actor is not None and caller is not None and caller != actor:
+            return None
+        result: dict[str, Any] = {"status": raw.get("status") or "pending", "server_id": raw.get("server_id")}
+        if raw.get("error"):
+            result["error"] = raw["error"]
+        return result
+
+    async def _purge_attempts(self, tenant_id: str) -> None:
+        now = self._clock()
+        for key in await self._persistence.list_config_keys(tenant_id, prefix=ATTEMPT_KEY_PREFIX):
+            raw = await self._persistence.get_config(tenant_id, key)
+            if not isinstance(raw, dict) or float(raw.get("expires_at") or 0) <= now:
+                await self._persistence.delete_config(tenant_id, key)
 
     @staticmethod
     def sign_in_subject(manifest: Any, *, actor_user_id: str | None, subject: str | None = None) -> str:
@@ -2314,12 +2389,16 @@ class McpOAuthManager:
         try:
             manifest = await self._load_manifest(tenant_id, pending.server_id)
         except McpOAuthNotFoundError:
-            return CallbackOutcome(
-                status="failed",
-                server_id=pending.server_id,
-                app_origin=pending.app_origin,
-                error="server_removed",
-                message="This MCP server was removed from Automailic while you were signing in.",
+            return await self._record_attempt(
+                tenant_id,
+                pending,
+                CallbackOutcome(
+                    status="failed",
+                    server_id=pending.server_id,
+                    app_origin=pending.app_origin,
+                    error="server_removed",
+                    message="This MCP server was removed from Automailic while you were signing in.",
+                ),
             )
         name = await self.display_name(tenant_id, manifest)
         outcome_base = {"server_id": manifest.id, "server_name": name, "app_origin": pending.app_origin}
@@ -2450,7 +2529,9 @@ class McpOAuthManager:
                 wake=False,
             )
         logger.info("mcp oauth: sign-in for %s/%s failed (%s)", tenant_id, manifest.id, error)
-        return CallbackOutcome(status="failed", error=error, message=message, session_problem=session, **base)
+        return await self._record_attempt(
+            tenant_id, pending, CallbackOutcome(status="failed", error=error, message=message, session_problem=session, **base)
+        )
 
     async def _on_connected(
         self,
@@ -2532,7 +2613,7 @@ class McpOAuthManager:
                 await self._activate_server_skill(tenant_id, conversation_id, manifest.id)
             await self._append_event(tenant_id, conversation_id, "mcp.oauth_connected", payload, wake=True)
         logger.info("mcp oauth: %s/%s%s connected (%d tools)", tenant_id, manifest.id, _who(subject), tool_count)
-        return CallbackOutcome(
+        outcome = CallbackOutcome(
             status="connected",
             server_id=manifest.id,
             server_name=name,
@@ -2542,6 +2623,7 @@ class McpOAuthManager:
             tools=tool_count,
             scopes=list(tokens.scopes),
         )
+        return await self._record_attempt(tenant_id, pending, outcome) if pending is not None else outcome
 
     # --- account identity (display only; never used for a decision) ---------------------
 

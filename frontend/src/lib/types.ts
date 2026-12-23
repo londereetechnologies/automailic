@@ -685,6 +685,16 @@ export interface McpServerSummary {
 export interface McpOAuthStartResponse {
   authorization_url: string;
   expires_at?: string | null;
+  // GET /api/mcp/oauth/attempts/{attempt_id} reports how this sign-in ended (older servers
+  // don't send it).
+  attempt_id?: string;
+}
+
+// GET /api/mcp/oauth/attempts/{id}
+export interface McpOAuthAttemptResult {
+  status: "pending" | "connected" | "failed";
+  server_id: string;
+  error?: string;
 }
 
 // POST /api/mcp/servers/{id}/oauth/disconnect
