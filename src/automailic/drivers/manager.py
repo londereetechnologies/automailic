@@ -32,6 +32,9 @@ from automailic.persistence.base import SyncPersistenceDriver
 
 logger = logging.getLogger(__name__)
 
+#: How long to wait for the call in progress on a shared connection.
+_BUSY_SECONDS = 5.0
+
 
 class DriverManagerModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -280,14 +283,51 @@ class AsyncPersistedMailboxDriverManager:
         cached = self._manager._drivers.get(cache_key)
         if cached is not None and cached.is_connected():
             return self._with_fallback(tenant_id, ensure_async_email_driver(cached))
-        # One connect per mailbox at a time: requests arriving together at startup must
-        # share one connection, not each open (and orphan) their own.
-        locks = self._manager.__dict__.setdefault("_connect_locks", {})
-        async with locks.setdefault((id(asyncio.get_running_loop()), cache_key), asyncio.Lock()):
+        async with self._connect_lock(cache_key):
             cached = self._manager._drivers.get(cache_key)
             if cached is not None and cached.is_connected():
                 return self._with_fallback(tenant_id, ensure_async_email_driver(cached))
             return await self._connect_driver(tenant_id, mailbox_id, cache_key)
+
+    def _connect_lock(self, cache_key: tuple[str, str]) -> asyncio.Lock:
+        """One connect per mailbox at a time: requests arriving together at startup must
+        share one connection, not each open (and orphan) their own."""
+        locks = self._manager.__dict__.setdefault("_connect_locks", {})
+        return locks.setdefault((id(asyncio.get_running_loop()), cache_key), asyncio.Lock())
+
+    async def check_connection(self, tenant_id: str, mailbox_id: str) -> None:
+        """Prove the stored settings and credentials work by signing in with them; raises
+        what the sign-in raised.
+
+        The sign-in happens on a connection of its own. The shared one may be in the middle
+        of a mail catch-up or an agent's tool call, and dropping it for a check breaks that
+        work. It is replaced only when it needs to be: the stored login changed since it
+        connected, or it no longer answers."""
+        cache_key = (tenant_id, mailbox_id)
+        async with self._connect_lock(cache_key):
+            shared = self._manager._drivers.get(cache_key)
+            if shared is None or not shared.is_connected():
+                await self._connect_driver(tenant_id, mailbox_id, cache_key)
+                return
+            probe, credentials = await asyncio.to_thread(
+                self._manager.build_unconnected_driver, tenant_id, mailbox_id
+            )
+            try:
+                await _connect(probe, credentials)
+            except BaseException:
+                if probe is not shared:
+                    await _release(probe)
+                raise
+            if probe is shared:  # a builder that hands out one driver object
+                return
+            if _same_login(probe, shared) and await _still_usable(shared):
+                await _release(probe)
+                return
+            self._manager._drivers[cache_key] = probe
+            replaced = [shared, self._bulk.pop(cache_key, None)]
+        for driver in replaced:
+            if driver is not None:
+                await _release(driver)
 
     async def _connect_driver(self, tenant_id: str, mailbox_id: str, cache_key: tuple[str, str]) -> AsyncEmailDriver:
         # Build off the event loop (config + credential reads hit sync persistence),
@@ -296,10 +336,7 @@ class AsyncPersistedMailboxDriverManager:
         driver, credentials = await asyncio.to_thread(
             self._manager.build_unconnected_driver, tenant_id, mailbox_id
         )
-        if inspect.iscoroutinefunction(driver.connect):
-            await driver.connect(credentials)
-        else:
-            await asyncio.to_thread(driver.connect, credentials)
+        await _connect(driver, credentials)
         self._manager._drivers[cache_key] = driver
         return self._with_fallback(tenant_id, ensure_async_email_driver(driver))
 
@@ -344,7 +381,7 @@ class AsyncPersistedMailboxDriverManager:
             if inspect.iscoroutinefunction(driver.disconnect):
                 await driver.disconnect()
             else:
-                await asyncio.to_thread(driver.disconnect)
+                await asyncio.to_thread(_disconnect_between_calls, driver)
 
     async def close(self) -> None:
         for tenant_id, mailbox_id in {*self._manager._drivers, *self._bulk}:
@@ -402,13 +439,57 @@ async def _answers(driver: Any) -> bool:
     try:
         await ensure_async_email_driver(driver).health_check()
     except Exception:  # noqa: BLE001 - any failure means: reconnect
-        logger.warning("bulk mail connection stopped answering; reconnecting", exc_info=True)
+        logger.warning("mail connection stopped answering; reconnecting", exc_info=True)
         return False
     return True
 
 
 def _quietly_disconnect(driver: Any) -> None:
     try:
-        driver.disconnect()
+        _disconnect_between_calls(driver)
     except Exception:  # noqa: BLE001 - the connection is already broken
         pass
+
+
+async def _connect(driver: Any, credentials: CredentialBundle) -> None:
+    if inspect.iscoroutinefunction(driver.connect):
+        await driver.connect(credentials)
+    else:
+        await asyncio.to_thread(driver.connect, credentials)
+
+
+def _same_login(one: Any, other: Any) -> bool:
+    """Whether two drivers were connected with the same settings and credentials."""
+    return all(
+        getattr(one, name, None) == getattr(other, name, None) for name in ("_config", "_credentials")
+    )
+
+
+async def _still_usable(shared: Any) -> bool:
+    """Whether to keep the shared connection. Only a connection-bound driver (IMAP) can go
+    dead while it says it is connected. One too busy to answer in time is in use: keep it."""
+    if not hasattr(shared, "serial_lock"):
+        return True
+    try:
+        return await asyncio.wait_for(_answers(shared), timeout=_BUSY_SECONDS)
+    except TimeoutError:
+        return True
+
+
+async def _release(driver: Any) -> None:
+    """Let go of a driver that is no longer handed out. An API driver (Gmail API, Graph)
+    holds no connection, and disconnecting it would fail the calls still using it."""
+    if not inspect.iscoroutinefunction(driver.disconnect):
+        await asyncio.to_thread(_quietly_disconnect, driver)
+
+
+def _disconnect_between_calls(driver: Any) -> None:
+    """Disconnect once the call in progress on this connection is done. Logging out in the
+    middle of one mixes the two replies up. A call that hangs doesn't hold this up for long."""
+    lock = getattr(driver, "serial_lock", None)
+    held = lock is not None and lock.acquire(timeout=_BUSY_SECONDS)
+    try:
+        driver.disconnect()
+    finally:
+        if held:
+            lock.release()

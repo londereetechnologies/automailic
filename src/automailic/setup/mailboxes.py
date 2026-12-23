@@ -217,7 +217,8 @@ class MailboxSetupMixin:
     async def healthcheck_mailbox(
         self, tenant_id: str, mailbox_id: str | None = None
     ) -> dict[str, Any]:
-        """Open a live connection to the mailbox and report whether it authenticates.
+        """Sign in to the mailbox and report whether that works. Mail work already running on
+        the shared connection is left alone (see ``check_connection``).
 
         Reuses the real connect path (IMAP login + SMTP login for imap_smtp), so a
         pass means the stored host/port/credentials actually work — not merely that a
@@ -246,7 +247,7 @@ class MailboxSetupMixin:
             }
 
         try:
-            await self._driver_manager.get_driver(tenant_id, mailbox.id, force_reconnect=True)
+            await self._driver_manager.check_connection(tenant_id, mailbox.id)
         except Exception as exc:  # noqa: BLE001 — surface any driver/connect failure to the caller
             return {
                 "mailbox_id": mailbox.id,

@@ -146,10 +146,16 @@ def build_runtime_services(
     conversation_manager.set_copier(_program_copier(active_driver_manager))
     conversation_manager.set_marker(_program_marker(active_driver_manager))
     from automailic.delayed_actions import DelayedActionService, DelayedActionStore, delayed_actions_path_for
+    from automailic.ingest.contract import get_handoff
+
+    async def _mail_handed_off(tenant_id: str) -> bool:
+        return await get_handoff(async_persistence, tenant_id) is not None
 
     delayed_action_service = DelayedActionService(
-        DelayedActionStore(delayed_actions_path_for(persistence)), active_driver_manager
+        DelayedActionStore(delayed_actions_path_for(persistence)), active_driver_manager, handed_off=_mail_handed_off
     )
+    # What `later:` is still waiting to do moves with the mailbox (docs/migration.md).
+    backup_service.set_delayed_actions(delayed_action_service.store)
     conversation_manager.set_delayed_actions(delayed_action_service)
     tool_registry.set_readiness_provider(
         build_tool_readiness(async_persistence, active_driver_manager)

@@ -32,6 +32,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Opening Connections (or any other connection check) no longer interrupts a mail catch-up. The
+  check signs in on a connection of its own; the shared one is replaced only when the login
+  changed or it stopped answering.
+- After `automailic migrate export`, the old deployment no longer carries out `later:` actions
+  (scheduled deletes, archives, moves). They travel in the bundle, and the new deployment runs them.
 - Setting up a second mailbox no longer overwrites the first: a different address gets its own
   mailbox, within the person's allowance.
 - Setting up a mailbox by asking the assistant now needs the same permission as the settings API.
