@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
   deployment stops processing until `migrate resume`. The API offers the same through
   `POST /api/backups/export` (`"scope": "migration"`, optional `"handoff": true`) and
   `POST /api/backups/handoff/resume`. See `docs/migration.md`.
+- Signing in to a hosted MCP server works from the desktop app, which opens the sign-in in the
+  system browser, and no longer depends on the sign-in window reporting back: the UI also asks the
+  server how the sign-in ended (`GET /api/mcp/oauth/attempts/{attempt_id}`).
 
 ### Fixed
 

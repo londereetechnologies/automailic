@@ -124,6 +124,7 @@ async def _seed_source(source) -> None:
     # Host-bound state that must not travel.
     await p.set_config(source.tenant_id, "secure_input.request.abc", {"pending": True})
     await p.set_config(source.tenant_id, "appsession.xyz", {"user": "local-user"})
+    await p.set_config(source.tenant_id, "mcp.oauth_attempt.abc", {"server_id": "figma", "status": "pending"})
     await WatchStateStore(p).put(
         source.tenant_id,
         WatchState(
@@ -170,6 +171,7 @@ def test_migration_round_trip_rehomes_and_reencrypts(tmp_path) -> None:
         keys = {entry["key"] for entry in payload["config"]}
         assert "security.dek.wrapped" not in keys
         assert "secure_input.request.abc" not in keys and "appsession.xyz" not in keys
+        assert "mcp.oauth_attempt.abc" not in keys
 
         result = await target.backup.import_archive(target.tenant_id, blob, PASSPHRASE)
         assert result["kind"] == "migration"

@@ -117,13 +117,15 @@ sign-in/refresh problem; present alongside `connected` when a later attempt fail
 still works). A step-up request (insufficient scope) shows `needs_sign_in` while the existing token
 keeps working for what it already covers.
 
-`POST /api/mcp/servers/{server_id}/oauth/start` with `{}` or `{"conversation_id": "…"}` (anything
+`POST /api/mcp/servers/{server_id}/oauth/start` with `{}`, or with `"conversation_id": "…"` and/or
+`"opened_outside": true` (the sign-in opens in the system browser, as in the desktop app) (anything
 else is a 422; the conversation must exist in the tenant — 404 — and the caller must be able to act
 on it — 403, Domain 14 `ConversationVisibility.require_actionable`) →
 
 ```json
 {"authorization_url": "https://auth.example.com/authorize?response_type=code&client_id=…&redirect_uri=…&state=…&code_challenge=…&code_challenge_method=S256&resource=https%3A%2F%2Fmcp.example.com%2Fmcp&scope=content.read+openid+email+profile&nonce=…",
- "expires_at": "2026-09-26T21:57:53+00:00"}
+ "expires_at": "2026-09-26T21:57:53+00:00",
+ "attempt_id": "…"}
 ```
 
 `redirect_uri` = `<Origin of this request>/api/mcp/oauth/callback` when that Origin is a loopback
@@ -142,7 +144,14 @@ address bar, posts `{"type": "automailic:mcp-oauth", "server_id", "status": "con
 "error"?}` on a same-origin `BroadcastChannel("automailic:mcp-oauth")`, then — with an opener —
 `postMessage`s it to the recorded app origin (never `*`) and closes; without an opener (same-tab
 flow, or a provider whose COOP severed it) it returns to the `returnUrl` the UI stashed in
-`sessionStorage["automailic.mcp_oauth.pending"]` (same origin only), else `/ui`.
+`sessionStorage["automailic.mcp_oauth.pending"]` (same origin only), else `/ui`. For a sign-in
+`opened_outside`, the page posts nothing and doesn't load the app: it says to return to Automailic.
+
+`GET /api/mcp/oauth/attempts/{attempt_id}` → `{"status": "pending"|"connected"|"failed",
+"server_id", "error"?}` (`no-store`): how a started sign-in stands, for when the callback page can't
+message the UI (the system browser, or a provider that severed `window.opener`). It gives an error
+code, never the provider's text. 404 for an unknown or expired attempt (10 minutes), or one that
+someone else started. The UI polls it while it waits, alongside listening for the message.
 
 **Session problems.** The callback path is exempt from the session gate's JSON 401
 (`_AUTH_EXEMPT_PREFIXES`); the route enforces the session itself. When sessions are enforced and the
@@ -272,6 +281,7 @@ A refresh that returns an id_token updates the label.
 | `mcp.secret.oauth.<server_id>.tokens` | access/refresh token, expiry, granted scopes, client id, issuer, token/revocation endpoints, resource, account label | encrypted (vault: `mcp.secret.*`) |
 | `mcp.secret.oauth.<server_id>.clients` | DCR registrations by `client_id` (incl. any client secret) | encrypted |
 | `mcp.secret.oauth_state.<sha256(state)>` | pending sign-in: PKCE verifier, tenant/server/user/conversation, redirect URI, app origin, 10-min expiry | encrypted |
+| `mcp.oauth_attempt.<attempt_id>` | one started sign-in's result: server, who started it, status, error code, 10-min expiry; left out of migration bundles | plaintext (no secrets) |
 | `mcp.secret.<server_id>.oauth_client_secret` | a pre-registered client secret (secure input) | encrypted |
 | `mcp.oauth.<server_id>` | status, reason, account (+ source), granted/required scopes, error, discovery cache, `resource_name`, `last_checked_at` / `next_check_at`, `signed_out`, generation, waiting conversations, `token` facts (`expires_at`, `renewable`, `scopes`, `issuer`, `account` — never a token) | plaintext (no secrets) |
 
@@ -535,6 +545,9 @@ servers.
 
 ## Limitations / next
 
+- **System-browser sign-in with enforced sessions.** The callback needs an Automailic session in the
+  browser that completes the sign-in, and the system browser usually has none. So the desktop app
+  can sign in to tools against a local server, but not yet against one that enforces sessions.
 - The tool call id isn't in `ToolExecutionContext.metadata` yet (`tool_framework.py`), so
   `mcp.sign_in` reads it from its own `tool.call_started` event to use as the `group_id`.
 
