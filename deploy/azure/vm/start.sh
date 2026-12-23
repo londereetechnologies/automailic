@@ -8,7 +8,8 @@
 # 2. Fetch the secrets from the customer's Key Vault with the VM's managed identity.
 # 3. Refuse to run an image that isn't pinned by digest or isn't signed by the expected
 #    release workflow (cosign keyless verification).
-# 4. Start the app and Caddy (TLS) with docker compose.
+# 4. Start the app and its front end with docker compose: Caddy (accessMode "public", HTTPS on
+#    the internet) or Tailscale (accessMode "tailscale", HTTPS only inside your tailnet).
 #
 # Secrets are written only to /run (tmpfs, root-only) and are never printed.
 set -euo pipefail
@@ -19,6 +20,8 @@ RUN_DIR=/run/automailic
 ENV_FILE=$RUN_DIR/automailic.env
 COMPOSE_FILE=/etc/automailic/compose.yaml
 CADDY_IP=172.31.255.2
+TAILSCALE_IP=172.31.255.4
+TAILSCALE_STATE=/srv/automailic/tailscale
 
 log() { echo "automailic-start: $*" >&2; }
 die() { log "$*"; exit 1; }
@@ -36,11 +39,25 @@ caddy_image=$(tag automailic-caddy-image)
 hostname=$(tag automailic-hostname)
 vault=$(tag automailic-key-vault)
 identity_resource_id=$(tag automailic-identity-resource-id)
+access_mode=$(tag automailic-access-mode)
+access_mode=${access_mode:-public}
+tailscale_image=$(tag automailic-tailscale-image)
+google_client_id=$(tag automailic-google-client-id)
+entra_client_id=$(tag automailic-entra-client-id)
+entra_tenant_id=$(tag automailic-entra-tenant-id)
 
 [[ "$image" == *@sha256:* ]] || die "automailic-image must be pinned by digest (…@sha256:…), got '$image'"
 [[ "$caddy_image" == *@sha256:* ]] || die "automailic-caddy-image must be pinned by digest, got '$caddy_image'"
 [[ -n "$signer" && -n "$issuer" ]] || die "signer identity tags are missing"
 [[ -n "$hostname" && -n "$vault" && -n "$identity_resource_id" ]] || die "hostname, key vault or identity tag is missing"
+[[ "$access_mode" == public || "$access_mode" == tailscale ]] || die "automailic-access-mode must be public or tailscale, got '$access_mode'"
+if [[ "$access_mode" == tailscale ]]; then
+  [[ "$tailscale_image" == *@sha256:* ]] || die "automailic-tailscale-image must be pinned by digest, got '$tailscale_image'"
+  [[ "$hostname" == *.ts.net ]] || die "in tailscale mode the hostname must be <machine>.<tailnet>.ts.net, got '$hostname' (set tailnetDnsName)"
+fi
+# The container always enforces sign-in, so it needs at least one way to sign in.
+[[ -n "$google_client_id" || ( -n "$entra_client_id" && -n "$entra_tenant_id" ) ]] \
+  || die "no sign-in configured: set googleClientId, or entraClientId + entraTenantId"
 identity_param=$(jq -rn --arg id "$identity_resource_id" '$id | @uri')
 
 # --- Key Vault (managed identity). A new role assignment can take a few minutes to apply, so
@@ -74,6 +91,16 @@ for attempt in $(seq 1 30); do
 done
 [[ -n "$master_key" ]] || die "secret 'automailic-master-key' is missing from Key Vault '$vault'; refusing to start (the app would otherwise mint an unprotected key file on the data disk)"
 llm_api_key=$(get_secret automailic-llm-api-key) || die "could not read 'automailic-llm-api-key' from Key Vault"
+tailscale_auth_key=""
+if [[ "$access_mode" == tailscale ]]; then
+  mkdir -p "$TAILSCALE_STATE"
+  chmod 700 "$TAILSCALE_STATE"
+  tailscale_auth_key=$(get_secret automailic-tailscale-auth-key) || die "could not read 'automailic-tailscale-auth-key' from Key Vault"
+  # The key is needed only until the node has joined: its identity then lives on the data disk.
+  if [[ -z "$tailscale_auth_key" && -z "$(ls -A "$TAILSCALE_STATE")" ]]; then
+    die "this VM has not joined your tailnet yet and Key Vault has no 'automailic-tailscale-auth-key'"
+  fi
+fi
 
 # --- Signature check. Digest-pinned, so what is verified is exactly what is pulled and run.
 cosign verify "$image" \
@@ -85,8 +112,15 @@ log "signature verified for $image"
 # --- Environment for the app container (docs/container-deployment.md §1 "Settings").
 graph_push_url=""
 if [[ "$(tag automailic-graph-push)" == "true" ]]; then
-  graph_push_url="https://${hostname}/api/mail/webhooks/graph"
+  if [[ "$access_mode" == tailscale ]]; then
+    # Microsoft can't reach a tailnet-only server; mail is polled instead.
+    log "Graph push is off in tailscale mode (the server is not reachable from the internet)"
+  else
+    graph_push_url="https://${hostname}/api/mail/webhooks/graph"
+  fi
 fi
+proxy_ip=$CADDY_IP
+[[ "$access_mode" == public ]] || proxy_ip=$TAILSCALE_IP
 
 write_var() {
   local value=$2
@@ -97,9 +131,10 @@ write_var() {
 {
   write_var AUTOMAILIC_MASTER_KEY "$master_key"
   write_var AUTOMAILIC_TLS_TERMINATED_BY_PROXY 1
-  write_var AUTOMAILIC_FORWARDED_ALLOW_IPS "$CADDY_IP"
-  write_var AUTOMAILIC_ENTRA_CLIENT_ID "$(tag automailic-entra-client-id)"
-  write_var AUTOMAILIC_ENTRA_TENANT_ID "$(tag automailic-entra-tenant-id)"
+  write_var AUTOMAILIC_FORWARDED_ALLOW_IPS "$proxy_ip"
+  [[ -z "$entra_client_id" ]] || write_var AUTOMAILIC_ENTRA_CLIENT_ID "$entra_client_id"
+  [[ -z "$entra_tenant_id" ]] || write_var AUTOMAILIC_ENTRA_TENANT_ID "$entra_tenant_id"
+  [[ -z "$google_client_id" ]] || write_var AUTOMAILIC_GOOGLE_CLIENT_ID "$google_client_id"
   write_var AUTOMAILIC_OWNER_EMAIL "$(tag automailic-owner-email)"
   [[ -z "$(tag automailic-agent-base-url)" ]] || write_var AUTOMAILIC_AGENT_BASE_URL "$(tag automailic-agent-base-url)"
   [[ -z "$(tag automailic-agent-model)" ]] || write_var AUTOMAILIC_AGENT_MODEL "$(tag automailic-agent-model)"
@@ -107,8 +142,27 @@ write_var() {
   [[ -z "$graph_push_url" ]] || write_var AUTOMAILIC_MAIL_WATCH_NOTIFICATION_URL "$graph_push_url"
 } > "$ENV_FILE.tmp"
 mv "$ENV_FILE.tmp" "$ENV_FILE"
-unset master_key llm_api_key token
 
-export AUTOMAILIC_IMAGE=$image CADDY_IMAGE=$caddy_image AUTOMAILIC_HOSTNAME=$hostname
-docker compose -f "$COMPOSE_FILE" up -d --pull missing --remove-orphans
-log "started $image at https://${hostname}"
+# --- Tailscale: join the tailnet (first start only) and serve HTTPS on the tailnet name.
+# Userspace networking: the container needs no extra capabilities and no /dev/net/tun.
+{
+  if [[ "$access_mode" == tailscale ]]; then
+    write_var TS_HOSTNAME "$(tag automailic-tailscale-machine-name)"
+    [[ -z "$tailscale_auth_key" ]] || write_var TS_AUTHKEY "$tailscale_auth_key"
+  fi
+} > "$RUN_DIR/tailscale.env.tmp"
+mv "$RUN_DIR/tailscale.env.tmp" "$RUN_DIR/tailscale.env"
+# ${TS_CERT_DOMAIN} is filled in by the Tailscale container with this node's tailnet name.
+cat > "$RUN_DIR/tailscale-serve.json" <<'JSON'
+{"TCP": {"443": {"HTTPS": true}},
+ "Web": {"${TS_CERT_DOMAIN}:443": {"Handlers": {"/": {"Proxy": "http://172.31.255.3:3000"}}}}}
+JSON
+unset master_key llm_api_key token tailscale_auth_key
+
+export AUTOMAILIC_IMAGE=$image CADDY_IMAGE=$caddy_image TAILSCALE_IMAGE=$tailscale_image AUTOMAILIC_HOSTNAME=$hostname
+# Switching modes: stop the other mode's front end first (it is in an inactive profile, so
+# --remove-orphans would leave it running).
+docker compose -f "$COMPOSE_FILE" --profile public --profile tailscale stop \
+  "$([[ "$access_mode" == public ]] && echo tailscale || echo caddy)" 2>/dev/null || true
+COMPOSE_PROFILES=$access_mode docker compose -f "$COMPOSE_FILE" up -d --pull missing --remove-orphans
+log "started $image at https://${hostname} (access: $access_mode)"

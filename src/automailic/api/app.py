@@ -96,6 +96,7 @@ from automailic.auth import (
     AppSessionRecord,
     AppSessionService,
     GoogleIdentityVerifier,
+    GoogleSignInVerifier,
     IdentityVerifier,
     MicrosoftGraphVerifier,
     Principal,
@@ -371,8 +372,28 @@ def create_app(
         identity_verifiers=resolved_verifiers,
         trusted_microsoft_apps=issuer_resolver,
     )
+    # Signing in to Automailic itself with Google is pinned to the operator's own OAuth
+    # clients: the web UI's (AUTOMAILIC_GOOGLE_CLIENT_ID, ID tokens) and the desktop app's
+    # (AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_ID, access tokens). With neither, Google is refused.
+    # The plugin path above keeps the access-token verifier: there the token comes from the
+    # Gmail add-on host and is matched to a user who already has a session.
+    login_verifiers = dict(resolved_verifiers)
+    if identity_verifiers is None:
+        desktop_google = resolved_settings.desktop_oauth.get("google")
+        google_clients = [
+            cid
+            for cid in (
+                resolved_settings.google_sign_in_client_id,
+                desktop_google.client_id if desktop_google is not None else None,
+            )
+            if cid
+        ]
+        if google_clients:
+            login_verifiers["google"] = GoogleSignInVerifier(HttpxAsyncClient(), google_clients)
+        else:
+            login_verifiers.pop("google", None)
     app_auth_service = AppAuthService(
-        async_persistence, app_session_service, resolved_verifiers, trusted_microsoft_apps=issuer_resolver
+        async_persistence, app_session_service, login_verifiers, trusted_microsoft_apps=issuer_resolver
     )
     # Remembered devices: long-lived phone/desktop/browser sign-ins (automailic.devices).
     from automailic.devices import DeviceService  # noqa: PLC0415

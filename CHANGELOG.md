@@ -16,8 +16,22 @@ All notable changes to this project are documented here. The format follows
   deployment stops processing until `migrate resume`. The API offers the same through
   `POST /api/backups/export` (`"scope": "migration"`, optional `"handoff": true`) and
   `POST /api/backups/handoff/resume`. See `docs/migration.md`.
+- Sign in with Google on a server deployment: set `AUTOMAILIC_GOOGLE_CLIENT_ID` (a Google OAuth
+  "Web application" client) and the sign-in screen offers **Continue with Google**. The server
+  accepts only an ID token issued to that client ID, so a Google token minted for any other app
+  can't be replayed into the login. See `docs/container-deployment.md` §2a.
+- Azure template: `accessMode = 'tailscale'` serves Automailic only to devices on your tailnet
+  (Tailscale Serve, HTTPS on the `ts.net` name), with no app port open to the internet.
+  `googleClientId` sets up Google sign-in, and the Entra IDs are now optional. See
+  `docs/customer-hosted.md` §4.6 and `docs/private-cloud-gmail.md`.
 
 ### Fixed
+
+- `/api/auth/oauth/google` no longer accepts a Google access token issued to any app. It accepts
+  only tokens issued to the web client (`AUTOMAILIC_GOOGLE_CLIENT_ID`) or the desktop app's
+  client (`AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_ID`), and refuses Google when neither is set.
+- Azure VM: stopping the service (`systemctl stop/restart automailic`) no longer fails on the
+  compose file's required variables.
 
 - Importing a `full` backup twice no longer fails on event sequence numbers. Events already
   present are skipped.

@@ -101,6 +101,14 @@ def register(app, deps):
         desktop = {
             "providers": {name: client.model_dump(exclude_none=True) for name, client in settings.desktop_oauth.items()}
         }
+        if settings.google_sign_in_client_id:
+            # The operator's own Google OAuth client (AUTOMAILIC_GOOGLE_CLIENT_ID): the UI
+            # redirects to Google for an ID token, which the server pins to this client ID.
+            providers["google"] = {
+                "client_id": settings.google_sign_in_client_id,
+                "authority": "https://accounts.google.com",
+                "scopes": ["openid", "email", "profile"],
+            }
         if settings.entra_sign_in_client_id and settings.entra_sign_in_tenant_id:
             # The operator's own Entra app (AUTOMAILIC_ENTRA_*): a first sign-in path that
             # needs no mailbox, and the one sign-in is pinned to (identity only: User.Read).

@@ -1,5 +1,5 @@
 [Unit]
-Description=Automailic (signed container + Caddy TLS)
+Description=Automailic (signed container + Caddy or Tailscale HTTPS front end)
 Requires=docker.service
 After=docker.service network-online.target
 Wants=network-online.target
@@ -9,7 +9,9 @@ RequiresMountsFor=/srv/automailic
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/lib/automailic/start.sh
-ExecStop=/usr/bin/docker compose -f /etc/automailic/compose.yaml down
+# By project name: the compose file needs variables only start.sh sets, and this also stops the
+# front end of either profile.
+ExecStop=/usr/bin/docker compose -p automailic down
 Restart=on-failure
 RestartSec=60
 TimeoutStartSec=15min

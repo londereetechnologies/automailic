@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 
-import { fetchAuthDescriptor, fetchAuthMe, loginOauth, type AuthDescriptor } from "@/lib/api";
+import { ApiError, fetchAuthDescriptor, fetchAuthMe, loginOauth, type AuthDescriptor } from "@/lib/api";
 import { getQueryParam } from "@/lib/context";
+import { completeGoogleSignIn, googleSignInPending } from "@/lib/googleSignIn";
 import { completeSignInRedirect, signInPending } from "@/lib/msal";
 import type { UiContext } from "@/lib/types";
 import { SignInScreen } from "@/features/auth/SignInScreen";
@@ -16,6 +17,36 @@ interface AppProps {
 type GateState = "loading" | "authed" | "signin";
 
 
+// Finishing a Google redirect consumes its one-time state, so it runs once per page load and
+// every run of the gate effect (StrictMode runs it twice) shares the outcome: the error to
+// show, or null.
+let googleRedirectOutcome: Promise<string | null> | null = null;
+
+function finishGoogleRedirect(tenantId: string): Promise<string | null> {
+  googleRedirectOutcome ??= (async () => {
+    if (!googleSignInPending()) {
+      return null;
+    }
+    try {
+      const result = completeGoogleSignIn();
+      if (result) {
+        const returnTenant = new URLSearchParams(result.returnTo.split("?")[1] ?? "").get("tenantId");
+        await loginOauth("google", result.idToken, returnTenant || tenantId || undefined);
+      }
+      return null;
+    } catch (err) {
+      // The server says why it refused (e.g. "no account in this workspace for …").
+      const detail = err instanceof ApiError ? (err.payload as { detail?: unknown } | undefined)?.detail : undefined;
+      if (typeof detail === "string" && detail) {
+        return `Google sign-in was refused: ${detail}.`;
+      }
+      return err instanceof Error ? err.message : "Google sign-in failed.";
+    }
+  })();
+  return googleRedirectOutcome;
+}
+
+
 export function App({ context }: AppProps) {
   // The workspace is the only surface, but in enforced (remote) mode it sits behind a
   // session gate. In trusted mode (localhost default) the gate is a no-op and the
@@ -23,6 +54,7 @@ export function App({ context }: AppProps) {
   const tenantId = getQueryParam("tenantId") || context.default_tenant_id || "";
   const [state, setState] = useState<GateState>("loading");
   const [descriptor, setDescriptor] = useState<AuthDescriptor | null>(null);
+  const [signInError, setSignInError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -47,6 +79,14 @@ export function App({ context }: AppProps) {
           }
         } catch {
           // fall through to the auth check below — the user can retry sign-in
+        }
+      }
+
+      // Returning from a Google sign-in redirect → check it is ours, then mint our session.
+      if (desc?.providers.google?.client_id) {
+        const googleError = await finishGoogleRedirect(tenantId);
+        if (googleError && !cancelled) {
+          setSignInError(googleError);
         }
       }
 
@@ -82,7 +122,7 @@ export function App({ context }: AppProps) {
     );
   }
   if (state === "signin") {
-    return <SignInScreen descriptor={descriptor} />;
+    return <SignInScreen descriptor={descriptor} initialError={signInError} />;
   }
   return <WorkspacePage context={context} />;
 }

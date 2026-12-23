@@ -1,7 +1,11 @@
-# Automailic on the customer's VM: the app, and Caddy in front of it for HTTPS (automatic
-# Let's Encrypt certificate for AUTOMAILIC_HOSTNAME). start.sh supplies the three variables
-# below and the env file; both images are pinned by digest and the app image is
-# signature-checked before this file is used.
+# Automailic on the customer's VM: the app, and one front end for HTTPS, picked by the compose
+# profile start.sh sets from the access mode:
+#   * "public":    Caddy, with an automatic Let's Encrypt certificate for AUTOMAILIC_HOSTNAME,
+#                  on ports 80/443 of the VM;
+#   * "tailscale": Tailscale Serve, HTTPS on <machine>.<tailnet>.ts.net, reachable only from
+#                  devices on your tailnet. Publishes no port on the VM.
+# start.sh supplies the variables below and the env files; every image is pinned by digest and
+# the app image is signature-checked before this file is used.
 name: automailic
 
 services:
@@ -26,6 +30,7 @@ services:
 
   caddy:
     image: ${CADDY_IMAGE:?}
+    profiles: [public]
     command: ["caddy", "reverse-proxy", "--from", "${AUTOMAILIC_HOSTNAME:?}", "--to", "automailic:3000"]
     restart: unless-stopped
     read_only: true
@@ -44,6 +49,34 @@ services:
     networks:
       edge:
         ipv4_address: 172.31.255.2
+    depends_on:
+      - automailic
+    logging:
+      driver: local
+
+  tailscale:
+    image: ${TAILSCALE_IMAGE:?}
+    profiles: [tailscale]
+    env_file: /run/automailic/tailscale.env
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_AUTH_ONCE: "true"
+      TS_SERVE_CONFIG: /config/serve.json
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      # The node's identity: keeps the same tailnet name across restarts and redeploys.
+      - /srv/automailic/tailscale:/var/lib/tailscale
+      - /run/automailic/tailscale-serve.json:/config/serve.json:ro
+    networks:
+      edge:
+        ipv4_address: 172.31.255.4
     depends_on:
       - automailic
     logging:
