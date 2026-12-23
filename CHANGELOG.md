@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-23
+
+First public release.
+
 ### Added
 
 - `automailic migrate export / import / resume`: move a workspace between deployments (laptop ↔
@@ -69,7 +73,3 @@ All notable changes to this project are documented here. The format follows
   keychain entry, the previously trusted local CA, and `autocomms-backup` archives are used in
   place. Nothing is moved or rewritten.
 - `autocomms` remains as a deprecated CLI alias until 0.2.
-
-## [0.1.0]
-
-First public release.
