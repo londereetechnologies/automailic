@@ -21,6 +21,8 @@ param dnsLabel = 'acme-automailic'
 // param googleClientId = '1234567890-abc.apps.googleusercontent.com'
 param entraTenantId = '00000000-0000-0000-0000-000000000000'
 param entraClientId = '00000000-0000-0000-0000-000000000000'
+// To connect mailboxes by signing in to them, also pass googleClientSecret / entraClientSecret on
+// the command line (never in this file); see docs/container-deployment.md §2b.
 param ownerEmail = 'you@example.com'
 
 // param agentBaseUrl = 'https://api.anthropic.com'

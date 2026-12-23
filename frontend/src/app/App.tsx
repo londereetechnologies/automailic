@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { ApiError, fetchAuthDescriptor, fetchAuthMe, loginOauth, type AuthDescriptor } from "@/lib/api";
 import { getQueryParam } from "@/lib/context";
 import { completeGoogleSignIn, googleSignInPending } from "@/lib/googleSignIn";
+import { connectFirstMailbox } from "@/lib/mailboxConnect";
 import { completeSignInRedirect, signInPending } from "@/lib/msal";
 import type { UiContext } from "@/lib/types";
 import { SignInScreen } from "@/features/auth/SignInScreen";
@@ -20,6 +21,9 @@ type GateState = "loading" | "authed" | "signin";
 // Finishing a Google redirect consumes its one-time state, so it runs once per page load and
 // every run of the gate effect (StrictMode runs it twice) shares the outcome: the error to
 // show, or null.
+// Likewise once per page load: the jump from a new account to connecting its first mailbox.
+let firstMailbox: Promise<boolean> | null = null;
+
 let googleRedirectOutcome: Promise<string | null> | null = null;
 
 function finishGoogleRedirect(tenantId: string): Promise<string | null> {
@@ -100,6 +104,10 @@ export function App({ context }: AppProps) {
       // Enforced mode: render the workspace only with a valid session.
       try {
         await fetchAuthMe();
+        firstMailbox ??= connectFirstMailbox(tenantId || undefined);
+        if (await firstMailbox) {
+          return; // on the way to Google or Microsoft
+        }
         if (!cancelled) {
           setState("authed");
         }

@@ -95,6 +95,14 @@ param agentModel string = ''
 @secure()
 param masterKey string = ''
 
+@description('Optional: that Google client\'s secret, stored in Key Vault. Lets people connect a Gmail mailbox by signing in to it. Leave empty to keep the stored one.')
+@secure()
+param googleClientSecret string = ''
+
+@description('Optional: a client secret of that Entra app, stored in Key Vault. Lets people connect a Microsoft 365 mailbox by signing in to it. Leave empty to keep the stored one.')
+@secure()
+param entraClientSecret string = ''
+
 @description('Optional model API key, stored in Key Vault. Leave empty to keep the stored one, or to enter the key in the web UI instead.')
 @secure()
 param llmApiKey string = ''
@@ -213,6 +221,24 @@ resource llmApiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!e
   properties: {
     value: llmApiKey
     contentType: 'Model provider API key'
+  }
+}
+
+resource googleClientSecretSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(googleClientSecret)) {
+  parent: vault
+  name: 'automailic-google-client-secret'
+  properties: {
+    value: googleClientSecret
+    contentType: 'Google OAuth client secret (connecting mailboxes)'
+  }
+}
+
+resource entraClientSecretSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(entraClientSecret)) {
+  parent: vault
+  name: 'automailic-entra-client-secret'
+  properties: {
+    value: entraClientSecret
+    contentType: 'Entra app client secret (connecting mailboxes)'
   }
 }
 
@@ -488,6 +514,9 @@ output url string = 'https://${hostname}/ui'
 
 @description('Register this exact URI on your sign-in app: the Google client\'s "Authorized redirect URIs" and/or the Entra app\'s Single-page application platform.')
 output signInRedirectUri string = 'https://${hostname}/ui'
+
+@description('For connecting mailboxes: also register this URI, on the same Google client and/or on the Entra app\'s Web platform (not Single-page application).')
+output mailboxRedirectUri string = 'https://${hostname}/auth/mailbox/callback'
 
 @description('Google client only: the "Authorized JavaScript origins" entry.')
 output signInOrigin string = 'https://${hostname}'

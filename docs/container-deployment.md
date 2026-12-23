@@ -38,6 +38,7 @@ What the image does for you:
 | `AUTOMAILIC_MASTER_KEY` | Encryption root (base64, 32 bytes: `openssl rand -base64 32`). **Set it**, and keep it off the data volume. Without it a `0600` key file is minted on the volume, so a stolen volume carries its own key. |
 | `AUTOMAILIC_ENTRA_CLIENT_ID` / `AUTOMAILIC_ENTRA_TENANT_ID` | The Entra app you sign in with (§2). The tenant must be your directory ID, not `common`. |
 | `AUTOMAILIC_GOOGLE_CLIENT_ID` | A Google OAuth client you sign in with (§2a), `…apps.googleusercontent.com`. Set this, the Entra IDs, or both. |
+| `AUTOMAILIC_GOOGLE_CLIENT_SECRET`, `AUTOMAILIC_ENTRA_CLIENT_SECRET` | The same clients' secrets (optional). Each lets people connect that provider's mailbox by signing in to it (§2b). |
 | `AUTOMAILIC_OWNER_EMAIL` | The operator account; must equal the email of the Entra or Google account you sign in with. |
 | `AUTOMAILIC_TLS_TERMINATED_BY_PROXY` | `1` when a proxy/ingress terminates TLS (§3). |
 | `AUTOMAILIC_FORWARDED_ALLOW_IPS` | The proxy's address(es) or CIDR, so `X-Forwarded-*` and real client IPs are honoured. Never `*`. |
@@ -94,6 +95,43 @@ This is the Google counterpart of the Entra pin above: a Google token issued to 
 can't be replayed here. As with Entra, the verified address must also belong to a user or
 mailbox in the workspace, so any other Google account is refused even if it reaches the page.
 With neither client ID set, Google sign-in is refused.
+
+## 2b. Connect mailboxes by signing in to them
+
+With a client secret set, **Connections → Mailboxes** offers **Add Gmail** / **Add Outlook**. You
+approve access at Google or Microsoft, and the server keeps a refresh token, so there is no app
+password to create. One account can hold several mailboxes, for example a work Microsoft 365
+mailbox and a personal Gmail one. Either login then opens that same account.
+
+**Setup**, on the clients from §2 and §2a:
+
+| | Google client | Entra app |
+|---|---|---|
+| Redirect URI | add `https://<host>/auth/mailbox/callback` | add the same URI under the **Web** platform (keep the single-page one for sign-in) |
+| Permissions | enable the **Gmail API**; add the scope `https://www.googleapis.com/auth/gmail.modify` | delegated Graph `User.Read`, `Mail.ReadWrite`, `Mail.ReadWrite.Shared`, `Mail.Send`, `Mail.Send.Shared`, `MailboxFolder.Read`, `MailboxFolder.ReadWrite`, `offline_access` |
+| Secret | `AUTOMAILIC_GOOGLE_CLIENT_SECRET` | `AUTOMAILIC_ENTRA_CLIENT_SECRET` |
+
+- **Google's Testing status ends Gmail access after 7 days.** Refresh tokens of an External app in
+  *Testing* [expire after 7 days](https://developers.google.com/identity/protocols/oauth2#expiration).
+  Set the app to **In production** for lasting access, then connect the mailbox again. Unverified,
+  it shows a warning page and is
+  [capped at 100 users](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview).
+  Offering Gmail to the public needs Google's verification.
+- **Entra** covers mailboxes in your own directory only (the app is single-tenant).
+- **Changing or renewing a client secret** (Entra secrets expire) means signing in to each
+  mailbox again: the secret is stored, encrypted, with the mailbox's credential.
+
+**Who may connect a mailbox.** The host decides how many each person may have. The default is one
+for a workspace manager and none for anyone else. Managers change their own with **−** / **+** next to
+the buttons, or anyone's with `PUT /api/mailbox-connect/allowance` `{"allowance": 2, "user_id": "…"}`.
+The limit covers every way of adding a mailbox, including asking the assistant. Reconnecting one
+doesn't count. A new account that may have a mailbox goes straight from its first sign-in to
+connecting the login it used.
+
+**What protects it** (`automailic.mailbox_connect`): the address is the one the provider verified;
+each attempt works once, for ten minutes, only for the person who started it; PKCE plus the client
+secret; a mailbox someone else connected, or one connected another way (such as an app password),
+is never taken over. Accounts are still created by the host: there is no public sign-up.
 
 ## 3. TLS shapes
 

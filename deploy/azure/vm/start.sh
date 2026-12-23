@@ -91,6 +91,15 @@ for attempt in $(seq 1 30); do
 done
 [[ -n "$master_key" ]] || die "secret 'automailic-master-key' is missing from Key Vault '$vault'; refusing to start (the app would otherwise mint an unprotected key file on the data disk)"
 llm_api_key=$(get_secret automailic-llm-api-key) || die "could not read 'automailic-llm-api-key' from Key Vault"
+# Only with the matching client ID: the app refuses a secret without one.
+google_client_secret=""
+if [[ -n "$google_client_id" ]]; then
+  google_client_secret=$(get_secret automailic-google-client-secret) || die "could not read 'automailic-google-client-secret' from Key Vault"
+fi
+entra_client_secret=""
+if [[ -n "$entra_client_id" ]]; then
+  entra_client_secret=$(get_secret automailic-entra-client-secret) || die "could not read 'automailic-entra-client-secret' from Key Vault"
+fi
 tailscale_auth_key=""
 if [[ "$access_mode" == tailscale ]]; then
   mkdir -p "$TAILSCALE_STATE"
@@ -135,6 +144,8 @@ write_var() {
   [[ -z "$entra_client_id" ]] || write_var AUTOMAILIC_ENTRA_CLIENT_ID "$entra_client_id"
   [[ -z "$entra_tenant_id" ]] || write_var AUTOMAILIC_ENTRA_TENANT_ID "$entra_tenant_id"
   [[ -z "$google_client_id" ]] || write_var AUTOMAILIC_GOOGLE_CLIENT_ID "$google_client_id"
+  [[ -z "$google_client_secret" ]] || write_var AUTOMAILIC_GOOGLE_CLIENT_SECRET "$google_client_secret"
+  [[ -z "$entra_client_secret" ]] || write_var AUTOMAILIC_ENTRA_CLIENT_SECRET "$entra_client_secret"
   write_var AUTOMAILIC_OWNER_EMAIL "$(tag automailic-owner-email)"
   [[ -z "$(tag automailic-agent-base-url)" ]] || write_var AUTOMAILIC_AGENT_BASE_URL "$(tag automailic-agent-base-url)"
   [[ -z "$(tag automailic-agent-model)" ]] || write_var AUTOMAILIC_AGENT_MODEL "$(tag automailic-agent-model)"

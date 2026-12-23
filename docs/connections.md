@@ -54,6 +54,11 @@ base64 file parameter) adds one line: *"Asks before sending files"* (muted), or 
 without asking in the … workflow"*). Files sent to outside tools ask first by default — see
 `docs/generated-attachments.md` §3b.
 
+Under the **Mailboxes** rows: **Add Gmail** / **Add Outlook** (when the server has that client's
+secret), how many mailboxes the caller may connect, and for a manager **−** / **+** to change it. A
+mailbox added this way shows **Sign in again** to its owner when its sign-in stops working. See
+`docs/container-deployment.md` §2b.
+
 Statuses: Connected · Needs sign-in · Reconnect needed · Error · Waiting for its key · Not
 connected · Turned off · Not checked yet (mailboxes). The header sums up *N need attention*.
 

@@ -609,13 +609,16 @@ async def _mailbox_row(
         can_manage = False
     provider = str(mailbox.provider or "")
     actions = ["check"]
+    server_sign_in = mailbox.settings.get("server_sign_in")  # automailic.mailbox_connect
     if can_manage and status in ("needs_sign_in", "reconnect", "error"):
-        actions.append("ask_assistant")
+        owned = caller.user_id is not None and mailbox.user_id == caller.user_id
+        actions.append("sign_in" if server_sign_in and owned else "ask_assistant")
     return {
         "kind": "mailbox",
         "id": mailbox.id,
         "address": _text(mailbox.address, 200),
         "provider": provider,
+        "server_sign_in": server_sign_in,
         "provider_label": _PROVIDER_LABELS.get(provider.lower(), _humanize(provider) or "Mailbox"),
         "owned": bool(caller.user_id) and mailbox.user_id == caller.user_id,
         "status": status,

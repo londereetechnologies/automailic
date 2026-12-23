@@ -20,6 +20,11 @@ All notable changes to this project are documented here. The format follows
   "Web application" client) and the sign-in screen offers **Continue with Google**. The server
   accepts only an ID token issued to that client ID, so a Google token minted for any other app
   can't be replayed into the login. See `docs/container-deployment.md` §2a.
+- Connect mailboxes by signing in to them: **Add Gmail** / **Add Outlook** in Connections, with no
+  app password. One account can hold several mailboxes, and any of their logins opens it. The host
+  sets how many each person may connect. Needs `AUTOMAILIC_GOOGLE_CLIENT_SECRET` and/or
+  `AUTOMAILIC_ENTRA_CLIENT_SECRET` (Azure: `googleClientSecret`, `entraClientSecret`). See
+  `docs/container-deployment.md` §2b.
 - Azure template: `accessMode = 'tailscale'` serves Automailic only to devices on your tailnet
   (Tailscale Serve, HTTPS on the `ts.net` name), with no app port open to the internet.
   `googleClientId` sets up Google sign-in, and the Entra IDs are now optional. See
@@ -27,6 +32,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Setting up a second mailbox no longer overwrites the first: a different address gets its own
+  mailbox, within the person's allowance.
+- Setting up a mailbox by asking the assistant now needs the same permission as the settings API.
+- An Entra app attached to a mailbox is trusted for sign-in only when a workspace manager owns the
+  mailbox (or it is shared). Otherwise a member could have signed in as anyone.
+- `/api/me` describes the signed-in person instead of always the workspace owner.
 - `/api/auth/oauth/google` no longer accepts a Google access token issued to any app. It accepts
   only tokens issued to the web client (`AUTOMAILIC_GOOGLE_CLIENT_ID`) or the desktop app's
   client (`AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_ID`), and refuses Google when neither is set.

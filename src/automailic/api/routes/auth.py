@@ -25,8 +25,12 @@ def register(app, deps):
     ) -> dict[str, object]:
         """The current operator's identity + permission roles (for approval gating)."""
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
-        mailbox = await deps.async_persistence.get_mailbox(resolved_tenant_id, SYSTEM_MAILBOX_ID)
-        user = await deps.async_persistence.get_user(resolved_tenant_id, mailbox.user_id)
+        session = getattr(request.state, "session_record", None)
+        if session is not None:
+            user_id = session.user_id
+        else:  # the trusted local host is the workspace owner
+            user_id = (await deps.async_persistence.get_mailbox(resolved_tenant_id, SYSTEM_MAILBOX_ID)).user_id
+        user = await deps.async_persistence.get_user(resolved_tenant_id, user_id)
         return {"user_id": user.id, "email": user.email, "roles": list(user.roles or [])}
 
     @app.post("/api/auth/oauth/{provider}")

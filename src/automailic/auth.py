@@ -39,6 +39,7 @@ from pydantic import BaseModel, Field
 from automailic.domain import User, utc_now
 from automailic.drivers.rest import AsyncHttpClient
 from automailic.persistence.base import AsyncPersistenceDriver, PersistenceNotFoundError
+from automailic.visibility import is_workspace_manager
 
 GRAPH_ME_URL = "https://graph.microsoft.com/v1.0/me"
 GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
@@ -528,8 +529,16 @@ class AppAuthService:
         for user in await self._persistence.list_users(tenant_id):
             if user.email.strip().lower() == target:
                 return user
-        # Fall back to mailbox ownership: a connected mailbox whose address is this email.
-        for mailbox in await self._persistence.list_mailboxes(tenant_id):
-            if (mailbox.address or "").strip().lower() == target:
-                return await self._persistence.get_user(tenant_id, mailbox.user_id)
+        # Fall back to mailbox ownership: a connected mailbox whose address is this email. The
+        # host's own first, so nobody can capture the host's login by naming a mailbox after it.
+        owners = [
+            mailbox.user_id
+            for mailbox in await self._persistence.list_mailboxes(tenant_id)
+            if (mailbox.address or "").strip().lower() == target
+        ]
+        for user_id in owners:
+            if await is_workspace_manager(self._persistence, tenant_id, user_id):
+                return await self._persistence.get_user(tenant_id, user_id)
+        if owners:
+            return await self._persistence.get_user(tenant_id, owners[0])
         raise AppAuthError(f"no account in this workspace for {email}")

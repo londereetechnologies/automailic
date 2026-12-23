@@ -78,6 +78,11 @@ Follow [container-deployment.md §2a](container-deployment.md):
 
 Copy the **client ID** (`…apps.googleusercontent.com`).
 
+The moved mailbox keeps its app password, so signing in needs nothing more. To add further
+mailboxes by signing in to them (such as a work Microsoft 365 one), follow
+[container-deployment.md §2b](container-deployment.md) and pass `googleClientSecret=…` and/or
+`entraClientSecret=…` on the deployment command line. For Gmail, that also means leaving *Testing*.
+
 If Google refuses the `ts.net` address for the origin or redirect URI, put your own domain in
 front instead. That isn't covered here.
 

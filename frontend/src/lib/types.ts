@@ -79,6 +79,8 @@ export interface MailboxSummary {
   address: string;
   user_id: string;
   configured: boolean;
+  // Connected by signing in to it (lib/mailboxConnect); null for any other connection.
+  server_sign_in?: "google" | "microsoft" | null;
   // "Sync now" (docs/mail-push.md): when the mail watch last synced this mailbox, and
   // whether it can sync ("needs_sign_in" once it stopped on a sign-in error).
   last_synced_at?: string | null;

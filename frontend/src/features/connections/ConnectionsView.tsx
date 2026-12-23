@@ -23,6 +23,9 @@ import {
   toolCountCopy,
   toolHelpPrompt,
 } from "./copy";
+import { startMailboxConnect } from "@/lib/mailboxConnect";
+
+import { AddMailbox } from "./AddMailbox";
 import { DeviceRowItem, useDevices } from "./DeviceRows";
 import { McpSignInButton, McpSignInStatus } from "./McpSignInControls";
 import { askAssistant } from "./navigation";
@@ -471,6 +474,18 @@ function MailboxRow({
     }
   }
 
+  async function signIn() {
+    if (!row.server_sign_in) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      await startMailboxConnect(row.server_sign_in, { loginHint: row.address, tenantId: tenantId || undefined });
+    } catch (err) {
+      setActionError(actionErrorCopy(err, "Couldn't start the sign-in"));
+      setBusy(false);
+    }
+  }
+
   return (
     <li className="list-none rounded-lg border border-line bg-surface px-4 py-3">
       <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
@@ -486,6 +501,11 @@ function MailboxRow({
           {row.error ? <p className="mt-1 text-xs text-red-600">{row.error}</p> : null}
         </div>
         <span className="flex flex-wrap items-center gap-2">
+          {row.actions.includes("sign_in") && row.server_sign_in ? (
+            <button type="button" className={SECONDARY} onClick={() => void signIn()} disabled={busy}>
+              Sign in again
+            </button>
+          ) : null}
           {row.actions.includes("ask_assistant") ? (
             <button type="button" className={LINK} onClick={() => askAssistant(mailboxHelpPrompt(address))}>
               Reconnect…
@@ -714,7 +734,12 @@ export function ConnectionsView({ tenantId, alerts, focusServerId, onFocusHandle
               )}
             </Section>
 
-            <Section title="Mailboxes" count={data.mailboxes.length} icon={<InboxIcon width={13} height={13} />}>
+            <Section
+              title="Mailboxes"
+              count={data.mailboxes.length}
+              icon={<InboxIcon width={13} height={13} />}
+              footer={<AddMailbox tenantId={tenantId} />}
+            >
               {data.mailboxes.length ? (
                 <ul className="flex flex-col gap-2">
                   {data.mailboxes.map((row) => (

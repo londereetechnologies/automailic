@@ -133,6 +133,8 @@ def register(app, deps):
                     "address": mailbox.address,
                     "user_id": mailbox.user_id,
                     "configured": bool(mailbox.connection_config_ref or mailbox.settings.get("connection")),
+                    # Connected through automailic.mailbox_connect ("google" | "microsoft").
+                    "server_sign_in": mailbox.settings.get("server_sign_in"),
                 }
                 for mailbox in mailboxes
             ]
