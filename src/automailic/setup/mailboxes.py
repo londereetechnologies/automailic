@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import logging
+import secrets
 
+from automailic.authz import mailbox_admin_role
 from automailic.domain import Mailbox, utc_now
 from automailic.drivers.graph_auth import DELEGATED_SCOPES
 from automailic.drivers.manager import MailboxConnectionConfig
 from automailic.email import CredentialBundle
 from automailic.events import EventSource, EventType, MailboxConnectedPayload, SecureInputProvidedPayload, create_event
 from automailic.persistence.base import PersistenceNotFoundError
+from automailic.tool_framework import ToolValidationError
+from automailic.visibility import is_workspace_manager, live_roles
 from typing import Any
 from automailic.setup.models import MailboxConfigurationRequest, PRIMARY_MAILBOX_ID, SYSTEM_MAILBOX_ID, SecureInputRequestRecord, SecureInputStatus, SecureSecretBundleDraft
 
@@ -35,51 +39,73 @@ class MailboxSetupMixin:
         return mailbox.id == SYSTEM_MAILBOX_ID or bool(mailbox.settings.get("system_mailbox"))
 
     async def _resolve_setup_mailbox(
-        self, tenant_id: str, request: MailboxConfigurationRequest
+        self, tenant_id: str, request: MailboxConfigurationRequest, *, actor_user_id: str | None = None
     ) -> Mailbox:
         """Resolve the mailbox a connection-setup call should write to.
 
-        Connecting an email account is single-user for now: the active user owns
-        exactly one real (non-system) mailbox. We never let a real connection land on
-        the hidden system mailbox, and creating that single mailbox is part of setting
-        up the connection — not an agent-driven provisioning capability. If the caller
-        names a real mailbox that already exists we honour it; if it names the system
-        mailbox or an id that does not exist yet, we reuse the active user's existing
-        real mailbox or create it from the connection's email address.
-        """
+        We never let a real connection land on the hidden system mailbox. A named real mailbox
+        is honoured. Otherwise the acting person's own mailboxes are considered: the one with
+        this address, or one that isn't connected yet, or (no address given) their first. A
+        different address is another mailbox, never a rewrite of one already connected: it is
+        created, within the person's mailbox allowance (automailic.mailbox_connect).
+
+        ``actor_user_id`` is the person asking; None is a trusted caller (the host itself)."""
+        from automailic.mailbox_connect import MailboxAllowance, MailboxAllowanceError, is_connected_mailbox
+
         try:
             existing = await self._persistence.get_mailbox(tenant_id, request.mailbox_id)
         except PersistenceNotFoundError:
             existing = None
         if existing is not None and not self._is_system_mailbox(existing):
+            await self._require_setup_authority(tenant_id, existing, actor_user_id)
             return existing
 
         mailboxes = await self._persistence.list_mailboxes(tenant_id)
         real = [mailbox for mailbox in mailboxes if not self._is_system_mailbox(mailbox)]
-        if real:
-            return real[0]
+        mine = [mailbox for mailbox in real if actor_user_id in (None, mailbox.user_id)]
+        raw_address = (request.driver_config or {}).get("email_address")
+        address = raw_address.strip() if isinstance(raw_address, str) else ""
+        if not address and mine:
+            return mine[0]
+        for mailbox in mine:
+            if (mailbox.address or "").strip().lower() == address.lower():
+                return mailbox
+        for mailbox in mine:
+            if not is_connected_mailbox(mailbox):
+                return mailbox
 
-        driver_config = request.driver_config or {}
-        address = driver_config.get("email_address")
-        if not isinstance(address, str) or not address.strip():
-            users = await self._persistence.list_users(tenant_id)
-            address = users[0].email if users else PRIMARY_MAILBOX_ID
-        user_id = next(
-            (mailbox.user_id for mailbox in mailboxes if mailbox.user_id),
-            None,
-        )
+        users = await self._persistence.list_users(tenant_id)
+        user_id = actor_user_id or next((mailbox.user_id for mailbox in mailboxes if mailbox.user_id), None)
         if user_id is None:
-            users = await self._persistence.list_users(tenant_id)
             user_id = users[0].id if users else "local-user"
+        if actor_user_id is not None:
+            try:
+                await MailboxAllowance(self._persistence).require_room(tenant_id, actor_user_id)
+            except MailboxAllowanceError as exc:
+                raise ToolValidationError(
+                    f"{exc} (Connections, under Mailboxes). To change a mailbox that is already connected, "
+                    "pass its mailbox_id."
+                ) from exc
         return await self._persistence.upsert_mailbox(
             Mailbox(
-                id=PRIMARY_MAILBOX_ID,
+                id=f"mbx_{secrets.token_hex(6)}" if real else PRIMARY_MAILBOX_ID,
                 tenant_id=tenant_id,
                 user_id=user_id,
                 provider=request.provider or "imap_smtp",
-                address=address,
+                address=address or (users[0].email if users else PRIMARY_MAILBOX_ID),
             )
         )
+
+    async def _require_setup_authority(self, tenant_id: str, mailbox: Mailbox, actor_user_id: str | None) -> None:
+        """The chat equivalent of the API's mailbox-authority check: the mailbox's owner, a
+        mailbox admin or a workspace manager."""
+        if actor_user_id is None or mailbox.user_id == actor_user_id:
+            return
+        if await is_workspace_manager(self._persistence, tenant_id, actor_user_id):
+            return
+        if mailbox_admin_role(mailbox.id) in await live_roles(self._persistence, tenant_id, actor_user_id):
+            return
+        raise ToolValidationError("only the mailbox's owner or an admin can change this mailbox's connection")
 
     async def configure_mailbox(
         self,
@@ -89,8 +115,17 @@ class MailboxSetupMixin:
         conversation_id: str | None,
         actor: str,
         source_kind: str = "tool",
+        actor_user_id: str | None = None,
     ) -> dict[str, Any]:
-        mailbox = await self._resolve_setup_mailbox(tenant_id, request)
+        mailbox = await self._resolve_setup_mailbox(tenant_id, request, actor_user_id=actor_user_id)
+        own_ref = mailbox.settings.get("credential_ref") or f"email.credentials.{mailbox.id}"
+        if (
+            request.credential_ref not in (None, own_ref)
+            and actor_user_id is not None
+            and not await is_workspace_manager(self._persistence, tenant_id, actor_user_id)
+        ):
+            # The ref is a config key we would read and write: never someone else's secret.
+            raise ToolValidationError("only an admin can point a mailbox at another credential")
         self._ensure_no_sensitive_values(request.credential_values, source="credential_values")
         connection_key = mailbox.connection_config_ref or f"email.connection.{mailbox.id}"
         credential_ref = request.credential_ref or mailbox.settings.get("credential_ref") or f"email.credentials.{mailbox.id}"
@@ -182,7 +217,8 @@ class MailboxSetupMixin:
     async def healthcheck_mailbox(
         self, tenant_id: str, mailbox_id: str | None = None
     ) -> dict[str, Any]:
-        """Open a live connection to the mailbox and report whether it authenticates.
+        """Sign in to the mailbox and report whether that works. Mail work already running on
+        the shared connection is left alone (see ``check_connection``).
 
         Reuses the real connect path (IMAP login + SMTP login for imap_smtp), so a
         pass means the stored host/port/credentials actually work — not merely that a
@@ -211,7 +247,7 @@ class MailboxSetupMixin:
             }
 
         try:
-            await self._driver_manager.get_driver(tenant_id, mailbox.id, force_reconnect=True)
+            await self._driver_manager.check_connection(tenant_id, mailbox.id)
         except Exception as exc:  # noqa: BLE001 — surface any driver/connect failure to the caller
             return {
                 "mailbox_id": mailbox.id,

@@ -509,6 +509,7 @@ def register(app, deps):
             conversation_id=None,
             actor="api.config.mailboxes",
             source_kind="user",
+            actor_user_id=session.user_id if (session := getattr(request.state, "session_record", None)) else None,
         )
 
     @app.post("/api/setup/mailboxes/{mailbox_id}")

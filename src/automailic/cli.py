@@ -725,6 +725,9 @@ AGENT_BASE_URL_ENV = "AUTOMAILIC_AGENT_BASE_URL"
 AGENT_MODEL_ENV = "AUTOMAILIC_AGENT_MODEL"
 ENTRA_CLIENT_ID_ENV = "AUTOMAILIC_ENTRA_CLIENT_ID"
 ENTRA_TENANT_ID_ENV = "AUTOMAILIC_ENTRA_TENANT_ID"
+GOOGLE_CLIENT_ID_ENV = "AUTOMAILIC_GOOGLE_CLIENT_ID"
+GOOGLE_CLIENT_SECRET_ENV = "AUTOMAILIC_GOOGLE_CLIENT_SECRET"
+ENTRA_CLIENT_SECRET_ENV = "AUTOMAILIC_ENTRA_CLIENT_SECRET"
 _MULTI_TENANT_ENTRA_AUTHORITIES = frozenset({"common", "organizations", "consumers"})
 
 
@@ -785,6 +788,33 @@ def entra_sign_in_from_env() -> tuple[str | None, str | None]:
     return client_id, tenant_id
 
 
+def google_sign_in_from_env() -> str | None:
+    """The Google OAuth client ID operators sign in with (AUTOMAILIC_GOOGLE_CLIENT_ID).
+
+    Only the client ID: the browser gets an ID token straight from Google, so the server
+    never needs (or holds) the client secret for sign-in."""
+    client_id = os.environ.get(GOOGLE_CLIENT_ID_ENV, "").strip() or None
+    if client_id is not None and not client_id.endswith(".apps.googleusercontent.com"):
+        raise typer.BadParameter(
+            f"{GOOGLE_CLIENT_ID_ENV} must be a Google OAuth client ID (…apps.googleusercontent.com), got {client_id!r}"
+        )
+    return client_id
+
+
+def mailbox_client_secrets_from_env() -> dict[str, str | None]:
+    """The sign-in clients' secrets, which let people connect a mailbox by signing in to it."""
+    secrets_by_field: dict[str, str | None] = {}
+    for secret_env, id_env, field in (
+        (GOOGLE_CLIENT_SECRET_ENV, GOOGLE_CLIENT_ID_ENV, "google_client_secret"),
+        (ENTRA_CLIENT_SECRET_ENV, ENTRA_CLIENT_ID_ENV, "entra_client_secret"),
+    ):
+        value = os.environ.get(secret_env, "").strip() or None
+        if value and not os.environ.get(id_env, "").strip():
+            raise typer.BadParameter(f"{secret_env} needs {id_env} as well")
+        secrets_by_field[field] = value
+    return secrets_by_field
+
+
 def launch_server(
     config: LocalCliConfig,
     *,
@@ -813,6 +843,8 @@ def launch_server(
         # Any automailic-managed certificate recorded in config.json is simply not used.
         config = config.model_copy(update={"ssl_certfile": None, "ssl_keyfile": None})
     entra_client_id, entra_tenant_id = entra_sign_in_from_env()
+    google_client_id = google_sign_in_from_env()
+    mailbox_client_secrets = mailbox_client_secrets_from_env()
     managed_tls = not proxy_tls and uses_managed_cert(config) and config.host in LOOPBACK_BIND_HOSTS
     if managed_tls:
         renew_managed_cert(config)
@@ -854,6 +886,8 @@ def launch_server(
             is_remote=is_remote,
             entra_client_id=entra_client_id,
             entra_tenant_id=entra_tenant_id,
+            google_client_id=google_client_id,
+            mailbox_client_secrets=mailbox_client_secrets,
         )
     finally:
         workspace_lock.release()
@@ -871,6 +905,8 @@ def _serve_locked(
     is_remote: bool,
     entra_client_id: str | None,
     entra_tenant_id: str | None,
+    google_client_id: str | None = None,
+    mailbox_client_secrets: dict[str, str | None] | None = None,
 ) -> None:
     """The rest of launch_server, run while this process holds the workspace lock."""
     runtime = ensure_local_runtime(config)
@@ -899,6 +935,8 @@ def _serve_locked(
             force_secure_cookies=proxy_tls,
             entra_sign_in_client_id=entra_client_id,
             entra_sign_in_tenant_id=entra_tenant_id,
+            google_sign_in_client_id=google_client_id,
+            **(mailbox_client_secrets or {}),
             **mail_watch,
         ),
     )

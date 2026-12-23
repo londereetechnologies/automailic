@@ -144,6 +144,7 @@ class MailWatchSupervisor:
         self._driver_manager = runtime.driver_manager
         self._conversation_manager = runtime.conversation_manager
         self._mail_index = getattr(runtime, "mail_catalog_service", None)
+        self._delayed_actions = getattr(runtime, "delayed_action_service", None)
         self._store = watch_store
         self._poll_interval = poll_interval
         self._webhook_safety_interval = webhook_safety_interval
@@ -330,6 +331,9 @@ class MailWatchSupervisor:
                 continue
             async with self._poll_lock((tenant_key, mailbox_id)):
                 pass
+        # Programs' `later:` actions check the marker too, before each one.
+        if self._delayed_actions is not None:
+            await self._delayed_actions.wait_for_entry_in_progress()
         for key in [key for key in self._tasks if key[0] == tenant_id]:
             task = self._tasks.pop(key)
             task.cancel()

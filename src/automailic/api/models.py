@@ -156,6 +156,14 @@ class ApiSettings(ApiModel):
     # The desktop app's own OAuth clients, published in /api/auth/descriptor under "desktop".
     # Read from AUTOMAILIC_DESKTOP_* environment variables by default (desktop_oauth_from_env).
     desktop_oauth: dict[str, DesktopOAuthClient] = Field(default_factory=desktop_oauth_from_env)
+    # A Google OAuth client (type "Web application") operators sign in with. Sign-in accepts
+    # only ID tokens issued to this client ID (auth.GoogleSignInVerifier); without it, or the
+    # desktop app's Google client, the login refuses Google.
+    google_sign_in_client_id: str | None = None
+    # The same clients' secrets. With one set, people can connect that provider's mailbox by
+    # signing in to it (automailic.mailbox_connect). Sign-in alone never needs them.
+    google_client_secret: str | None = Field(default=None, repr=False)
+    entra_client_secret: str | None = Field(default=None, repr=False)
 
 class SecureInputProvisionRequest(ApiModel):
     value: str

@@ -16,6 +16,7 @@ import pytest
 from typer.testing import CliRunner
 
 from automailic.conversation_manager import ConversationManager
+from automailic.delayed_actions import DelayedActionService, DelayedActionStore
 from automailic.domain import FileRecord, Mailbox, Tenant, User
 from automailic.email import (
     DriverCapabilities,
@@ -312,6 +313,162 @@ def test_handed_off_tenant_is_not_watched_on_start(tmp_path) -> None:
             assert watch._tasks == {}
         finally:
             await watch.stop()
+
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# `later:` actions move with the mailbox
+# --------------------------------------------------------------------------- #
+
+LONG_AGO = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class _Shelf:
+    """The mailbox as `later:` sees it: records what was deleted."""
+
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    async def has_message(self, mailbox_id: str, provider_message_id: str) -> bool:
+        return True
+
+    async def delete_message(self, mailbox_id: str, provider_message_id: str) -> None:
+        self.deleted.append(provider_message_id)
+
+
+def _later(deployment, shelf: _Shelf) -> DelayedActionService:
+    async def get_driver(tenant_id: str, mailbox_id: str):
+        return shelf
+
+    async def handed_off(tenant_id: str) -> bool:
+        return await get_handoff(deployment.persistence, tenant_id) is not None
+
+    service = DelayedActionService(DelayedActionStore(), SimpleNamespace(get_driver=get_driver), handed_off=handed_off)
+    deployment.backup.set_delayed_actions(service.store)
+    return service
+
+
+async def _delete_later(service: DelayedActionService, tenant_id: str, message: str, *, after: int = 60) -> None:
+    await service.schedule(
+        tenant_id, "mbx", message, after_seconds=after, actions=["delete"], signature="s", step="Codes", now=LONG_AGO
+    )
+
+
+def test_scheduled_actions_stop_at_the_source_and_run_at_the_target(tmp_path) -> None:
+    source = _deployment(tmp_path, "laptop", "laptop-tenant")
+    target = _deployment(tmp_path, "cloud", "cloud-tenant", with_mailbox=False)
+    shelf = _Shelf()
+    laptop, cloud = _later(source, shelf), _later(target, shelf)
+
+    async def scenario() -> None:
+        await _delete_later(laptop, source.tenant_id, "INBOX:1")
+        await source.persistence.set_config(source.tenant_id, HANDOFF_CONFIG_KEY, {"at": "now"})
+        blob, _ = await source.backup.export_migration(source.tenant_id, PASSPHRASE)
+
+        # The laptop is started again by mistake: overdue, but no longer its business.
+        assert await laptop.run_due() == []
+        assert shelf.deleted == []
+        waiting = laptop.store.list(source.tenant_id)
+        assert [(e["status"], e["attempts"]) for e in waiting] == [("pending", 0)]
+
+        result = await target.backup.import_archive(target.tenant_id, blob, PASSPHRASE)
+        assert result["delayed_actions"] == 1
+        assert (await target.backup.import_archive(target.tenant_id, blob, PASSPHRASE))["delayed_actions"] == 0
+        moved = cloud.store.list(target.tenant_id)[0]
+        assert (moved["due_at"], moved["step"], moved["actions"]) == (waiting[0]["due_at"], "Codes", ["delete"])
+
+        assert len(await cloud.run_due()) == 1
+        assert shelf.deleted == ["INBOX:1"]
+        # Importing the same bundle once more doesn't bring a finished one back.
+        await target.backup.import_archive(target.tenant_id, blob, PASSPHRASE)
+        assert await cloud.run_due() == []
+
+    asyncio.run(scenario())
+
+
+def test_moving_back_drops_what_the_other_deployment_already_did(tmp_path) -> None:
+    laptop_side = _deployment(tmp_path, "laptop", "t1")
+    cloud_side = _deployment(tmp_path, "cloud", "t2", with_mailbox=False)
+    shelf = _Shelf()
+    laptop, cloud = _later(laptop_side, shelf), _later(cloud_side, shelf)
+    far = 60 * 60 * 24 * 365 * 100
+
+    async def scenario() -> None:
+        await _delete_later(laptop, "t1", "INBOX:1")
+        await _delete_later(laptop, "t1", "INBOX:2", after=far)
+        await laptop_side.persistence.set_config("t1", HANDOFF_CONFIG_KEY, {"at": "now"})
+        there, _ = await laptop_side.backup.export_migration("t1", PASSPHRASE)
+        await cloud_side.backup.import_archive("t2", there, PASSPHRASE)
+        await cloud.run_due()
+        assert shelf.deleted == ["INBOX:1"]
+
+        await cloud_side.persistence.set_config("t2", HANDOFF_CONFIG_KEY, {"at": "now"})
+        back, _ = await cloud_side.backup.export_migration("t2", PASSPHRASE)
+        await laptop_side.backup.import_archive("t1", back, PASSPHRASE)
+        await laptop_side.persistence.delete_config("t1", HANDOFF_CONFIG_KEY)  # as `migrate import` does
+        assert await laptop.run_due() == []
+        assert shelf.deleted == ["INBOX:1"]
+        assert [e["provider_message_id"] for e in laptop.store.list("t1")] == ["INBOX:2"]
+
+    asyncio.run(scenario())
+
+
+def test_handing_off_waits_for_the_scheduled_action_in_progress(tmp_path) -> None:
+    source = _deployment(tmp_path, "laptop", "t1")
+
+    class SlowShelf(_Shelf):
+        def __init__(self) -> None:
+            super().__init__()
+            self.busy, self.go_on = asyncio.Event(), asyncio.Event()
+
+        async def delete_message(self, mailbox_id: str, provider_message_id: str) -> None:
+            self.busy.set()
+            await self.go_on.wait()
+            await super().delete_message(mailbox_id, provider_message_id)
+
+    async def scenario() -> None:
+        shelf = SlowShelf()
+        service = _later(source, shelf)
+        await _delete_later(service, "t1", "INBOX:1")
+        await _delete_later(service, "t1", "INBOX:2")
+        runtime = SimpleNamespace(
+            persistence=source.persistence,
+            driver_manager=_Drivers(_ProviderMailbox()),
+            conversation_manager=ConversationManager(source.persistence),
+            delayed_action_service=service,
+        )
+        watch = MailWatchSupervisor(runtime, WatchStateStore(source.persistence))
+        running = asyncio.create_task(service.run_due())
+        await shelf.busy.wait()
+        handing_off = asyncio.create_task(watch.hand_off("t1"))
+        await asyncio.sleep(0.05)
+        assert not handing_off.done()
+        shelf.go_on.set()
+        await handing_off
+        await running
+        # The one under way finished; the next one now belongs to the other deployment.
+        assert shelf.deleted == ["INBOX:1"]
+        assert [e["provider_message_id"] for e in service.store.list("t1")] == ["INBOX:2"]
+
+    asyncio.run(scenario())
+
+
+def test_the_servers_own_services_are_wired_for_the_handoff(tmp_path) -> None:
+    from tests.support_setup_runtime import seed_setup_runtime
+
+    runtime, _driver, _conversation_id = seed_setup_runtime(tmp_path)
+    service = runtime.delayed_action_service
+
+    async def scenario() -> None:
+        await service.schedule(
+            "tenant_a", "mailbox_a", "INBOX:1", after_seconds=60, actions=["delete"], signature="s", now=LONG_AGO
+        )
+        await runtime.persistence.set_config("tenant_a", HANDOFF_CONFIG_KEY, {"at": "now"})
+        assert await service.run_due() == []
+        assert service.store.list("tenant_a")[0]["attempts"] == 0
+        payload = await runtime.backup_service.build_migration("tenant_a")
+        assert [e["provider_message_id"] for e in payload["delayed_actions"]] == ["INBOX:1"]
 
     asyncio.run(scenario())
 

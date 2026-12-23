@@ -11,11 +11,15 @@ upgrade. The Automailic maintainers get no account, no role and no data from you
 What you get, from [`deploy/azure/main.bicep`](../deploy/azure/main.bicep):
 
 - one Ubuntu 24.04 VM (Trusted Launch: secure boot + vTPM) running the Automailic container;
-- Caddy in front of it for HTTPS, with an automatic Let's Encrypt certificate;
+- HTTPS in front of it, one of two ways (`accessMode`):
+  - **`public`** (default): Caddy with an automatic Let's Encrypt certificate, on the internet;
+  - **`tailscale`**: Tailscale Serve, reachable **only from devices on your tailnet**, with no app
+    port open to the internet (§4.6);
 - a separate managed data disk for the workspace (mail, your automation program, encrypted
   secrets), kept if the VM is deleted, with a delete lock;
 - a Key Vault holding the encryption root, read at start-up by the VM's managed identity;
-- a firewall that opens only ports 80 and 443 (SSH stays closed unless you open it).
+- a firewall that opens only ports 80 and 443 (`public`) or only WireGuard's UDP port
+  (`tailscale`). SSH stays closed unless you open it.
 
 The VM checks the image's signature on **every start** and refuses to run anything this project's
 release workflow didn't sign.
@@ -104,9 +108,13 @@ HOST="$DNS_LABEL.$LOCATION.cloudapp.azure.com"
 
 ## 4. Install
 
-### 4.1 Register the sign-in app (Entra ID)
+### 4.1 Register the sign-in app (Entra ID or Google)
 
-Automailic signs you in with your organization's Entra ID. Sign-in is pinned to one app in one
+**Signing in with Google instead?** Create a Google OAuth "Web application" client as in
+[container-deployment.md §2a](container-deployment.md), with redirect URI `https://<HOST>/ui`,
+and set `googleClientId` instead of the two Entra IDs. You can also set both.
+
+Automailic can sign you in with your organization's Entra ID. Sign-in is pinned to one app in one
 directory, so an account from any other directory can't get in
 ([container-deployment.md §2](container-deployment.md)).
 
@@ -174,6 +182,54 @@ az vm run-command invoke -g "$RG" -n vm-automailic --command-id RunShellScript \
 2. Set the model endpoint and key if you didn't pass them at deploy time.
 3. Connect your mailbox.
 4. **Set a recovery passphrase and export a first backup** (§6). Do this before you rely on it.
+
+### 4.6 Private access with Tailscale (`accessMode = 'tailscale'`)
+
+Use this when the server should not be reachable from the internet at all. The VM joins your
+[tailnet](https://tailscale.com/) and serves HTTPS on `https://<machine>.<tailnet>.ts.net`
+through Tailscale Serve. Only devices signed in to your tailnet can open it. Your phone runs the
+Tailscale app, which you can sign in to with your Google account. The app's own sign-in (Google
+or Entra) still applies on top, so reaching the page is not enough to get in.
+
+What changes:
+
+| | `public` | `tailscale` |
+|---|---|---|
+| Inbound ports | TCP 80, 443 | UDP 41641 only (WireGuard; answers only authenticated tailnet peers, and is optional) |
+| Front end | Caddy, Let's Encrypt | Tailscale Serve, certificate for the `ts.net` name |
+| Hostname | `<dnsLabel>.<region>.cloudapp.azure.com` or yours | `<tailscaleMachineName>.<tailnetDnsName>` |
+| Graph push (`enableGraphPush`) | works | ignored: Microsoft can't reach the server, so mail is polled |
+
+Before deploying, in the [Tailscale admin console](https://login.tailscale.com/admin):
+
+1. **DNS:** turn on **MagicDNS** and **HTTPS Certificates**. Note your tailnet DNS name
+   (e.g. `tail1234.ts.net`): it is `tailnetDnsName`.
+2. **Settings → Keys → Generate auth key:** one-off (not reusable), **pre-approved**, 1-hour
+   expiry. Add a tag (e.g. `tag:automailic`) if your access controls use tags. A tagged node's
+   key doesn't expire; an untagged one does, so for an untagged node turn off key expiry on the
+   machine after it joins.
+
+Set `accessMode = 'tailscale'`, `tailnetDnsName`, and optionally `tailscaleMachineName`
+(default `automailic`); `dnsLabel` isn't needed. On the first deployment pass the auth key with
+the encryption root:
+
+```bash
+az deployment group create --resource-group "$RG" \
+  --template-file deploy/azure/main.bicep \
+  --parameters deploy/azure/main.bicepparam \
+  --parameters masterKey="$(openssl rand -base64 32)" \
+  --parameters tailscaleAuthKey="$(read -rs k && echo "$k")"
+```
+
+The key is stored in Key Vault and used only until the VM has joined. The node's identity then
+lives on the data disk (`/srv/automailic/tailscale`), so it keeps its name across restarts,
+redeploys and VM replacement. You can delete the auth key afterwards.
+
+The certificate for the `ts.net` name is also published in Certificate Transparency logs, so the
+machine and tailnet names are public, even though nobody outside the tailnet can connect.
+
+A step-by-step for moving a laptop workspace onto this setup and signing in from a phone is in
+[private-cloud-gmail.md](private-cloud-gmail.md).
 
 ---
 
@@ -264,7 +320,7 @@ rules and recent mail are there. Then delete the drill resource group.
 | Task | How |
 |---|---|
 | Service status and logs | `az vm run-command invoke … --scripts "journalctl -u automailic -n 100 --no-pager"` |
-| App logs | `… --scripts "docker compose -f /etc/automailic/compose.yaml logs --tail 200 automailic"` |
+| App logs | `… --scripts "docker logs --tail 200 automailic-automailic-1"` (front end: `automailic-caddy-1` or `automailic-tailscale-1`) |
 | Restart | `… --scripts "systemctl restart automailic"` |
 | OS security updates | Ubuntu's unattended upgrades are on by default. Reboot occasionally (`az vm restart`); the service starts on boot. |
 | Audit trail | `GET /api/audit` in the app |
@@ -305,8 +361,11 @@ Files: [`deploy/azure/main.bicep`](../deploy/azure/main.bicep), [`deploy/azure/v
 - **Images are reproducible where practical.** Timestamps are fixed to the commit time, but Python
   dependencies are not locked yet, so two builds of the same tag can differ. The signature, not a
   rebuild, is what proves where an image came from.
-- **Google sign-in isn't pinned to a client ID yet.** Use Entra sign-in on an internet-facing
-  instance ([container-deployment.md §5](container-deployment.md)).
+- **Gmail add-on plugin sessions aren't pinned to a Google client ID yet.** Web sign-in with
+  Google is pinned (`googleClientId`). Don't install the Gmail add-on against a `public`
+  instance until plugin sessions are pinned too.
+- **Tailscale mode is new and hasn't been deployed end to end yet either.** The compose profile
+  and scripts are checked locally; joining a real tailnet hasn't been exercised.
 - **Private registry mirror.** To run from your own Azure Container Registry, copy the image with
   `cosign copy` (which keeps the signature and attestations) and grant the VM's identity
   `AcrPull`. The template doesn't automate this yet.

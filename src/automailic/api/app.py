@@ -44,6 +44,7 @@ from automailic.domain import (
     ConversationRecord,
     ConversationState,
     SEARCH_CONVERSATION_TYPE,
+    SHARED_MAILBOX_OWNER_ID,
     SEARCH_TOOL_ACTIVATION_GLOB,
     is_search_conversation,
 )
@@ -96,6 +97,7 @@ from automailic.auth import (
     AppSessionRecord,
     AppSessionService,
     GoogleIdentityVerifier,
+    GoogleSignInVerifier,
     IdentityVerifier,
     MicrosoftGraphVerifier,
     Principal,
@@ -118,6 +120,7 @@ from automailic.rules import (
     RuleMatchConditions,
 )
 from automailic.domain import RuleScope, RuleScopeKind
+from automailic.visibility import is_workspace_manager
 from automailic.runtime_bootstrap import AgentRuntimeProvider, EmbeddingProvider
 from automailic.setup_tools import (
     MailboxConfigurationRequest,
@@ -352,6 +355,13 @@ def create_app(
         for mailbox in await async_persistence.list_mailboxes(tenant_id):
             if mailbox.provider in {"system", "gmail", "google", "local"} or mailbox.settings.get("system_mailbox"):
                 continue
+            # An app attached to a mailbox vouches for everyone who signs in here, so only the
+            # host's own (or a shared) mailbox can bring one: a member naming their own
+            # directory could otherwise sign in as anybody, the host included.
+            if mailbox.user_id != SHARED_MAILBOX_OWNER_ID and not await is_workspace_manager(
+                async_persistence, tenant_id, mailbox.user_id
+            ):
+                continue
             try:
                 descriptor = await runtime.setup_service.sso_descriptor(tenant_id, mailbox.id)
             except Exception:  # noqa: BLE001 — a half-configured mailbox just isn't a sign-in app
@@ -371,8 +381,67 @@ def create_app(
         identity_verifiers=resolved_verifiers,
         trusted_microsoft_apps=issuer_resolver,
     )
+    # Signing in to Automailic itself with Google is pinned to the operator's own OAuth
+    # clients: the web UI's (AUTOMAILIC_GOOGLE_CLIENT_ID, ID tokens) and the desktop app's
+    # (AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_ID, access tokens). With neither, Google is refused.
+    # The plugin path above keeps the access-token verifier: there the token comes from the
+    # Gmail add-on host and is matched to a user who already has a session.
+    login_verifiers = dict(resolved_verifiers)
+    if identity_verifiers is None:
+        desktop_google = resolved_settings.desktop_oauth.get("google")
+        google_clients = [
+            cid
+            for cid in (
+                resolved_settings.google_sign_in_client_id,
+                desktop_google.client_id if desktop_google is not None else None,
+            )
+            if cid
+        ]
+        if google_clients:
+            login_verifiers["google"] = GoogleSignInVerifier(HttpxAsyncClient(), google_clients)
+        else:
+            login_verifiers.pop("google", None)
     app_auth_service = AppAuthService(
-        async_persistence, app_session_service, resolved_verifiers, trusted_microsoft_apps=issuer_resolver
+        async_persistence, app_session_service, login_verifiers, trusted_microsoft_apps=issuer_resolver
+    )
+    # Connecting a mailbox by signing in to it, with the operator's own OAuth clients.
+    from automailic.mailbox_connect import (  # noqa: PLC0415
+        GOOGLE,
+        MICROSOFT,
+        MailboxConnectService,
+        MailboxOAuthClient,
+    )
+
+    mailbox_clients: dict[str, MailboxOAuthClient] = {}
+    if resolved_settings.google_sign_in_client_id and resolved_settings.google_client_secret:
+        mailbox_clients[GOOGLE] = MailboxOAuthClient(
+            resolved_settings.google_sign_in_client_id, resolved_settings.google_client_secret
+        )
+    if (
+        resolved_settings.entra_sign_in_client_id
+        and resolved_settings.entra_sign_in_tenant_id
+        and resolved_settings.entra_client_secret
+    ):
+        mailbox_clients[MICROSOFT] = MailboxOAuthClient(
+            resolved_settings.entra_sign_in_client_id,
+            resolved_settings.entra_client_secret,
+            resolved_settings.entra_sign_in_tenant_id,
+        )
+
+    async def _mailbox_connected(tenant_id: str, mailbox_id: str) -> None:
+        # Drop the cached driver (it holds the old credential), then start watching its mail.
+        from automailic.bootstrap import invalidate_tool_readiness  # noqa: PLC0415
+
+        try:
+            await async_driver_manager.close_mailbox(tenant_id, mailbox_id)
+            if resolved_settings.mail_watch_enabled:
+                await mail_watch_supervisor.restart_mailbox(tenant_id, mailbox_id)
+        except Exception:  # noqa: BLE001 - the mailbox is connected; the watch can be retried
+            logger.exception("mailbox-connect: starting the mail watch failed for %s/%s", tenant_id, mailbox_id)
+        invalidate_tool_readiness(tenant_id)
+
+    mailbox_connect_service = MailboxConnectService(
+        async_persistence, HttpxAsyncClient(), mailbox_clients, on_connected=_mailbox_connected
     )
     # Remembered devices: long-lived phone/desktop/browser sign-ins (automailic.devices).
     from automailic.devices import DeviceService  # noqa: PLC0415
@@ -1611,6 +1680,7 @@ def create_app(
         list_conversation_page=list_conversation_page,
         list_conversation_summaries=list_conversation_summaries,
         mail_watch_supervisor=mail_watch_supervisor,
+        mailbox_connect_service=mailbox_connect_service,
         materialize_thread=materialize_thread,
         message_detail_payload=message_detail_payload,
         parse_event_types=parse_event_types,
@@ -1640,6 +1710,9 @@ def create_app(
     from automailic.api.routes.catalog import register as register_catalog  # noqa: PLC0415
 
     register_catalog(app, deps)
+    from automailic.api.routes.mailbox_connect import register as register_mailbox_connect  # noqa: PLC0415
+
+    register_mailbox_connect(app, deps)
     register_org(app, deps)
     from automailic.api.routes.push import register as register_push  # noqa: PLC0415
 

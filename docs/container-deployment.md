@@ -37,7 +37,9 @@ What the image does for you:
 |---|---|
 | `AUTOMAILIC_MASTER_KEY` | Encryption root (base64, 32 bytes: `openssl rand -base64 32`). **Set it**, and keep it off the data volume. Without it a `0600` key file is minted on the volume, so a stolen volume carries its own key. |
 | `AUTOMAILIC_ENTRA_CLIENT_ID` / `AUTOMAILIC_ENTRA_TENANT_ID` | The Entra app you sign in with (§2). The tenant must be your directory ID, not `common`. |
-| `AUTOMAILIC_OWNER_EMAIL` | The operator account; must equal the Entra account's email/UPN. |
+| `AUTOMAILIC_GOOGLE_CLIENT_ID` | A Google OAuth client you sign in with (§2a), `…apps.googleusercontent.com`. Set this, the Entra IDs, or both. |
+| `AUTOMAILIC_GOOGLE_CLIENT_SECRET`, `AUTOMAILIC_ENTRA_CLIENT_SECRET` | The same clients' secrets (optional). Each lets people connect that provider's mailbox by signing in to it (§2b). |
+| `AUTOMAILIC_OWNER_EMAIL` | The operator account; must equal the email of the Entra or Google account you sign in with. |
 | `AUTOMAILIC_TLS_TERMINATED_BY_PROXY` | `1` when a proxy/ingress terminates TLS (§3). |
 | `AUTOMAILIC_FORWARDED_ALLOW_IPS` | The proxy's address(es) or CIDR, so `X-Forwarded-*` and real client IPs are honoured. Never `*`. |
 | `AUTOMAILIC_SSL_CERTFILE` / `AUTOMAILIC_SSL_KEYFILE` | A real certificate for in-app TLS (mount it). Default is self-signed. |
@@ -66,6 +68,70 @@ registrations configured later are trusted the same way, but only when they name
 ID. This blocks the "nOAuth" attack, where an admin of any other Entra tenant sets a user's
 `mail` to your address and signs in as you. It also blocks a Graph token issued to an unrelated
 app from being replayed here.
+
+## 2a. First sign-in with Google instead
+
+You can sign in with a Google account (Gmail or Google Workspace) instead of, or as well as,
+Entra. You need a Google OAuth client; it needs no client secret and no Gmail permissions,
+because it only proves who you are.
+
+1. [Google Cloud console](https://console.cloud.google.com/) → pick or create a project →
+   **Google Auth Platform** (APIs & Services → OAuth consent screen) → set it up as
+   **External**. While its publishing status is *Testing*, add your own Google account under
+   **Audience → Test users**. Only test users can sign in, which is what you want for a
+   personal deployment.
+2. **Clients → Create client → Web application.**
+   - Authorized JavaScript origins: `https://<host>` (e.g. `https://automailic.tail1234.ts.net`).
+   - Authorized redirect URIs: `https://<host>/ui`, exactly.
+3. Put the client ID in `AUTOMAILIC_GOOGLE_CLIENT_ID` and your Google address in
+   `AUTOMAILIC_OWNER_EMAIL`.
+
+The sign-in screen then shows **Continue with Google**. The browser goes to Google and comes back
+to `/ui` with an OpenID Connect **ID token**. The server asks Google to check the token
+(`oauth2.googleapis.com/tokeninfo`) and accepts it only if its audience is *your* client ID, its
+issuer is Google, it hasn't expired, and the email is verified (`auth.GoogleSignInVerifier`). The desktop app's Google client
+(`AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_ID`) is trusted the same way, for the access tokens it sends.
+This is the Google counterpart of the Entra pin above: a Google token issued to any other app
+can't be replayed here. As with Entra, the verified address must also belong to a user or
+mailbox in the workspace, so any other Google account is refused even if it reaches the page.
+With neither client ID set, Google sign-in is refused.
+
+## 2b. Connect mailboxes by signing in to them
+
+With a client secret set, **Connections → Mailboxes** offers **Add Gmail** / **Add Outlook**. You
+approve access at Google or Microsoft, and the server keeps a refresh token, so there is no app
+password to create. One account can hold several mailboxes, for example a work Microsoft 365
+mailbox and a personal Gmail one. Either login then opens that same account.
+
+**Setup**, on the clients from §2 and §2a:
+
+| | Google client | Entra app |
+|---|---|---|
+| Redirect URI | add `https://<host>/auth/mailbox/callback` | add the same URI under the **Web** platform (keep the single-page one for sign-in) |
+| Permissions | enable the **Gmail API**; add the scope `https://www.googleapis.com/auth/gmail.modify` | delegated Graph `User.Read`, `Mail.ReadWrite`, `Mail.ReadWrite.Shared`, `Mail.Send`, `Mail.Send.Shared`, `MailboxFolder.Read`, `MailboxFolder.ReadWrite`, `offline_access` |
+| Secret | `AUTOMAILIC_GOOGLE_CLIENT_SECRET` | `AUTOMAILIC_ENTRA_CLIENT_SECRET` |
+
+- **Google's Testing status ends Gmail access after 7 days.** Refresh tokens of an External app in
+  *Testing* [expire after 7 days](https://developers.google.com/identity/protocols/oauth2#expiration).
+  Set the app to **In production** for lasting access, then connect the mailbox again. Unverified,
+  it shows a warning page and is
+  [capped at 100 users](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview).
+  Offering Gmail to the public needs Google's verification.
+- **Entra** covers mailboxes in your own directory only (the app is single-tenant).
+- **Changing or renewing a client secret** (Entra secrets expire) means signing in to each
+  mailbox again: the secret is stored, encrypted, with the mailbox's credential.
+
+**Who may connect a mailbox.** The host decides how many each person may have. The default is one
+for a workspace manager and none for anyone else. Managers change their own with **−** / **+** next to
+the buttons, or anyone's with `PUT /api/mailbox-connect/allowance` `{"allowance": 2, "user_id": "…"}`.
+The limit covers every way of adding a mailbox, including asking the assistant. Reconnecting one
+doesn't count. A new account that may have a mailbox goes straight from its first sign-in to
+connecting the login it used.
+
+**What protects it** (`automailic.mailbox_connect`): the address is the one the provider verified;
+each attempt works once, for ten minutes, only for the person who started it; PKCE plus the client
+secret; a mailbox someone else connected, or one connected another way (such as an app password),
+is never taken over. Accounts are still created by the host: there is no public sign-up.
 
 ## 3. TLS shapes
 
@@ -165,5 +231,7 @@ have the Container Apps problem: their persistent storage is a network file shar
 - [ ] Ship container logs + `GET /api/audit` to Log Analytics.
 - [ ] Run the live-credential checks in [deployment-runbook.md §8](deployment-runbook.md) against
       real Graph/Gmail.
-- [ ] Google sign-in (`/api/auth/oauth/google`, plugin sessions) is not pinned to a Google client
-      ID yet. Leave it unused on an internet-facing instance until it is.
+- [ ] Gmail add-on **plugin** sessions (`/api/plugin/session` with `provider=google`) still take a
+      Google access token that isn't pinned to a client ID. Web sign-in is pinned (§2a). Don't
+      install the Gmail add-on against an internet-facing instance until plugin sessions are
+      pinned too.

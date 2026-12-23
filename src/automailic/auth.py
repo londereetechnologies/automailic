@@ -32,12 +32,14 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
+from urllib.parse import urlencode
 
 from pydantic import BaseModel, Field
 
 from automailic.domain import User, utc_now
 from automailic.drivers.rest import AsyncHttpClient
 from automailic.persistence.base import AsyncPersistenceDriver, PersistenceNotFoundError
+from automailic.visibility import is_workspace_manager
 
 GRAPH_ME_URL = "https://graph.microsoft.com/v1.0/me"
 GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
@@ -299,6 +301,82 @@ class GoogleIdentityVerifier:
         )
 
 
+GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+GOOGLE_ID_TOKEN_ISSUERS = frozenset({"accounts.google.com", "https://accounts.google.com"})
+
+
+class GoogleSignInVerifier:
+    """Verify a Google sign-in issued to one of this deployment's own OAuth clients.
+
+    This is the Google counterpart of the Entra issuer pin. A bare access token proves only
+    that *some* app got the user's consent, so without a pin any site the user ever pressed
+    "Sign in with Google" on could replay its token into our login. Google's tokeninfo
+    endpoint says which client a token was issued to, and we accept it only for a trusted one:
+
+    * an **ID token** (a JWT: the web UI's redirect) must have ``aud`` = a trusted client ID
+      and a Google issuer;
+    * an **access token** (the desktop app's authorization-code + PKCE flow) must have
+      ``azp`` = a trusted client ID.
+
+    Either way it must be unexpired and carry a verified email. Tokeninfo checks the
+    signature and expiry; we re-check what it returns.
+    """
+
+    provider = "google"
+
+    def __init__(
+        self, http: AsyncHttpClient, client_ids: Iterable[str], *, clock: Callable[[], datetime] = utc_now
+    ) -> None:
+        self._client_ids = tuple(sorted({cid.strip() for cid in client_ids if cid and cid.strip()}))
+        if not self._client_ids:
+            raise ValueError("at least one Google OAuth client ID is required")
+        self._http = http
+        self._clock = clock
+
+    def _trusted(self, client_id: object) -> str | None:
+        value = str(client_id or "")
+        for trusted in self._client_ids:
+            if hmac.compare_digest(value, trusted):
+                return trusted
+        return None
+
+    async def verify(self, access_token: str) -> VerifiedIdentity:
+        is_id_token = jwt_claims(access_token) is not None
+        # POSTed as a form, not put in the URL, so the token never lands in a request log.
+        response = await self._http.request(
+            "POST",
+            GOOGLE_TOKENINFO_URL,
+            headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+            data=urlencode({"id_token" if is_id_token else "access_token": access_token}).encode("ascii"),
+        )
+        if not (200 <= response.status_code < 300) or not isinstance(response.json_body, dict):
+            raise AppAuthError("Google did not accept the sign-in token")
+        body = response.json_body
+        client_id = self._trusted(body.get("aud") if is_id_token else body.get("azp"))
+        if client_id is None:
+            raise AppAuthError("this Google sign-in was issued to a different app")
+        if is_id_token and str(body.get("iss") or "") not in GOOGLE_ID_TOKEN_ISSUERS:
+            raise AppAuthError("this Google sign-in has an unexpected issuer")
+        try:
+            expires = int(str(body.get("exp")))
+        except ValueError:
+            raise AppAuthError("this Google sign-in has no expiry") from None
+        if expires <= int(self._clock().timestamp()):
+            raise AppAuthError("this Google sign-in has expired")
+        email = body.get("email")
+        if not isinstance(email, str) or "@" not in email:
+            raise AppAuthError("Google profile has no usable email")
+        if body.get("email_verified") not in (True, "true"):
+            raise AppAuthError("Google email is not verified")
+        name = body.get("name")
+        return VerifiedIdentity(
+            email=email,
+            provider=self.provider,
+            display_name=name if isinstance(name, str) else None,
+            client_id=client_id,
+        )
+
+
 class AppSessionService:
     """Mint / validate / revoke our own opaque session tokens.
 
@@ -451,8 +529,16 @@ class AppAuthService:
         for user in await self._persistence.list_users(tenant_id):
             if user.email.strip().lower() == target:
                 return user
-        # Fall back to mailbox ownership: a connected mailbox whose address is this email.
-        for mailbox in await self._persistence.list_mailboxes(tenant_id):
-            if (mailbox.address or "").strip().lower() == target:
-                return await self._persistence.get_user(tenant_id, mailbox.user_id)
+        # Fall back to mailbox ownership: a connected mailbox whose address is this email. The
+        # host's own first, so nobody can capture the host's login by naming a mailbox after it.
+        owners = [
+            mailbox.user_id
+            for mailbox in await self._persistence.list_mailboxes(tenant_id)
+            if (mailbox.address or "").strip().lower() == target
+        ]
+        for user_id in owners:
+            if await is_workspace_manager(self._persistence, tenant_id, user_id):
+                return await self._persistence.get_user(tenant_id, user_id)
+        if owners:
+            return await self._persistence.get_user(tenant_id, owners[0])
         raise AppAuthError(f"no account in this workspace for {email}")

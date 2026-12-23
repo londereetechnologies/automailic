@@ -10,6 +10,9 @@ Each entry remembers where the message was when the step ran (its provider id, w
 the folder). If the message has left that folder by the time it is due (the user moved or
 deleted it), the entry is skipped: the user's own action wins.
 
+A deployment that handed its mail off to another one (docs/migration.md) carries out nothing:
+the entries travel in the migration bundle and the new deployment runs them.
+
 Actions, in order (the program parser checks them, see ``program.model.LATER_ACTIONS``):
 ``copy: <folder>``, ``mark_read``, ``mark_unread``, then at most one of ``move: <folder>``,
 ``archive``, ``delete`` (to Trash) or ``remove`` (out of this folder only; the driver's
@@ -26,7 +29,7 @@ import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from automailic.persistence.connect import connect_sqlite
 
@@ -58,6 +61,10 @@ CREATE INDEX IF NOT EXISTS delayed_actions_due ON delayed_actions (status, due_a
 MAX_ATTEMPTS = 10
 #: How often the server looks for due entries.
 INTERVAL_SECONDS = 60.0
+#: The fields of a pending entry that travel in a migration bundle.
+_PORTABLE_FIELDS = (
+    "mailbox_id", "provider_message_id", "signature", "due_at", "actions", "message_id", "conversation_id", "step",
+)
 
 
 def delayed_actions_path_for(persistence: Any) -> str:
@@ -112,13 +119,59 @@ class DelayedActionStore:
             )
             return cursor.rowcount > 0
 
-    def due(self, now: datetime, *, limit: int = 200) -> list[dict[str, Any]]:
+    def due_tenants(self, now: datetime) -> list[str]:
+        """The tenants with something due."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM delayed_actions WHERE status = 'pending' AND due_at <= ? ORDER BY due_at LIMIT ?",
-                (_iso(now), limit),
+                "SELECT DISTINCT tenant_id FROM delayed_actions WHERE status = 'pending' AND due_at <= ?",
+                (_iso(now),),
+            ).fetchall()
+        return [row["tenant_id"] for row in rows]
+
+    def due(self, tenant_id: str, now: datetime, *, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM delayed_actions WHERE tenant_id = ? AND status = 'pending' AND due_at <= ? "
+                "ORDER BY due_at LIMIT ?",
+                (tenant_id, _iso(now), limit),
             ).fetchall()
         return [_decoded(row) for row in rows]
+
+    def export_pending(self, tenant_id: str) -> list[dict[str, Any]]:
+        """What is still waiting, for a migration bundle (every field ``import_pending`` needs)."""
+        return [
+            {key: entry[key] for key in _PORTABLE_FIELDS}
+            for entry in self.list(tenant_id, limit=-1)  # SQLite: a negative limit is no limit
+        ]
+
+    def import_pending(
+        self, tenant_id: str, entries: list[dict[str, Any]], *, supersede_mailboxes: list[str] | None = None
+    ) -> int:
+        """Take over the entries another deployment was waiting to run; returns how many were
+        new. An entry already known here is left as it is, so importing twice changes nothing.
+
+        ``supersede_mailboxes``: this deployment handed these mailboxes off earlier and is
+        taking them back. What it still has waiting for them and the bundle doesn't was
+        carried out (or cancelled) by the other deployment, so it is cancelled here."""
+        added = 0
+        for entry in entries:
+            added += self.schedule(
+                tenant_id,
+                entry["mailbox_id"],
+                entry["provider_message_id"],
+                signature=entry["signature"],
+                due_at=datetime.fromisoformat(entry["due_at"]),
+                actions=entry["actions"],
+                message_id=entry.get("message_id"),
+                conversation_id=entry.get("conversation_id"),
+                step=entry.get("step"),
+            )
+        waiting = {(e["mailbox_id"], e["provider_message_id"], e["signature"]) for e in entries}
+        for mailbox_id in supersede_mailboxes or []:
+            for mine in self.list(tenant_id, mailbox_id=mailbox_id, limit=-1):
+                if (mailbox_id, mine["provider_message_id"], mine["signature"]) not in waiting:
+                    self.cancel(tenant_id, mine["id"])
+        return added
 
     def list(
         self, tenant_id: str, *, mailbox_id: str | None = None, status: str | None = "pending", limit: int = 100
@@ -195,9 +248,19 @@ async def _call(driver: Any, name: str, *args: Any, **kwargs: Any) -> Any:
 class DelayedActionService:
     """Schedules and carries out ``later:`` (see the module docstring)."""
 
-    def __init__(self, store: DelayedActionStore, driver_manager: Any) -> None:
+    def __init__(
+        self,
+        store: DelayedActionStore,
+        driver_manager: Any,
+        *,
+        handed_off: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> None:
         self._store = store
         self._driver_manager = driver_manager
+        # Whether a tenant's mail now belongs to another deployment (ingest.contract.get_handoff).
+        self._handed_off = handed_off
+        # Held while one entry is carried out; see wait_for_entry_in_progress().
+        self._carrying_out = asyncio.Lock()
 
     @property
     def store(self) -> DelayedActionStore:
@@ -235,18 +298,32 @@ class DelayedActionService:
         return due_at
 
     async def run_due(self, now: datetime | None = None) -> list[dict[str, Any]]:
-        """Carry out every entry that is due. Returns each with its ``result``."""
+        """Carry out every entry that is due. Returns each with its ``result``. Entries of a
+        tenant that handed its mail off stay pending, untouched."""
         now = now or datetime.now(UTC)
         done: list[dict[str, Any]] = []
-        for entry in await asyncio.to_thread(self._store.due, now):
-            try:
-                result = await self._carry_out(entry)
-                await asyncio.to_thread(self._store.finish, entry, status="done", result=result, now=now)
-                done.append({**entry, "status": "done", "result": result})
-            except Exception as exc:  # noqa: BLE001 - one mailbox's trouble must not stop the rest
-                logger.warning("later: %s on %s failed (%s); will retry", entry["actions"], entry["provider_message_id"], exc)
-                await asyncio.to_thread(self._store.retry_later, entry, error=str(exc), now=now)
+        for tenant_id in await asyncio.to_thread(self._store.due_tenants, now):
+            for entry in await asyncio.to_thread(self._store.due, tenant_id, now):
+                async with self._carrying_out:
+                    # Asked before every entry: the handoff can come in the middle of a pass.
+                    if self._handed_off is not None and await self._handed_off(tenant_id):
+                        break
+                    try:
+                        result = await self._carry_out(entry)
+                        await asyncio.to_thread(self._store.finish, entry, status="done", result=result, now=now)
+                        done.append({**entry, "status": "done", "result": result})
+                    except Exception as exc:  # noqa: BLE001 - one mailbox's trouble must not stop the rest
+                        logger.warning(
+                            "later: %s on %s failed (%s); will retry", entry["actions"], entry["provider_message_id"], exc
+                        )
+                        await asyncio.to_thread(self._store.retry_later, entry, error=str(exc), now=now)
         return done
+
+    async def wait_for_entry_in_progress(self) -> None:
+        """Return once no entry is being carried out. After the handoff marker is set and this
+        returns, nothing more runs here and the pending entries are final."""
+        async with self._carrying_out:
+            pass
 
     async def _carry_out(self, entry: dict[str, Any]) -> str:
         mailbox_id, message = entry["mailbox_id"], entry["provider_message_id"]

@@ -60,6 +60,7 @@ import { InstallAppCard } from "@/features/attention/InstallAppCard";
 import { useAlertStream } from "@/features/attention/useAlertStream";
 import { transitionAlert } from "@/features/attention/api";
 import type { Alert } from "@/features/attention/types";
+import { mailboxConnectOutcome } from "@/lib/mailboxConnect";
 import { takeMcpSignInResume } from "@/features/connections/useMcpSignIn";
 // --- connections --- the Connections screen and its hand-offs (features/connections)
 import { ConnectionsView } from "@/features/connections/ConnectionsView";
@@ -499,7 +500,7 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
   );
 
   const realMailboxes = useMemo(() => mailboxes.filter((m) => m.mailbox_id !== SYSTEM_MAILBOX_ID), [mailboxes]);
-  const graphMailbox = useMemo(() => realMailboxes.find((m) => m.provider === "microsoft_graph"), [realMailboxes]);
+  const graphMailbox = useMemo(() => realMailboxes.find((m) => m.provider === "microsoft_graph" && !m.server_sign_in), [realMailboxes]);
   // The account being viewed — drives inbox/folders/healthcheck. Defaults to the
   // first real mailbox; the sidebar account switcher (T07.C3) changes it.
   const activeMailbox = useMemo(
@@ -1579,7 +1580,10 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
       const boxes = await loadMailboxes();
       if (cancelled) return;
       const real = boxes.filter((m) => m.mailbox_id !== SYSTEM_MAILBOX_ID);
-      const target = real[0]?.mailbox_id ?? null;
+      // Back from connecting a mailbox: land in it, or say on Connections why it didn't work.
+      const connected = mailboxConnectOutcome();
+      if (connected?.error) setActiveTab("connections");
+      const target = (real.find((m) => m.mailbox_id === connected?.mailboxId) ?? real[0])?.mailbox_id ?? null;
       setSelectedMailboxId(target);
       const connectionWorks = await runHealthcheck(boxes, target ?? undefined);
       if (cancelled) return;
@@ -1587,7 +1591,9 @@ export function WorkspacePage({ context }: WorkspacePageProps) {
       // the mail check ran (switched tabs, or opened another conversation).
       if (!resumed && activeTabRef.current === tabAtStart && conversationIdRef.current === chosen) {
         // --- connections --- back from a same-tab sign-in started on Connections lands there.
-        const savedTab = !resume?.conversationId && resume?.view === "connections" ? "connections" : saved.tab;
+        const savedTab = connected
+          ? (connected.error ? "connections" : "inbox")
+          : !resume?.conversationId && resume?.view === "connections" ? "connections" : saved.tab;
         const wantsChats =
           savedTab === "chats" || savedTab === "automation" || savedTab === "attention" || savedTab === "connections";
         setActiveTab(connectionWorks && !wantsChats ? "inbox" : (savedTab && savedTab !== "inbox" ? savedTab : "chats"));

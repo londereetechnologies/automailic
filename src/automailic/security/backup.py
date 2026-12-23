@@ -12,8 +12,8 @@ automation/branding). Two artifacts (``docs/secret-security.md`` §4):
 - **Migration bundle** (``kind=migration``, docs/migration.md) — everything a deployment needs to
   take over from another: the full archive plus every config scope, each mailbox's mail-watch
   cursor (so the new host resumes the feed where the old one stopped, and mail that arrived in
-  between is processed as live mail, not skipped), artifacts and files, and, unless the caller
-  opts out, the stored secrets. Secrets travel only inside the passphrase-encrypted container,
+  between is processed as live mail, not skipped), the pending ``later:`` actions, artifacts and
+  files, and, unless the caller opts out, the stored secrets. Secrets travel only inside the passphrase-encrypted container,
   are re-encrypted under the target's own root on import, and secrets the source took from the
   environment are never written into it (§3.4: env-owned secrets stay with the deployment).
 
@@ -163,6 +163,12 @@ class BackupService:
         self._persistence = persistence
         self._vault = vault
         self._backup_dir = backup_dir
+        self._delayed_actions: Any = None
+
+    def set_delayed_actions(self, store: Any) -> None:
+        """The programs' pending ``later:`` actions (automailic.delayed_actions), which travel
+        in a migration bundle. Set at bootstrap."""
+        self._delayed_actions = store
 
     # --- serialization -------------------------------------------------------------------
 
@@ -375,6 +381,11 @@ class BackupService:
             "artifacts": artifacts,
             "files": files,
             "blobs": blobs,
+            "delayed_actions": (
+                await asyncio.to_thread(self._delayed_actions.export_pending, tenant_id)
+                if self._delayed_actions is not None
+                else []
+            ),
             "report": report,
         }
 
@@ -420,6 +431,22 @@ class BackupService:
                 await self._persistence.create_file(record)
                 restored_files += 1
 
+        # Mail mailboxes only: the internal chat/config mailbox has no feed to take over.
+        mailbox_ids = [
+            m["id"]
+            for m in full.get("mailboxes", [])
+            if m.get("provider") != "system" and not (m.get("settings") or {}).get("system_mailbox")
+        ]
+        if self._delayed_actions is not None and "delayed_actions" in payload:
+            # A marker here means this deployment is taking back mail it handed off before.
+            coming_back = await self._persistence.get_config(tenant_id, HANDOFF_CONFIG_KEY) is not None
+            counts["delayed_actions"] = await asyncio.to_thread(
+                self._delayed_actions.import_pending,
+                tenant_id,
+                payload["delayed_actions"],
+                supersede_mailboxes=mailbox_ids if coming_back else None,
+            )
+
         report = payload.get("report", {})
         counts.update(
             {
@@ -432,12 +459,7 @@ class BackupService:
                 "secrets_to_provide": sorted(
                     set(report.get("secrets_omitted", [])) | set(report.get("secrets_from_env", []))
                 ),
-                # Mail mailboxes only: the internal chat/config mailbox has no feed to take over.
-                "mailbox_ids": [
-                    m["id"]
-                    for m in full.get("mailboxes", [])
-                    if m.get("provider") != "system" and not (m.get("settings") or {}).get("system_mailbox")
-                ],
+                "mailbox_ids": mailbox_ids,
             }
         )
         return counts

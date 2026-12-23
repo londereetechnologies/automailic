@@ -5,12 +5,16 @@
 //     (Key Vault Secrets User on this vault, nothing else);
 //   * a Key Vault (RBAC, soft delete + purge protection) holding the encryption root and,
 //     optionally, the model API key;
-//   * an Ubuntu 24.04 VM (Trusted Launch) running the signed Automailic image behind Caddy (HTTPS
-//     with an automatic Let's Encrypt certificate), configured from its own tags;
+//   * an Ubuntu 24.04 VM (Trusted Launch) running the signed Automailic image, configured from
+//     its own tags, behind either
+//       - Caddy (accessMode 'public'): HTTPS on the internet, automatic Let's Encrypt cert; or
+//       - Tailscale (accessMode 'tailscale'): reachable ONLY from devices on your tailnet, with
+//         HTTPS from Tailscale Serve. No app port is open to the internet at all;
 //   * a separate managed data disk for the workspace (SQLite on a local block disk, as
 //     docs/container-deployment.md §5 requires), kept when the VM is deleted;
-//   * a VNet, an NSG (80/443 open; SSH closed unless you open it) and a static public IP
-//     with an Azure DNS name.
+//   * a VNet, an NSG and a static public IP (needed for outbound traffic in both modes). The
+//     NSG opens 80/443 in 'public' mode; in 'tailscale' mode it opens only WireGuard's UDP port,
+//     which answers nothing but authenticated tailnet peers. SSH stays closed unless you open it.
 //
 // It grants NO role to any maintainer identity and sends no telemetry anywhere.
 // See docs/customer-hosted.md for the full install, upgrade and backup procedure.
@@ -33,6 +37,9 @@ param signerOidcIssuer string = 'https://token.actions.githubusercontent.com'
 @description('Caddy (TLS front end) image, pinned by digest.')
 param caddyImage string = 'caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7'
 
+@description('Tailscale image for accessMode \'tailscale\', pinned by digest.')
+param tailscaleImage string = 'tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45'
+
 // ---------------------------------------------------------------------------------------
 // Your settings
 // ---------------------------------------------------------------------------------------
@@ -45,19 +52,35 @@ param location string = resourceGroup().location
 @maxLength(16)
 param namePrefix string = 'automailic'
 
-@description('DNS label for the public IP: the server is reachable at https://<dnsLabel>.<location>.cloudapp.azure.com. Must be unique in the region.')
-@minLength(3)
+@description('How Automailic is reached. "public": HTTPS on the internet (Caddy + Let\'s Encrypt). "tailscale": only from devices signed in to your tailnet (Tailscale Serve), nothing exposed to the internet.')
+@allowed(['public', 'tailscale'])
+param accessMode string = 'public'
+
+@description('accessMode "public" only: DNS label for the public IP; the server is reachable at https://<dnsLabel>.<location>.cloudapp.azure.com. Must be unique in the region.')
 @maxLength(63)
-param dnsLabel string
+param dnsLabel string = ''
+
+@description('accessMode "tailscale" only: the machine name on your tailnet (the server is https://<tailscaleMachineName>.<tailnetDnsName>).')
+param tailscaleMachineName string = 'automailic'
+
+@description('accessMode "tailscale" only: your tailnet\'s DNS name, e.g. tail1234.ts.net (Tailscale admin console → DNS). MagicDNS and HTTPS certificates must be on.')
+param tailnetDnsName string = ''
+
+@description('accessMode "tailscale", FIRST DEPLOYMENT ONLY: a one-off, pre-approved Tailscale auth key, stored in Key Vault. The node keeps its identity on the data disk afterwards; leave empty on later deployments.')
+@secure()
+param tailscaleAuthKey string = ''
 
 @description('Optional: your own hostname (e.g. mail-agent.example.com). Create a CNAME from it to the Azure DNS name BEFORE deploying, so the certificate can be issued.')
 param customHostname string = ''
 
-@description('Directory (tenant) ID of the Entra app you sign in with. A specific directory, never "common".')
-param entraTenantId string
+@description('Optional: OAuth client ID (…apps.googleusercontent.com) of a Google "Web application" client you sign in with. Authorized redirect URI = the "signInRedirectUri" output. Set this, the two Entra IDs, or both.')
+param googleClientId string = ''
 
-@description('Application (client) ID of that Entra app (single-page application, redirect URI = the "signInRedirectUri" output).')
-param entraClientId string
+@description('Optional: directory (tenant) ID of the Entra app you sign in with. A specific directory, never "common".')
+param entraTenantId string = ''
+
+@description('Optional: application (client) ID of that Entra app (single-page application, redirect URI = the "signInRedirectUri" output).')
+param entraClientId string = ''
 
 @description('Your sign-in account\'s email / UPN. This account becomes the workspace owner.')
 param ownerEmail string
@@ -71,6 +94,14 @@ param agentModel string = ''
 @description('FIRST DEPLOYMENT ONLY: the encryption root, base64 of 32 random bytes (openssl rand -base64 32). Leave empty on later deployments so the stored key is never replaced.')
 @secure()
 param masterKey string = ''
+
+@description('Optional: that Google client\'s secret, stored in Key Vault. Lets people connect a Gmail mailbox by signing in to it. Leave empty to keep the stored one.')
+@secure()
+param googleClientSecret string = ''
+
+@description('Optional: a client secret of that Entra app, stored in Key Vault. Lets people connect a Microsoft 365 mailbox by signing in to it. Leave empty to keep the stored one.')
+@secure()
+param entraClientSecret string = ''
 
 @description('Optional model API key, stored in Key Vault. Leave empty to keep the stored one, or to enter the key in the web UI instead.')
 @secure()
@@ -105,7 +136,10 @@ param tags object = {}
 
 var suffix = uniqueString(resourceGroup().id)
 var keyVaultName = take('kv-${namePrefix}-${suffix}', 24)
-var hostname = empty(customHostname) ? '${dnsLabel}.${location}.cloudapp.azure.com' : customHostname
+var tailscaleMode = accessMode == 'tailscale'
+var hostname = tailscaleMode
+  ? '${tailscaleMachineName}.${tailnetDnsName}'
+  : (empty(customHostname) ? '${dnsLabel}.${location}.cloudapp.azure.com' : customHostname)
 var keyVaultSecretsUserRole = '4633458b-17de-408a-b874-0445c86b69e6'
 
 // cloud-init holds only scripts (embedded from vm/); settings travel as VM tags and secrets
@@ -190,6 +224,33 @@ resource llmApiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!e
   }
 }
 
+resource googleClientSecretSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(googleClientSecret)) {
+  parent: vault
+  name: 'automailic-google-client-secret'
+  properties: {
+    value: googleClientSecret
+    contentType: 'Google OAuth client secret (connecting mailboxes)'
+  }
+}
+
+resource entraClientSecretSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(entraClientSecret)) {
+  parent: vault
+  name: 'automailic-entra-client-secret'
+  properties: {
+    value: entraClientSecret
+    contentType: 'Entra app client secret (connecting mailboxes)'
+  }
+}
+
+resource tailscaleAuthKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(tailscaleAuthKey)) {
+  parent: vault
+  name: 'automailic-tailscale-auth-key'
+  properties: {
+    value: tailscaleAuthKey
+    contentType: 'Tailscale auth key (first join only)'
+  }
+}
+
 resource vaultSecretsUser 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(vault.id, identity.id, keyVaultSecretsUserRole)
   scope: vault
@@ -206,7 +267,31 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-01-01' = {
   tags: tags
   properties: {
     securityRules: concat(
-      [
+      tailscaleMode ? tailscaleRules : publicRules,
+      empty(sshSourceAddressPrefix) ? [] : sshRule
+    )
+  }
+}
+
+var tailscaleRules = [
+  {
+    // WireGuard. Optional (Tailscale falls back to its relays without it) but gives phones a
+    // direct, faster path. It answers only packets from authenticated tailnet peers.
+    name: 'allow-tailscale-wireguard'
+    properties: {
+      priority: 100
+      direction: 'Inbound'
+      access: 'Allow'
+      protocol: 'Udp'
+      sourceAddressPrefix: 'Internet'
+      sourcePortRange: '*'
+      destinationAddressPrefix: '*'
+      destinationPortRange: '41641'
+    }
+  }
+]
+
+var publicRules = [
         {
           name: 'allow-https'
           properties: {
@@ -234,11 +319,7 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-01-01' = {
             destinationPortRange: '80'
           }
         }
-      ],
-      empty(sshSourceAddressPrefix) ? [] : sshRule
-    )
-  }
-}
+]
 
 resource vnet 'Microsoft.Network/virtualNetworks@2024-01-01' = {
   name: 'vnet-${namePrefix}'
@@ -271,7 +352,8 @@ resource publicIp 'Microsoft.Network/publicIPAddresses@2024-01-01' = {
   }
   properties: {
     publicIPAllocationMethod: 'Static'
-    dnsSettings: {
+    // Tailscale mode needs the IP only for outbound traffic, so it gets no public DNS name.
+    dnsSettings: tailscaleMode || empty(dnsLabel) ? null : {
       domainNameLabel: dnsLabel
     }
   }
@@ -333,12 +415,16 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
     'automailic-signer-identity-regexp': signerIdentityRegexp
     'automailic-signer-oidc-issuer': signerOidcIssuer
     'automailic-caddy-image': caddyImage
+    'automailic-tailscale-image': tailscaleImage
+    'automailic-access-mode': accessMode
+    'automailic-tailscale-machine-name': tailscaleMachineName
     'automailic-hostname': hostname
     'automailic-key-vault': vault.name
     // The resource ID (known before deployment; tags can't use the client ID, which isn't).
     'automailic-identity-resource-id': identity.id
     'automailic-entra-tenant-id': entraTenantId
     'automailic-entra-client-id': entraClientId
+    'automailic-google-client-id': googleClientId
     'automailic-owner-email': ownerEmail
     'automailic-agent-base-url': agentBaseUrl
     'automailic-agent-model': agentModel
@@ -419,17 +505,24 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
     // The VM reads the key on first boot: the role and the secret must exist by then.
     vaultSecretsUser
     masterKeySecret
+    tailscaleAuthKeySecret
   ]
 }
 
 @description('Open this to use Automailic.')
 output url string = 'https://${hostname}/ui'
 
-@description('Register this exact URI on the Entra app (Single-page application platform).')
+@description('Register this exact URI on your sign-in app: the Google client\'s "Authorized redirect URIs" and/or the Entra app\'s Single-page application platform.')
 output signInRedirectUri string = 'https://${hostname}/ui'
 
-@description('Azure DNS name of the public IP (CNAME target for customHostname).')
-output azureFqdn string = publicIp.properties.dnsSettings.fqdn
+@description('For connecting mailboxes: also register this URI, on the same Google client and/or on the Entra app\'s Web platform (not Single-page application).')
+output mailboxRedirectUri string = 'https://${hostname}/auth/mailbox/callback'
+
+@description('Google client only: the "Authorized JavaScript origins" entry.')
+output signInOrigin string = 'https://${hostname}'
+
+@description('Azure DNS name of the public IP (CNAME target for customHostname); empty in tailscale mode.')
+output azureFqdn string = publicIp.properties.?dnsSettings.?fqdn ?? ''
 
 output keyVaultName string = vault.name
 output vmName string = vm.name

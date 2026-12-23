@@ -298,6 +298,7 @@ async def register_builtin_setup_tools(
             request,
             conversation_id=context.conversation_id,
             actor=context.tool_name,
+            actor_user_id=context.actor_user_id,
         )
 
     async def drivers_healthcheck_mailbox(args: dict[str, Any], context: ToolExecutionContext) -> dict[str, Any]:

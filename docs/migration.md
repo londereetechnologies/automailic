@@ -41,6 +41,7 @@ because the bundle can hold your mail credentials.
 | Automation programs, skills, prompts, branding, settings | Every config scope: tenant, mailbox, user |
 | Mailbox views, groups and memberships, artifacts, files (with their bytes) | |
 | Each mailbox's **mail-watch cursor** and last poll time | So the new deployment resumes the feed where the old one stopped |
+| What the program's **`later:` steps** are still waiting to do | The new deployment carries them out when they are due |
 | **Stored credentials** (mail passwords and OAuth tokens, model and MCP keys) | Included by default. Use `--no-secrets` to leave them out |
 
 | Never in the bundle | Why |
@@ -66,7 +67,10 @@ auto-replies, two moves. So by default, `migrate export` **hands off** first:
 1. It records a handoff marker (`deployment.handoff`) in the old deployment's database.
 2. While the marker is set, that deployment's mail watcher polls nothing, ignores push
    notifications, and replays no interrupted agent turns. This holds across restarts.
-3. The bundle is built *after* the marker is set, so the cursors it carries are final.
+3. It carries out no more `later:` actions (delete in 5 days, archive in 4 hours). The ones still
+   waiting go into the bundle, and the new deployment runs them. If the mail moves back later,
+   the ones the other deployment already dealt with are dropped, not run a second time.
+4. The bundle is built *after* the marker is set, so the cursors it carries are final.
 
 The CLI refuses to hand off while the server is running, so that no poll or agent turn is half
 done when the bundle is cut. Through the API (`POST /api/backups/export` with

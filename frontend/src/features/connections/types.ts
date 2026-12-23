@@ -98,6 +98,7 @@ export interface MailboxConnectionRow {
   id: string;
   address: string | null;
   provider: string;
+  server_sign_in?: "google" | "microsoft" | null;
   provider_label: string;
   owned: boolean;
   status: ConnectionStatus;
