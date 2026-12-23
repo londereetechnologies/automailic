@@ -1,0 +1,63 @@
+# Desktop app (desktop/): build local mode on macOS and Windows, then smoke-test the real app
+# on a fresh machine: first-launch install, the server answering, quit, relaunch
+# (desktop/runtime/smoke_test.py). Unsigned debug builds; nothing is published.
+
+name: Desktop
+
+on:
+  pull_request:
+    paths:
+      - "desktop/**"
+      - "pyproject.toml"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  local-mode:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: desktop
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install uv
+        run: |
+          python -m pip install uv
+          echo "UV=$(python -c 'import uv; print(uv.find_uv_bin())')" >> "$GITHUB_ENV"
+      - run: npm ci
+      - name: Prepare the files local mode ships (uv, wheel, pinned requirements)
+        run: python runtime/build.py
+      - name: Build the app (debug, resources next to the executable)
+        run: npx tauri build --debug --no-bundle --config src-tauri/tauri.local-runtime.conf.json
+
+      - name: Smoke-test the app
+        timeout-minutes: 25
+        run: |
+          app=src-tauri/target/debug/automailic-desktop
+          app="$PWD/$app"
+          [ "$RUNNER_OS" = "Windows" ] && app="$(cygpath -w "$app.exe")"
+          python -u runtime/smoke_test.py "$app"

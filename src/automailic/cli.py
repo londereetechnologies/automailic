@@ -34,6 +34,14 @@ from automailic.events import AutomationStartRequestedPayload, ConversationCreat
 SYSTEM_MAILBOX_ID = "__system__"
 from automailic.persistence import SQLitePersistenceDriver
 from automailic.runtime_bootstrap import DEFAULT_AGENT_MODEL, DEFAULT_OPENAI_COMPATIBLE_BASE_URL
+from automailic.server_lifecycle import (
+    WorkspaceInUseError,
+    WorkspaceLock,
+    parent_pid_from_env,
+    port_in_use,
+    port_in_use_message,
+    watch_parent,
+)
 from automailic.tls import LOOPBACK_BIND_HOSTS, ensure_managed_cert
 from automailic.manifest import (
     ManifestConfigError,
@@ -166,6 +174,13 @@ mail_app = typer.Typer(
     help="Local sandbox mail for demos and tests: deliver, compose and list messages (no real account needed)."
 )
 app.add_typer(mail_app, name="mail")
+migrate_app = typer.Typer(
+    help=(
+        "Move this workspace to another deployment (laptop → cloud and back): export a "
+        "passphrase-encrypted bundle, import it on the other side. See docs/migration.md."
+    )
+)
+app.add_typer(migrate_app, name="migrate")
 
 AUTOMAILIC_HOME_ENV = "AUTOMAILIC_HOME"
 
@@ -818,6 +833,46 @@ def launch_server(
             "Supply --ssl-certfile and --ssl-keyfile, or bind to a loopback address "
             "(127.0.0.1 / localhost) for local development."
         )
+    launch_url = build_page_url(config, page=page)
+    # One server per workspace: a second `serve` (or the desktop app starting one while the CLI
+    # already serves) stops here instead of racing the first for the same SQLite database.
+    workspace_lock = WorkspaceLock(config.data_path, url=launch_url)
+    try:
+        workspace_lock.acquire()
+    except WorkspaceInUseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    try:
+        _serve_locked(
+            config,
+            launch_url=launch_url,
+            open_browser=open_browser,
+            log_level=log_level,
+            mail_watch=mail_watch,
+            proxy_tls=proxy_tls,
+            managed_tls=managed_tls,
+            is_remote=is_remote,
+            entra_client_id=entra_client_id,
+            entra_tenant_id=entra_tenant_id,
+        )
+    finally:
+        workspace_lock.release()
+
+
+def _serve_locked(
+    config: LocalCliConfig,
+    *,
+    launch_url: str,
+    open_browser: bool,
+    log_level: str,
+    mail_watch: dict[str, object],
+    proxy_tls: bool,
+    managed_tls: bool,
+    is_remote: bool,
+    entra_client_id: str | None,
+    entra_tenant_id: str | None,
+) -> None:
+    """The rest of launch_server, run while this process holds the workspace lock."""
     runtime = ensure_local_runtime(config)
     # Any non-loopback bind is a remote exposure: require a session token on every
     # /api/* call instead of trusting the host. Loopback keeps the single-operator
@@ -863,16 +918,19 @@ def launch_server(
             "your reverse proxy's address.",
             err=True,
         )
-    launch_url = build_page_url(config, page=page)
+    # Started by the desktop app: stop gracefully if the app goes away (crash, force quit),
+    # so the server isn't left running with nothing to show or stop it.
+    parent_pid = parent_pid_from_env()
+    if parent_pid is not None:
+        watch_parent(parent_pid)
     try:
         if open_browser:
             threading.Timer(0.75, lambda: webbrowser.open(launch_url, new=2)).start()
         typer.echo(f"Automailic running at {launch_url}")
         typer.echo("Press Ctrl+C to stop.")
-        uvicorn.run(
+        _run_uvicorn(
+            config,
             app_instance,
-            host=config.host,
-            port=config.port,
             log_level=log_level,
             ssl_certfile=str(Path(config.ssl_certfile).expanduser()) if config.ssl_certfile else None,
             ssl_keyfile=str(Path(config.ssl_keyfile).expanduser()) if config.ssl_keyfile else None,
@@ -889,6 +947,17 @@ def launch_server(
         )
     finally:
         close_runtime(runtime)
+
+
+def _run_uvicorn(config: LocalCliConfig, app_instance: object, **options: object) -> None:
+    """uvicorn.run on the configured host and port, explaining a port that's already taken."""
+    try:
+        uvicorn.run(app_instance, host=config.host, port=config.port, **options)
+    except SystemExit as exc:
+        # uvicorn logs the bare OSError and exits 1 when it can't bind.
+        if exc.code not in (0, None) and port_in_use(config.host, config.port):
+            typer.echo(port_in_use_message(config.host, config.port), err=True)
+        raise
 
 
 # --- Terminal chat client (US-UMT-14) ---------------------------------------
@@ -1779,10 +1848,241 @@ def status() -> None:
     typer.echo(f"sensitive_config: {config.sensitive_config_file}")
     typer.echo(f"tenant: {config.tenant_id} ({config.tenant_name})")
     typer.echo(f"server_running: {is_server_running(config)}")
+    handoff = _read_handoff(config)
+    if handoff is not None:
+        typer.echo(
+            f"mail_handoff: handed off at {handoff.get('at')}; this deployment processes no mail "
+            "(undo with 'automailic migrate resume')"
+        )
     typer.echo(f"agent_model_default: {config.agent_model or DEFAULT_AGENT_MODEL}")
     typer.echo(f"agent_base_url_default: {config.agent_base_url or DEFAULT_OPENAI_COMPATIBLE_BASE_URL}")
     for page_name, url in local_urls(config).items():
         typer.echo(f"{page_name}: {url}")
+
+
+# --------------------------------------------------------------------------- #
+# migrate: move a workspace between deployments (docs/migration.md)
+# --------------------------------------------------------------------------- #
+
+MIGRATION_PASSPHRASE_ENV = "AUTOMAILIC_MIGRATION_PASSPHRASE"
+_MIN_MIGRATION_PASSPHRASE = 12
+
+
+def _migration_passphrase(passphrase_file: Path | None, *, confirm: bool) -> str:
+    """The bundle passphrase: from a file, the environment, or (on a terminal) a hidden
+    prompt. It is never accepted as a command-line argument, where it would land in shell
+    history and process listings."""
+    if passphrase_file is not None:
+        try:
+            value = passphrase_file.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise typer.BadParameter(f"cannot read {passphrase_file}: {exc}") from exc
+    elif os.environ.get(MIGRATION_PASSPHRASE_ENV):
+        value = os.environ[MIGRATION_PASSPHRASE_ENV]
+    elif click.get_text_stream("stdin").isatty():
+        value = typer.prompt("Bundle passphrase", hide_input=True, confirmation_prompt=confirm)
+    else:
+        raise typer.BadParameter(
+            f"no passphrase: pass --passphrase-file or set {MIGRATION_PASSPHRASE_ENV}"
+        )
+    if confirm and len(value) < _MIN_MIGRATION_PASSPHRASE:
+        raise typer.BadParameter(
+            f"use a passphrase of at least {_MIN_MIGRATION_PASSPHRASE} characters: the bundle can hold your mail credentials"
+        )
+    return value
+
+
+def _read_handoff(config: LocalCliConfig) -> dict | None:
+    """The handoff marker, read straight from the database (no runtime needed for status)."""
+    from automailic.ingest.contract import HANDOFF_CONFIG_KEY
+
+    if not config.db_path.exists():
+        return None
+    persistence = SQLitePersistenceDriver(config.db_path)
+    try:
+        value = persistence.get_config(config.tenant_id, HANDOFF_CONFIG_KEY)
+    except Exception:  # noqa: BLE001 - status must not fail on a store it can't read
+        return None
+    finally:
+        persistence.close()
+    return value if isinstance(value, dict) else None
+
+
+@migrate_app.command("export")
+def migrate_export(
+    output: Path | None = typer.Option(
+        None, "-o", "--output", help="Bundle file to write (default: ./automailic-migration-<tenant>-<date>.acbak)."
+    ),
+    handoff: bool = typer.Option(
+        True,
+        "--handoff/--keep-running",
+        help=(
+            "Hand this workspace's mail off to the deployment you import into: from now on this one "
+            "stops processing mail, so the two never both act on a message (default). "
+            "--keep-running exports a copy and leaves this deployment in charge."
+        ),
+    ),
+    include_secrets: bool = typer.Option(
+        True,
+        "--include-secrets/--no-secrets",
+        help="Carry stored credentials (mail passwords and tokens, API keys) in the encrypted bundle (default), or leave them out and re-enter them on the target.",
+    ),
+    passphrase_file: Path | None = typer.Option(
+        None, "--passphrase-file", help=f"Read the bundle passphrase from this file (or set {MIGRATION_PASSPHRASE_ENV})."
+    ),
+) -> None:
+    """Export everything another deployment needs to take over this workspace."""
+    from automailic.ingest.contract import HANDOFF_CONFIG_KEY
+
+    config = load_config()
+    if config is None:
+        raise typer.BadParameter("no saved config found; run 'automailic quickstart' first")
+    if handoff and is_server_running(config):
+        raise typer.BadParameter(
+            "the server is running: stop it first (Ctrl+C where 'automailic serve' runs, or stop the "
+            "container), so no mail is half-processed during the handoff. Or pass --keep-running to "
+            "export a copy without handing off."
+        )
+    passphrase = _migration_passphrase(passphrase_file, confirm=True)
+    target = output or Path.cwd() / f"automailic-migration-{config.tenant_id}-{time.strftime('%Y%m%d-%H%M%S')}.acbak"
+    runtime = ensure_local_runtime(config)
+    try:
+        service = runtime.backup_service
+        if service is None:
+            raise typer.BadParameter("backups are not available in this workspace")
+        persistence = runtime.persistence
+
+        async def _export() -> tuple[bytes, dict]:
+            if handoff:
+                # Marker first: the bundle then records it was handed off, and if anything
+                # below fails the marker is rolled back so mail keeps being processed here.
+                from automailic.domain import utc_now
+
+                await persistence.set_config(
+                    config.tenant_id,
+                    HANDOFF_CONFIG_KEY,
+                    {"at": utc_now().isoformat(), "note": f"handed off via {target.name}"},
+                )
+            try:
+                return await service.export_migration(
+                    config.tenant_id, passphrase, include_secrets=include_secrets
+                )
+            except BaseException:
+                if handoff:
+                    await persistence.delete_config(config.tenant_id, HANDOFF_CONFIG_KEY)
+                raise
+
+        blob, report = asyncio.run(_export())
+        mailboxes = [
+            m for m in asyncio.run(persistence.list_mailboxes(config.tenant_id)) if m.provider != "system"
+        ]
+    finally:
+        close_runtime(runtime)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(blob)
+
+    typer.echo(f"Wrote {target} ({len(blob):,} bytes, {len(mailboxes)} mailbox(es)).")
+    if include_secrets:
+        typer.echo(f"Credentials included: {len(report['secrets_included'])} (encrypted under your passphrase).")
+    if report["secrets_omitted"]:
+        typer.echo("Not included, re-enter on the new deployment: " + ", ".join(report["secrets_omitted"]))
+    if report["secrets_from_env"]:
+        typer.echo(
+            "Set from this deployment's environment, so set them on the new one too: "
+            + ", ".join(report["secrets_from_env"])
+        )
+    if handoff:
+        typer.echo(
+            "This deployment has handed off its mail and will not process any until you import the "
+            "bundle elsewhere. Changed your mind? Run 'automailic migrate resume'."
+        )
+    typer.echo("Next, on the new deployment: automailic migrate import " + target.name)
+
+
+@migrate_app.command("import")
+def migrate_import(
+    file: Path = typer.Argument(..., help="Bundle written by 'automailic migrate export'."),
+    passphrase_file: Path | None = typer.Option(
+        None, "--passphrase-file", help=f"Read the bundle passphrase from this file (or set {MIGRATION_PASSPHRASE_ENV})."
+    ),
+) -> None:
+    """Import a migration bundle: this deployment takes over the mail from where the other stopped."""
+    from automailic.ingest.contract import HANDOFF_CONFIG_KEY
+    from automailic.security.backup import decrypt_portable
+
+    try:
+        blob = file.read_bytes()
+    except OSError as exc:
+        raise typer.BadParameter(f"cannot read {file}: {exc}") from exc
+    passphrase = _migration_passphrase(passphrase_file, confirm=False)
+    config, runtime = require_saved_runtime()
+    try:
+        service = runtime.backup_service
+        if service is None:
+            raise typer.BadParameter("backups are not available in this workspace")
+        try:
+            payload = service.deserialize(decrypt_portable(blob, passphrase))
+        except Exception as exc:  # noqa: BLE001 - wrong passphrase / not a bundle
+            raise typer.BadParameter(f"cannot open {file.name}: wrong passphrase or not an automailic bundle") from exc
+        if payload.get("kind") != "migration":
+            raise typer.BadParameter(
+                f"{file.name} is a {payload.get('kind')!r} backup, not a migration bundle; restore it from the app instead"
+            )
+
+        async def _import() -> dict:
+            result = await service.restore_migration(config.tenant_id, payload)
+            # Importing means this deployment owns the mail now (e.g. moving back to a laptop
+            # that handed off earlier).
+            await runtime.persistence.delete_config(config.tenant_id, HANDOFF_CONFIG_KEY)
+            return result
+
+        result = asyncio.run(_import())
+        running = is_server_running(config)
+    finally:
+        close_runtime(runtime)
+    typer.echo(
+        f"Imported {len(result['mailbox_ids'])} mailbox(es), {result['conversations']} conversation(s), "
+        f"{result['messages']} message(s), {result['secrets']} credential(s)."
+    )
+    if result["secrets_to_provide"]:
+        typer.echo(
+            "Provide these on this deployment (environment or the app's connection settings): "
+            + ", ".join(result["secrets_to_provide"])
+        )
+    typer.echo(
+        "Mail that arrived since the export is picked up from where the old deployment stopped "
+        "and processed as new mail."
+    )
+    if running:
+        typer.echo("Restart the server so it starts watching the imported mailboxes.")
+
+
+@migrate_app.command("resume")
+def migrate_resume() -> None:
+    """Take the mail back after 'migrate export' handed it off (e.g. the move was abandoned)."""
+    from automailic.ingest.contract import HANDOFF_CONFIG_KEY, get_handoff
+
+    config, runtime = require_saved_runtime()
+    try:
+        async def _resume() -> dict | None:
+            marker = await get_handoff(runtime.persistence, config.tenant_id)
+            await runtime.persistence.delete_config(config.tenant_id, HANDOFF_CONFIG_KEY)
+            return marker
+
+        marker = asyncio.run(_resume())
+        running = is_server_running(config)
+    finally:
+        close_runtime(runtime)
+    if marker is None:
+        typer.echo("This deployment had not handed off its mail; nothing to do.")
+        return
+    typer.echo(
+        "This deployment processes its mail again, from where it stopped. If you already imported "
+        "the bundle elsewhere, stop that deployment, or both will act on the same mail."
+    )
+    if running:
+        typer.echo("Restart the server to start watching again.")
 
 
 @app.command("config-path")

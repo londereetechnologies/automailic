@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { BellIcon } from "@/components/icons";
 
 import { SEVERITY_TOKENS } from "@/features/attention/alertTokens";
 import { AlertCard } from "@/features/attention/AlertCard";
 import type { Alert } from "@/features/attention/types";
 import { useOnOpenConnections } from "@/features/connections/navigation";
+import { setAppBadge } from "@/lib/install";
 
 export interface AttentionBellProps {
   alerts: Alert[];
@@ -20,6 +21,8 @@ export function AttentionBell({ alerts, badge, onOpenAttention, onOpenAlert }: A
   const [open, setOpen] = useState(false);
   // An alert's "Open Connections" switches the main view: get out of its way.
   useOnOpenConnections(() => setOpen(false));
+  // The same count on the installed app's icon.
+  useEffect(() => setAppBadge(badge), [badge]);
   const top = alerts.slice(0, 3);
   const tint = alerts.length > 0 ? SEVERITY_TOKENS[alerts[0].severity].colorVar : "var(--ac-muted)";
 

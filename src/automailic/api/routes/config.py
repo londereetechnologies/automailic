@@ -14,6 +14,7 @@ from automailic.bootstrap import refresh_agent_runtime
 from automailic.branding import BRANDING_CONFIG_KEY, merge_branding, sanitize_branding_update
 from automailic.contacts import ContactService
 from automailic.events import generate_event_id
+from automailic.ingest.contract import HANDOFF_CONFIG_KEY
 from automailic.program import parse_scope_ref
 from automailic.rules import RuleEvaluationContext
 from automailic.setup_tools import MailboxConfigurationRequest, SetupStatus, SkillDefinition, ToolRegistrationManifest
@@ -407,7 +408,7 @@ def register(app, deps):
             data = base64.b64decode(payload.file_base64)
         except Exception as exc:  # noqa: BLE001
             raise ToolValidationError("file_base64 is not valid base64") from exc
-        return await coordinator.fulfil_import(
+        outcome = await coordinator.fulfil_import(
             resolved_tenant_id,
             payload.request_id,
             data=data,
@@ -415,6 +416,17 @@ def register(app, deps):
             filename=payload.filename,
             actor="api.backups.import",
         )
+        result = outcome.get("result") or {}
+        if outcome.get("ok") and result.get("kind") == "migration":
+            # This deployment takes the mail over: drop a handoff marker of its own (moving
+            # back to a deployment that handed off earlier) and start watching the imported
+            # mailboxes from the cursors the bundle carried.
+            supervisor = getattr(deps, "mail_watch_supervisor", None)
+            if supervisor is not None:
+                outcome["watching"] = await supervisor.resume_after_handoff(resolved_tenant_id)
+            else:
+                await deps.get_runtime(request).persistence.delete_config(resolved_tenant_id, HANDOFF_CONFIG_KEY)
+        return outcome
 
     @app.post("/api/backups/export")
     async def export_backup(
@@ -428,16 +440,58 @@ def register(app, deps):
         service = deps.get_runtime(request).backup_service
         if service is None:
             raise ToolUnavailableError("backup export is not available on this deployment")
+        if payload.scope != "migration":
+            try:
+                blob = await service.export_archive(resolved_tenant_id, payload.passphrase, scope=payload.scope)
+            except ValueError as exc:  # unknown scope
+                raise ToolValidationError(str(exc)) from exc
+            filename = f"automailic-{payload.scope}-backup.acbak"
+            return Response(
+                content=blob,
+                media_type="application/octet-stream",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        # Migration bundle (docs/migration.md). With handoff, mail processing stops here first
+        # and waits out any poll round in flight, so the bundle holds the final cursors.
+        supervisor = getattr(deps, "mail_watch_supervisor", None)
+        if payload.handoff and supervisor is None:
+            raise ToolUnavailableError("mail handoff is not available on this deployment")
+        if payload.handoff:
+            await supervisor.hand_off(resolved_tenant_id, note="handed off via api.backups.export")
         try:
-            blob = await service.export_archive(resolved_tenant_id, payload.passphrase, scope=payload.scope)
-        except ValueError as exc:  # unknown scope
-            raise ToolValidationError(str(exc)) from exc
-        filename = f"automailic-{payload.scope}-backup.acbak"
+            blob, report = await service.export_migration(
+                resolved_tenant_id, payload.passphrase, include_secrets=payload.include_secrets
+            )
+        except BaseException:
+            if payload.handoff:
+                await supervisor.resume_after_handoff(resolved_tenant_id)
+            raise
         return Response(
             content=blob,
             media_type="application/octet-stream",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={
+                "Content-Disposition": 'attachment; filename="automailic-migration.acbak"',
+                # Names only, never values: what the operator must provide on the target.
+                "X-Automailic-Secrets-To-Provide": ",".join(
+                    sorted(set(report["secrets_omitted"]) | set(report["secrets_from_env"]))
+                ),
+                "X-Automailic-Handoff": "1" if payload.handoff else "0",
+            },
         )
+
+    @app.post("/api/backups/handoff/resume")
+    async def resume_after_handoff(
+        request: Request,
+        tenant_id: str = Header(default=None, alias="X-Tenant-Id"),
+    ) -> dict[str, object]:
+        """Undo a migration handoff: this deployment processes its mail again."""
+        resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
+        await ConversationVisibility(deps).require_workspace_manager(request, resolved_tenant_id)
+        supervisor = getattr(deps, "mail_watch_supervisor", None)
+        if supervisor is None:
+            await deps.get_runtime(request).persistence.delete_config(resolved_tenant_id, HANDOFF_CONFIG_KEY)
+            return {"watching": []}
+        return {"watching": await supervisor.resume_after_handoff(resolved_tenant_id)}
 
     @app.post("/api/config/mailboxes/{mailbox_id}")
     async def configure_mailbox(

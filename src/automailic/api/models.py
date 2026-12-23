@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
+from typing import Literal
+
 from automailic.domain import AutomationMode
 from automailic.runtime_bootstrap import AgentRuntimeProvider, DecisionProvider, EmbeddingProvider
 from automailic.setup_tools import McpServerManifest, ToolRegistrationManifest
@@ -10,12 +14,99 @@ from pydantic import BaseModel, ConfigDict, Field
 class ApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+class DeviceRenameRequest(ApiModel):
+    name: str
+
+
+class DesktopOAuthClient(ApiModel):
+    """A provider's native-app OAuth client for the desktop app (desktop/README.md).
+
+    The desktop app signs in through the system browser with authorization code + PKCE and a
+    loopback redirect (``http://127.0.0.1:<any port>``), then posts the provider's access token
+    to ``/api/auth/oauth/{provider}``. The web UI's client can't be reused for that: providers
+    only allow loopback redirects on clients registered as desktop / native apps.
+    """
+
+    client_id: str
+    # Microsoft only: the directory the app is registered in, and the authority built from it.
+    # Pin a directory ID for work/school accounts; "common" can only vouch for personal accounts
+    # (a multi-tenant app can't stop another directory's admin from claiming your address).
+    tenant_id: str | None = None
+    authority: str | None = None
+    scopes: list[str] = Field(default_factory=list)
+    # Google only. Google's "Desktop app" clients need their client secret in the token
+    # request, and Google treats it as public (it ships inside every installed app), so it is
+    # safe to publish here. Never put a web or confidential client's secret in this field.
+    client_secret: str | None = None
+
+#: Scopes the server's sign-in check needs: Microsoft Graph /me, Google OpenID userinfo.
+DESKTOP_MICROSOFT_SCOPES = ["openid", "profile", "email", "User.Read"]
+DESKTOP_GOOGLE_SCOPES = ["openid", "email", "profile"]
+MICROSOFT_LOGIN_HOST = "https://login.microsoftonline.com"
+
+def desktop_oauth_from_env(environ: Mapping[str, str] | None = None) -> dict[str, DesktopOAuthClient]:
+    """The desktop app's OAuth clients from the environment, keyed by provider.
+
+    ``AUTOMAILIC_DESKTOP_MICROSOFT_CLIENT_ID`` with optional ``…_MICROSOFT_TENANT_ID`` (unset:
+    ``resolve_desktop_oauth`` falls back to the web sign-in's directory), and
+    ``AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_ID`` with ``…_GOOGLE_CLIENT_SECRET``. A provider with no
+    client ID is left out, so the descriptor offers the desktop app nothing for it.
+
+    ``…_GOOGLE_CLIENT_SECRET`` is published in the unauthenticated descriptor. That is only
+    acceptable for a Google OAuth client of type "Desktop app", whose secret Google treats as
+    public. Never set it to a Web application client's secret.
+    """
+    env = os.environ if environ is None else environ
+    clients: dict[str, DesktopOAuthClient] = {}
+    microsoft_id = env.get("AUTOMAILIC_DESKTOP_MICROSOFT_CLIENT_ID", "").strip()
+    if microsoft_id:
+        clients["microsoft"] = DesktopOAuthClient(
+            client_id=microsoft_id,
+            tenant_id=env.get("AUTOMAILIC_DESKTOP_MICROSOFT_TENANT_ID", "").strip() or None,
+            scopes=list(DESKTOP_MICROSOFT_SCOPES),
+        )
+    google_id = env.get("AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_ID", "").strip()
+    if google_id:
+        clients["google"] = DesktopOAuthClient(
+            client_id=google_id,
+            scopes=list(DESKTOP_GOOGLE_SCOPES),
+            client_secret=env.get("AUTOMAILIC_DESKTOP_GOOGLE_CLIENT_SECRET", "").strip() or None,
+        )
+    return clients
+
+def resolve_desktop_oauth(
+    clients: Mapping[str, DesktopOAuthClient], *, web_sign_in_tenant_id: str | None
+) -> dict[str, DesktopOAuthClient]:
+    """Fill in the Microsoft directory and authority the desktop app signs in through.
+
+    A directory set for the desktop client wins; otherwise it shares the web sign-in's Entra
+    directory; otherwise ``common``. The sign-in allow-list (``auth.TrustedMicrosoftApp``) reads
+    that value: a directory ID accepts work/school accounts from that directory only, while
+    ``common`` accepts personal Microsoft accounts only and refuses every work account.
+    """
+    resolved = dict(clients)
+    microsoft = resolved.get("microsoft")
+    if microsoft is not None:
+        tenant = (microsoft.tenant_id or "").strip() or (web_sign_in_tenant_id or "").strip() or "common"
+        resolved["microsoft"] = microsoft.model_copy(
+            update={"tenant_id": tenant, "authority": f"{MICROSOFT_LOGIN_HOST}/{tenant}"}
+        )
+    return resolved
+
 class OAuthLoginRequest(ApiModel):
     """A provider access token captured by the browser sign-in (e.g. an MSAL popup).
     The server verifies it against the provider before minting a session — the token
     is proof, not the identity claim itself."""
 
     access_token: str
+    # Remember this device (automailic.devices): a long-lived device session instead of the
+    # 12 h default. ``device_platform`` labels it in the device list.
+    remember_device: bool = False
+    device_name: str | None = None
+    device_platform: Literal["pwa", "desktop", "browser"] = "browser"
+    # Native clients only (the desktop shell): also return the session token in the body so
+    # it can be kept in the OS keychain. Refused for browser requests (they send Origin).
+    return_token: bool = False
 
 class ApiSettings(ApiModel):
     local_mode: bool = True
@@ -62,6 +153,9 @@ class ApiSettings(ApiModel):
     # directory (tenant) ID and application (client) ID.
     entra_sign_in_client_id: str | None = None
     entra_sign_in_tenant_id: str | None = None
+    # The desktop app's own OAuth clients, published in /api/auth/descriptor under "desktop".
+    # Read from AUTOMAILIC_DESKTOP_* environment variables by default (desktop_oauth_from_env).
+    desktop_oauth: dict[str, DesktopOAuthClient] = Field(default_factory=desktop_oauth_from_env)
 
 class SecureInputProvisionRequest(ApiModel):
     value: str
@@ -401,7 +495,12 @@ class BackupImportRequest(ApiModel):
 
 class BackupExportRequest(ApiModel):
     passphrase: str
+    # "program" | "full" | "migration" (docs/migration.md).
     scope: str = "full"
+    # Migration only: carry stored credentials in the encrypted bundle.
+    include_secrets: bool = True
+    # Migration only: stop processing mail here first (the importing deployment takes over).
+    handoff: bool = False
 
 class PluginQuickActionRequest(ApiModel):
     conversation_id: str

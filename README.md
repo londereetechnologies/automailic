@@ -194,6 +194,21 @@ export AUTOMAILIC_HOME=~/.automailic-demo
 automailic quickstart --configure-only --port 3100 --tenant-name "Castle & Compass"
 ```
 
+### Moving to another deployment
+
+To move a workspace, for example from a laptop to an always-on cloud container, export a
+passphrase-encrypted bundle and import it on the other side:
+
+```bash
+automailic migrate export -o move.acbak   # on the old deployment (stop its server first)
+automailic migrate import move.acbak      # on the new one, then (re)start its server
+```
+
+The new deployment picks up each mailbox's feed where the old one stopped. Mail that arrived in
+between is processed as new mail, and the old deployment stops processing so the two never both
+act on a message. See [docs/migration.md](docs/migration.md), which also covers how mail is
+caught up after a deployment was offline.
+
 ## Local sandbox mailbox (demos, trials, tests)
 
 A directory-backed mailbox (provider `local`) that runs the real ingest pipeline, automation

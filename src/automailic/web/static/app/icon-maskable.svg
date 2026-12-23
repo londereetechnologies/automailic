@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Maskable variant: full-bleed background, glyph inside the 80% safe zone. -->
+  <rect width="512" height="512" fill="#0d1218"/>
+  <g transform="translate(256 256) scale(0.72) translate(-279 -214)">
+    <g fill="none" stroke="#5ad1ff" stroke-width="28" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="96" y="168" width="280" height="200" rx="28"/>
+      <path d="M110 188 L236 284 L362 188"/>
+    </g>
+    <path fill="#5ad1ff" d="M410 60 L426 96 L462 112 L426 128 L410 164 L394 128 L358 112 L394 96 Z"/>
+  </g>
+</svg>

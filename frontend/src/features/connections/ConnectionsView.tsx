@@ -23,6 +23,7 @@ import {
   toolCountCopy,
   toolHelpPrompt,
 } from "./copy";
+import { DeviceRowItem, useDevices } from "./DeviceRows";
 import { McpSignInButton, McpSignInStatus } from "./McpSignInControls";
 import { askAssistant } from "./navigation";
 import type {
@@ -580,6 +581,7 @@ export function ConnectionsView({ tenantId, alerts, focusServerId, onFocusHandle
     [alerts],
   );
   const { data, phase, error, reload, putTool, putMailbox, dropApp } = useConnections(tenantId, { refreshKey });
+  const devices = useDevices(tenantId);
 
   // Deep link: scroll the named server's row into view and hold a highlight for a moment.
   const [focused, setFocused] = useState<string | null>(null);
@@ -724,9 +726,26 @@ export function ConnectionsView({ tenantId, alerts, focusServerId, onFocusHandle
               )}
             </Section>
 
-            <Section title="Claude Code apps" count={data.apps.length} icon={<TerminalIcon width={13} height={13} />}>
+            <Section
+              title="Devices and apps"
+              count={devices.devices.length + data.apps.length}
+              icon={<TerminalIcon width={13} height={13} />}
+            >
+              {devices.devices.length ? (
+                <ul className="flex flex-col gap-2" aria-label="Signed-in devices">
+                  {devices.devices.map((row) => (
+                    <DeviceRowItem
+                      key={row.id}
+                      row={row}
+                      tenantId={tenantId}
+                      onRevoked={devices.drop}
+                      onRenamed={devices.put}
+                    />
+                  ))}
+                </ul>
+              ) : null}
               {data.apps.length ? (
-                <ul className="flex flex-col gap-2">
+                <ul className="flex flex-col gap-2" aria-label="Claude Code apps">
                   {data.apps.map((row) => (
                     <AppRow key={row.id} row={row} tenantId={tenantId} onRevoked={dropApp} />
                   ))}

@@ -36,11 +36,16 @@ dependencies = [
     "pypdf>=4.2,<6",
     "python-docx>=1.1,<2",
     "pydantic>=2.11,<3",
-    "pydantic-ai>=1.104.0,<2",
-    "psycopg[binary]>=3.2,<4",
+    # Only the model clients the agent runtime builds (OpenAI-compatible and Anthropic)
+    # and MCP. The full "pydantic-ai" package adds every other provider's SDK, Logfire,
+    # Temporal and evals: about 100 more packages that the server never imports.
+    "pydantic-ai-slim[anthropic,mcp,openai]>=1.104.0,<2",
+    "pyyaml>=6,<7",
     "rich>=13,<15",
     "typer>=0.16,<1",
     "uvicorn>=0.34,<1",
+    # uvicorn serves the UI's WebSockets only when a WebSocket library is installed.
+    "websockets>=13,<18",
 ]
 
 [project.urls]
@@ -57,6 +62,11 @@ autocomms = "automailic.cli:main"
 dev = [
     "httpx>=0.28,<1",
     "pytest>=8.3,<9",
+]
+# Postgres persistence (automailic.persistence.postgres_async), for deployments that
+# embed the server with a shared database. The CLI and the desktop app use SQLite.
+postgres = [
+    "psycopg[binary]>=3.2,<4",
 ]
 # OCR for image / scanned-PDF text (T06.4). Requires the Tesseract binary on the
 # host in addition to this wheel; OCR degrades to a clean "disabled" message when

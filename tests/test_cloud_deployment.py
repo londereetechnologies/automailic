@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from automailic import cli
 from automailic.api import ApiSettings, create_app
+from automailic.api.models import DesktopOAuthClient
 from automailic.auth import (
     MSA_CONSUMER_TENANT_ID,
     AppAuthError,
@@ -127,6 +128,40 @@ def test_login_through_env_entra_app_is_pinned_end_to_end(tmp_path) -> None:
     assert spoofed.status_code == 401
     # No Entra app configured anywhere: Microsoft sign-in is refused outright.
     assert _login(tmp_path / "none", _ms(OUR_TENANT, OUR_APP)).status_code == 401
+
+
+DESKTOP_APP = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+
+
+def _desktop(client_id: str = DESKTOP_APP, tenant_id: str | None = None) -> dict[str, DesktopOAuthClient]:
+    return {"microsoft": DesktopOAuthClient(client_id=client_id, tenant_id=tenant_id)}
+
+
+def test_login_through_desktop_entra_app_is_pinned_end_to_end(tmp_path) -> None:
+    """The desktop app signs in with its own native-app registration: its appid is trusted,
+    but only from its own directory."""
+    desktop = {"desktop_oauth": _desktop(tenant_id=OUR_TENANT)}
+    assert _login(tmp_path / "ok", _ms(OUR_TENANT, DESKTOP_APP), **desktop).status_code == 200
+    assert _login(tmp_path / "spoof", _ms(ATTACKER_TENANT, DESKTOP_APP), **desktop).status_code == 401
+    # Desktop settings without a client ID add nothing: with no other app, Microsoft is refused.
+    empty = {"desktop_oauth": _desktop(client_id="", tenant_id=OUR_TENANT)}
+    assert _login(tmp_path / "empty", _ms(OUR_TENANT, DESKTOP_APP), **empty).status_code == 401
+
+
+def test_desktop_entra_app_shares_the_web_sign_in_directory_by_default(tmp_path) -> None:
+    web = {"entra_sign_in_client_id": OUR_APP, "entra_sign_in_tenant_id": OUR_TENANT}
+    shared = {**web, "desktop_oauth": _desktop()}
+    assert _login(tmp_path / "ok", _ms(OUR_TENANT, DESKTOP_APP), **shared).status_code == 200
+    assert _login(tmp_path / "spoof", _ms(ATTACKER_TENANT, DESKTOP_APP), **shared).status_code == 401
+    # No directory anywhere: "common" admits personal accounts only, so a work account is refused.
+    assert _login(tmp_path / "common", _ms(OUR_TENANT, DESKTOP_APP), desktop_oauth=_desktop()).status_code == 401
+    # The descriptor tells the desktop app the same directory the allow-list pins.
+    runtime, _, _ = seed_setup_runtime(tmp_path / "descriptor")
+    app = create_app(runtime, ApiSettings(docs_enabled=False, require_session=True, **shared))
+    with TestClient(app) as client:
+        microsoft = client.get("/api/auth/descriptor").json()["desktop"]["providers"]["microsoft"]
+    assert microsoft["tenant_id"] == OUR_TENANT
+    assert microsoft["authority"] == f"https://login.microsoftonline.com/{OUR_TENANT}"
 
 
 def test_descriptor_offers_env_entra_app_and_proxy_mode_forces_secure_cookies(tmp_path) -> None:

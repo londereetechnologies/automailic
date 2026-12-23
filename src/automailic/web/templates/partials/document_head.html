@@ -1,6 +1,16 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
 <title>{{ page_title }}</title>
+{% set app_tenant_id = request.query_params.get("tenantId") %}
+<link rel="manifest" href="/ui/manifest.webmanifest{% if app_tenant_id %}?tenantId={{ app_tenant_id | urlencode }}{% endif %}" />
+<meta name="theme-color" content="#0d1218" />
+<link rel="icon" type="image/svg+xml" href="/static/app/icon.svg" />
+<link rel="apple-touch-icon" href="/static/app/apple-touch-icon.png" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black" />
+<meta name="apple-mobile-web-app-title" content="Automailic" />
+<script src="/static/app/register-sw.js" defer></script>
 {% for stylesheet in frontend_stylesheets %}
 <link rel="stylesheet" href="{{ request.url_for('static', path=stylesheet) }}" />
 {% endfor %}

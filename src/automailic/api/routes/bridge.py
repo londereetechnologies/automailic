@@ -1655,6 +1655,12 @@ def register(app, deps):
             headers=PAGE_HEADERS,
         )
 
+    # Device sign-in (automailic/bridge/device_auth.py): a remote CLI or agent gets an app token
+    # that a signed-in person approved at /device.
+    from automailic.api.routes.device_auth import register as register_device_auth  # noqa: PLC0415
+
+    register_device_auth(app, deps, bridge)
+
 
 def _reveal_page(body: dict[str, Any]) -> str:
     """A self-contained page showing the token and setup commands once."""

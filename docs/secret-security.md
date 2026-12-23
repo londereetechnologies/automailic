@@ -162,6 +162,16 @@ survives loss of the machine and its operational root.
   content → re-provision the few transient secrets (re-enter API keys / mail creds) →
   `rag.reindex`. Fully recovered, minus a brief key re-entry.
 
+**Migration bundle (opt-out secrets).** Moving a live workspace to another deployment
+([migration.md](migration.md)) is a different job from disaster recovery: the source is still
+alive, and making the user re-enter every credential is the friction that keeps them on a laptop
+that sleeps. So the `kind=migration` archive *does* carry stored secrets by default, inside the
+same passphrase-encrypted container (`--no-secrets` leaves them out). The trade-off is explicit:
+the bundle is as sensitive as a password-manager export, so export requires a passphrase of at
+least 12 characters and writes the file owner-only. Three things still never travel: the
+wrapped DEK, since the target re-encrypts under its own root; env-sourced secrets (§3.4), which
+are listed by name only; and the program/full backups, which stay secret-free as above.
+
 ## 5. Correction: agent memory is **not** cache
 
 "Intermediate artifacts are reindexable" holds for `kind=mail`/`kind=entity` (derived from
