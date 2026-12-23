@@ -470,8 +470,11 @@ async def build_async_encrypting_persistence(async_driver: Any) -> AsyncEncrypti
 
 
 def _is_durable_external_driver(driver: Any) -> bool:
-    from automailic.persistence.postgres_async import PostgresAsyncPersistenceDriver  # noqa: PLC0415
-
+    # Without psycopg (the "postgres" extra) no Postgres driver can exist to be checked.
+    try:
+        from automailic.persistence.postgres_async import PostgresAsyncPersistenceDriver  # noqa: PLC0415
+    except ImportError:
+        return False
     return isinstance(driver, PostgresAsyncPersistenceDriver)
 
 

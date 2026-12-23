@@ -96,6 +96,11 @@ def register(app, deps):
         resolved_tenant_id = await deps.get_tenant_id(request, tenant_id)
         providers: dict[str, object] = {}
         settings = deps.resolved_settings
+        # The desktop app signs in through the system browser with its own native-app clients
+        # (PKCE + loopback redirect), separate from the web UI's. Empty when none are configured.
+        desktop = {
+            "providers": {name: client.model_dump(exclude_none=True) for name, client in settings.desktop_oauth.items()}
+        }
         if settings.entra_sign_in_client_id and settings.entra_sign_in_tenant_id:
             # The operator's own Entra app (AUTOMAILIC_ENTRA_*): a first sign-in path that
             # needs no mailbox, and the one sign-in is pinned to (identity only: User.Read).
@@ -104,7 +109,7 @@ def register(app, deps):
                 "authority": f"https://login.microsoftonline.com/{settings.entra_sign_in_tenant_id}",
                 "scopes": ["User.Read"],
             }
-            return {"require_session": settings.require_session, "providers": providers}
+            return {"require_session": settings.require_session, "providers": providers, "desktop": desktop}
         try:
             descriptor = await deps.runtime.setup_service.sso_descriptor(resolved_tenant_id, None)
         except Exception:  # noqa: BLE001 — a missing/unconfigured mailbox just means no provider
@@ -115,7 +120,7 @@ def register(app, deps):
                 "authority": descriptor.get("authority"),
                 "scopes": descriptor.get("scopes", []),
             }
-        return {"require_session": deps.resolved_settings.require_session, "providers": providers}
+        return {"require_session": settings.require_session, "providers": providers, "desktop": desktop}
 
     # ---- Remembered devices (automailic.devices; docs/hosted-deploy-plan.md §4.4) ---------- #
 

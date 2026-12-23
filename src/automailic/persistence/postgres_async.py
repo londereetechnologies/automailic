@@ -33,9 +33,14 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, AsyncIterator, Iterable, TypeVar
 
-import psycopg
-from psycopg import IsolationLevel
-from psycopg.rows import dict_row
+try:
+    import psycopg
+    from psycopg import IsolationLevel
+    from psycopg.rows import dict_row
+except ImportError as exc:  # pragma: no cover - depends on the install
+    raise ImportError(
+        'Postgres persistence needs psycopg: install it with pip install "automailic[postgres]"'
+    ) from exc
 from pydantic import BaseModel
 
 from automailic.domain import (

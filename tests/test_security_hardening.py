@@ -373,6 +373,7 @@ def test_key_rotation_tools_require_approval(tmp_path) -> None:
 
 
 def test_postgres_refuses_an_in_memory_root_key(monkeypatch) -> None:
+    pytest.importorskip("psycopg", reason='needs the "postgres" extra')
     from automailic import bootstrap
     from automailic.persistence.postgres_async import PostgresAsyncPersistenceDriver
     from automailic.security.keyprovider import KEY_PROVIDER_ENV, MASTER_KEY_ENV
